@@ -143,8 +143,12 @@ mod heterogeneous {
         .shutdown_phase(ParentChild::Leaf)
         .shutdown_phase(ParentChild::Base)
         .finish();
-        let mut app = App::new()
-            .start()
+        let app = App::begin()
+            .open()
+            .await
+            .expect("an application without registrations starts");
+        let mut app = app
+            .ready()
             .await
             .expect("an application without registrations starts");
         let root = app
@@ -269,8 +273,12 @@ mod homogeneous {
             },
             plan,
         );
-        let mut app = App::new()
-            .start()
+        let app = App::begin()
+            .open()
+            .await
+            .expect("an application without registrations starts");
+        let mut app = app
+            .ready()
             .await
             .expect("an application without registrations starts");
         let root = app
@@ -397,8 +405,11 @@ mod propagation {
     }
 
     async fn started() -> RunningApp {
-        App::new()
-            .start()
+        let app = App::begin()
+            .open()
+            .await
+            .expect("an application without registrations starts");
+        app.ready()
             .await
             .expect("an application without registrations starts")
     }

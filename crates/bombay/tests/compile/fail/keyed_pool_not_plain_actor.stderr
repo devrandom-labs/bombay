@@ -1,43 +1,9 @@
-error[E0277]: actor `Counter` was not registered on this `App`
-  --> tests/compile/fail/keyed_pool_not_plain_actor.rs:17:22
+error[E0308]: mismatched types
+  --> tests/compile/fail/keyed_pool_not_plain_actor.rs:18:5
    |
-17 |     let _wrong = app.actor::<Counter, _>();
-   |                      ^^^^^ `Counter` is not among these registrations
+18 | /     app.actor(Counter::default().keyed_workers::<String>(2))
+19 | |         .await
+   | |______________^ expected `Result<CounterClient, StartupError>`, found `Result<KeyedPoolRef<Counter, String>, _>`
    |
-   = help: the trait `bombay::application::registration::SelectActor<Counter, _>` is not implemented for `(KeyedPooled<Counter, String>, ())`
-   = note: register it with `App::new().actor(...)` before `start`
-help: `(Slot, Older)` implements trait `bombay::application::registration::SelectActor<A, Index>`
-  --> src/application/registration.rs
-   |
-   | / impl<Slot, Older> SelectActor<Slot::Key, Here> for (Slot, Older)
-   | | where
-   | |     Slot: RegistrationSlot<Started = Started<<Slot as RegistrationSlot>::Key>>,
-   | |     Slot::Key: RegisteredActor,
-   | |     Older: StartRegistrations,
-   | |______________________________^ `bombay::application::registration::SelectActor<<Slot as bombay::application::registration::RegistrationSlot>::Key, Here>`
-...
-   | / impl<A, Index, Slot, Older> SelectActor<A, Inside<Index>> for (Slot, Older)
-   | | where
-   | |     A: RegisteredActor,
-   | |     Slot: RegistrationSlot,
-   | |     Older: SelectActor<A, Index>,
-   | |_________________________________^ `bombay::application::registration::SelectActor<A, bombay::behavior::Inside<Index>>`
-   |
-  ::: src/application/supervisor_group/start.rs
-   |
-   | / impl<A, MemberIndex, Slot, Older> SelectActor<A, InGroup<MemberIndex>> for (Slot, Older)
-   | | where
-   | |     A: RegisteredActor,
-   | |     Slot: RegistrationSlot,
-   | |     Slot::Started: SelectMember<A, MemberIndex>,
-   | |     Older: StartRegistrations,
-   | |______________________________^ `bombay::application::registration::SelectActor<A, InGroup<MemberIndex>>`
-   = note: required for `(KeyedPooled<Counter, String>, ())` to implement `HasActor<Counter, _>`
-note: required by a bound in `RunningApp::<Actors, Store, Identity>::actor`
-  --> src/application/mod.rs
-   |
-   |     pub fn actor<A, Index>(&self) -> ActorRef<A>
-   |            ----- required by a bound in this associated function
-...
-   |         Actors: HasActor<A, Index>,
-   |                 ^^^^^^^^^^^^^^^^^^ required by this bound in `RunningApp::<Actors, Store, Identity>::actor`
+   = note: expected enum `Result<CounterClient, StartupError>`
+              found enum `Result<KeyedPoolRef<Counter, String>, StartupError>`

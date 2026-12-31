@@ -1,17 +1,19 @@
 //! Sagas: event-sourced processes that react to upstream events exactly once
-//! ([`App::saga`](crate::App::saga)).
+//! ([`OpenApp::saga`](crate::OpenApp::saga)).
 //!
 //! A `mnesis::Saga` is hosted as one Entity family. A checkpointed cursor follows the
 //! store's `$all` log and turns each upstream event into one command of the saga
 //! instance it correlates to. The command's receipt is keyed by the upstream event, so
-//! a replayed event is answered from the store's record instead of being decided twice,
-//! and the commands the saga asks for are committed with its events as outbox intents.
+//! a replayed event is answered from the store's record instead of being decided twice.
+//! The commands the saga asks for are derived from its own committed events and run as
+//! jobs of a [`JobQueue`](super::JobQueue).
 
 use core::any::type_name;
 use core::fmt;
+use core::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 
-use mnesis::{Aggregate, Saga, Version};
+use mnesis::{Aggregate, EventOf, Saga, Version};
 use mnesis_store::checkpoint::CheckpointStore;
 use mnesis_store::inbox::PolicyInbox;
 use mnesis_store::state::SnapshotStore;
@@ -19,15 +21,16 @@ use mnesis_store::table::{AtomicProjectionStore, StateTableStore};
 use mnesis_store::{AllWatermarkStore, RawEventStore, StreamKey, WakeSource};
 
 use crate::local::snapshot::SnapshotReader;
-use crate::ports::identity::ProtocolName;
-use crate::ports::outbox::{ExternalEffectContract, OwnedOutboxRoute};
+use crate::ports::job::JobQueueSchema;
 
 use super::Hosted;
 use super::aggregate::ReadOnlyEntityRef;
 use super::entities::ReadOnlyEntities;
 use super::error_cause::SharedError;
+use super::job::{JobChange, JobDraft, JobSource};
+use super::projection_sink::ProjectedEvent;
 
-pub use hosting::{SagaHosting, SagaReactionArm};
+pub use hosting::{NoQueue, SagaHosting, SagaReactionArm};
 
 pub(crate) mod cursor;
 pub(crate) mod hosting;
@@ -74,37 +77,74 @@ impl<Backend> DurableStoreBackend for Backend where
 {
 }
 
-/// Chooses where each command a saga asks for is published.
+/// Turns each command a saga asks for into a job of the queue `Q`.
 ///
-/// The route is committed with the saga's events, so it must depend on `command` alone.
-pub trait SagaRouter<S: Saga>: Send + Sync + 'static {
-    /// The outbox route of `command`.
-    fn route(&self, command: &S::Command) -> OwnedOutboxRoute;
+/// It runs again for any event whose job was not committed, so the job must depend on
+/// `command` alone.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot turn the commands of saga `{S}` into jobs of `{Q}`",
+    note = "implement `SagaRouter<{S}, {Q}>` for it"
+)]
+pub trait SagaRouter<S: Saga, Q: JobQueueSchema>: Send + Sync + 'static {
+    fn route(&self, command: S::Command) -> JobDraft<Q>;
 }
 
-/// Routes every command of a saga to one external destination named after its family,
-/// as an idempotent effect. The default router of [`SagaHosting`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FamilySagaRouter {
-    destination: Arc<[u8]>,
+/// Runs every command as soon as it is committed, as a job whose payload is
+/// [`From`] the command. The router of [`SagaHosting::on_queue`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PayloadRouter;
+
+impl<S, Q> SagaRouter<S, Q> for PayloadRouter
+where
+    S: Saga,
+    Q: JobQueueSchema<Payload: From<S::Command>>,
+{
+    fn route(&self, command: S::Command) -> JobDraft<Q> {
+        JobDraft::new(command.into())
+    }
 }
 
-impl FamilySagaRouter {
-    /// Route to the external destination named `family`.
-    #[must_use]
-    pub fn new(family: &ProtocolName) -> Self {
+/// The commands of saga `S`, read from its own committed events.
+///
+/// Built by [`SagaHosting::on_queue`]; it appears only in the type of a configured
+/// [`SagaHosting`].
+pub struct SagaJobs<S, Router> {
+    router: Router,
+    saga: PhantomData<fn() -> S>,
+}
+
+impl<S, Router> SagaJobs<S, Router> {
+    const fn new(router: Router) -> Self {
         Self {
-            destination: Arc::from(family.as_str().as_bytes()),
+            router,
+            saga: PhantomData,
         }
     }
 }
 
-impl<S: Saga> SagaRouter<S> for FamilySagaRouter {
-    fn route(&self, _command: &S::Command) -> OwnedOutboxRoute {
-        OwnedOutboxRoute::External {
-            destination: Arc::clone(&self.destination),
-            contract: ExternalEffectContract::Idempotent,
-        }
+impl<S, Q, Router> JobSource<Q> for SagaJobs<S, Router>
+where
+    S: Saga + Hosted,
+    Q: JobQueueSchema,
+    Router: SagaRouter<S, Q>,
+{
+    type Event = EventOf<S>;
+
+    fn changes(
+        &self,
+        event: &ProjectedEvent<Self::Event>,
+    ) -> impl IntoIterator<Item = JobChange<Q>> {
+        S::intent_for(&event.event).map(|command| JobChange::Enqueue(self.router.route(command)))
+    }
+}
+
+impl<S, Router: fmt::Debug> fmt::Debug for SagaJobs<S, Router> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SagaJobs")
+            .field("saga", &type_name::<S>())
+            .field("router", &self.router)
+            .finish()
     }
 }
 
@@ -138,7 +178,9 @@ pub enum SagaCursorStatus {
     CatchingUp,
     /// The cursor owns the saga family and follows new commits.
     Active,
-    /// A later process claimed the saga family's cursor; this one stopped cleanly.
+    /// A later process claimed the saga family's cursor. This one reacts to nothing while it
+    /// waits, and claims the cursor back once that process stopped driving it: its
+    /// application shut down, or never became ready.
     Superseded,
     /// The cursor stopped on an error; see [`SagaRef::failure`].
     Failed,
@@ -181,8 +223,7 @@ pub struct SagaCursorView {
 
 /// A cloneable handle on a hosted saga: its instances, read-only, and its cursor.
 ///
-/// Obtain it from [`RunningApp::saga`](crate::RunningApp::saga) or, for a later
-/// registration, from [`StartupContext::saga`](crate::StartupContext::saga).
+/// Obtain it from [`OpenApp::saga`](crate::OpenApp::saga).
 pub struct SagaRef<S: Saga + Hosted> {
     entities: ReadOnlyEntities<S>,
     cursor: SnapshotReader<SagaCursorView>,

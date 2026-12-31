@@ -1,0 +1,47 @@
+id: no-runtime-block-in-async
+language: Rust
+severity: error
+message: "`block_in_place` and `Handle::current().block_on(...)` are forbidden inside `async fn` and `IntoFuture::into_future` (canon.md §6)."
+note: |-
+  Source: canon.md §6 (Never block an executor thread or panic on current_thread runtimes).
+  Fix: `.await` the future directly, return a pinned future from `IntoFuture::into_future`, or offload genuine CPU/OS blocking work through `bombay::blocking::run` with a `BlockingLimiter`.
+files:
+  - crates/*/src/**/*.rs
+rule:
+  any:
+    - kind: call_expression
+      pattern: tokio::task::block_in_place($$$)
+      inside:
+        stopBy:
+          kind: closure_expression
+          not:
+            regex: '^async\b'
+        any:
+          - kind: function_item
+            regex: '^\s*(pub(\([^)]*\))?\s+)?async\s+fn\b'
+          - kind: function_item
+            regex: '\bfn\s+into_future\b'
+    - kind: call_expression
+      pattern: block_in_place($$$)
+      inside:
+        stopBy:
+          kind: closure_expression
+          not:
+            regex: '^async\b'
+        any:
+          - kind: function_item
+            regex: '^\s*(pub(\([^)]*\))?\s+)?async\s+fn\b'
+          - kind: function_item
+            regex: '\bfn\s+into_future\b'
+    - kind: call_expression
+      pattern: $HANDLE.block_on($$$)
+      inside:
+        stopBy:
+          kind: closure_expression
+          not:
+            regex: '^async\b'
+        any:
+          - kind: function_item
+            regex: '^\s*(pub(\([^)]*\))?\s+)?async\s+fn\b'
+          - kind: function_item
+            regex: '\bfn\s+into_future\b'

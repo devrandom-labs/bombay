@@ -20,9 +20,9 @@ impl Counter {
 }
 
 fn attempts(counter: &ActorRef<Counter>) {
-    let _admitted: Result<(), LocalTrySendError<()>> = ActorRef::try_tell(counter).reset();
-    let _answer = ActorRef::try_tell(counter).current_total();
-    let _deferred = ActorRef::try_tell(counter).reset_later();
+    let _admitted: Result<(), LocalTrySendError<()>> = calls::try_tell(counter).reset();
+    let _answer = calls::try_tell(counter).current_total();
+    let _deferred = calls::try_tell(counter).reset_later();
 }
 
 fn main() {}

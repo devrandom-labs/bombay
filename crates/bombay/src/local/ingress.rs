@@ -5,59 +5,167 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use tokio::sync::Notify;
 
-/// Lock-free monotonic residency activity and per-entity in-flight work tracker
-/// for entity idle passivation (`B14`, `B15`, `H-1`).
+const EPILOGUE_FLAG: usize = 1;
+const WORK_UNIT: usize = 2;
+const SINGLE_TURN_EPILOGUE: usize = WORK_UNIT | EPILOGUE_FLAG;
+
+/// Shared wakeup channel between resident work trackers and capacity-queued activations.
+///
+/// Pairs `Ordering::SeqCst` operations on `waiting_activations` with `work_state`
+/// transitions so uncontended entity turns pay zero `Notify` mutex overhead while
+/// contended capacity waits never miss a wakeup.
+pub(crate) struct IdleWakeup {
+    waiting_activations: Arc<AtomicUsize>,
+    became_idle: Arc<Notify>,
+}
+
+impl IdleWakeup {
+    pub(crate) const fn new(
+        waiting_activations: Arc<AtomicUsize>,
+        became_idle: Arc<Notify>,
+    ) -> Self {
+        Self {
+            waiting_activations,
+            became_idle,
+        }
+    }
+
+    fn notify_if_waiting(&self) {
+        if self.waiting_activations.load(Ordering::SeqCst) > 0 {
+            self.became_idle.notify_waiters();
+        }
+    }
+}
+
+/// Atomic residency activity and per-entity in-flight work tracker for entity
+/// idle passivation and eviction wakeups (`B14`, `B15`, `H-1`).
+///
+/// Packs `(in_flight_count << 1) | epilogue_flag` into one atomic word so turn
+/// epilogue marking, new message arrival, and turn completion never drift or wrap;
+/// transitions notify `became_idle` only when `waiting_activations > 0`.
 pub(crate) struct ResidentActivity {
     epoch: tokio::time::Instant,
     last_activity_nanos: AtomicU64,
-    in_flight: AtomicUsize,
+    work_state: AtomicUsize,
+    wakeup: Option<IdleWakeup>,
 }
 
-#[cfg(feature = "durable")]
+/// Counts one command as unfinished work of its resident until dropped.
 pub(crate) struct InFlightWorkGuard(Option<Arc<ResidentActivity>>);
 
-#[cfg(feature = "durable")]
 impl Drop for InFlightWorkGuard {
     fn drop(&mut self) {
         if let Some(activity) = &self.0 {
             activity.touch();
-            activity.in_flight.fetch_sub(1, Ordering::Release);
+            let mut prev = activity.work_state.load(Ordering::Relaxed);
+            loop {
+                let next = (prev & !EPILOGUE_FLAG)
+                    .checked_sub(WORK_UNIT)
+                    .expect("resident in-flight work count underflow");
+                match activity.work_state.compare_exchange_weak(
+                    prev,
+                    next,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        if (next == 0 || (prev & EPILOGUE_FLAG) != 0)
+                            && let Some(wakeup) = &activity.wakeup
+                        {
+                            wakeup.notify_if_waiting();
+                        }
+                        break;
+                    }
+                    Err(actual) => prev = actual,
+                }
+            }
         }
     }
 }
 
 impl ResidentActivity {
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self {
             epoch: tokio::time::Instant::now(),
             last_activity_nanos: AtomicU64::new(0),
-            in_flight: AtomicUsize::new(0),
+            work_state: AtomicUsize::new(0),
+            wakeup: None,
         }
     }
 
-    #[cfg(feature = "durable")]
+    pub(crate) fn with_idle_wakeup(wakeup: IdleWakeup) -> Self {
+        Self {
+            epoch: tokio::time::Instant::now(),
+            last_activity_nanos: AtomicU64::new(0),
+            work_state: AtomicUsize::new(0),
+            wakeup: Some(wakeup),
+        }
+    }
+
     pub(crate) fn begin_work(activity: Option<&Arc<Self>>) -> InFlightWorkGuard {
         if let Some(tracker) = activity {
-            tracker.in_flight.fetch_add(1, Ordering::AcqRel);
-            tracker.touch();
+            let mut prev = tracker.work_state.load(Ordering::Relaxed);
+            loop {
+                let next = (prev & !EPILOGUE_FLAG)
+                    .checked_add(WORK_UNIT)
+                    .expect("resident in-flight work count overflow");
+                match tracker.work_state.compare_exchange_weak(
+                    prev,
+                    next,
+                    Ordering::SeqCst,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        tracker.touch();
+                        if (prev & EPILOGUE_FLAG) != 0
+                            && let Some(wakeup) = &tracker.wakeup
+                        {
+                            wakeup.notify_if_waiting();
+                        }
+                        break;
+                    }
+                    Err(actual) => prev = actual,
+                }
+            }
         }
         InFlightWorkGuard(activity.cloned())
     }
 
+    pub(crate) fn mark_turn_epilogue(&self) {
+        let _marked = self.work_state.compare_exchange(
+            WORK_UNIT,
+            SINGLE_TURN_EPILOGUE,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(crate) fn is_completing_last_turn(&self) -> bool {
+        self.work_state.load(Ordering::SeqCst) == SINGLE_TURN_EPILOGUE
+    }
+
     pub(crate) fn has_in_flight_work(&self) -> bool {
-        self.in_flight.load(Ordering::Acquire) > 0
+        (self.work_state.load(Ordering::SeqCst) >> 1) > 0
     }
 
     pub(crate) fn touch(&self) {
         let elapsed = tokio::time::Instant::now().saturating_duration_since(self.epoch);
-        let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
-        self.last_activity_nanos.fetch_max(nanos, Ordering::Release);
+        // An unrepresentable age leaves the latest representable stamp standing.
+        if let Ok(nanos) = u64::try_from(elapsed.as_nanos()) {
+            self.last_activity_nanos.fetch_max(nanos, Ordering::Release);
+        }
     }
 
-    pub(crate) fn deadline(&self, idle_after: Duration) -> tokio::time::Instant {
+    /// When the resident will have been idle for `idle_after`, or `None` when that is past
+    /// the clock's range, so never.
+    pub(crate) fn deadline(&self, idle_after: Duration) -> Option<tokio::time::Instant> {
         let nanos = self.last_activity_nanos.load(Ordering::Acquire);
-        self.epoch + Duration::from_nanos(nanos) + idle_after
+        self.epoch
+            .checked_add(Duration::from_nanos(nanos))?
+            .checked_add(idle_after)
     }
 }
 
@@ -77,6 +185,10 @@ impl<A, M> Clone for EndpointMailbox<A, M> {
                 admission: admission.clone(),
                 activity: activity.clone(),
             },
+            Self::Owned { mailbox, admission } => Self::Owned {
+                mailbox: mailbox.clone(),
+                admission: Arc::clone(admission),
+            },
         }
     }
 }
@@ -86,6 +198,7 @@ impl<A, M> EndpointMailbox<A, M> {
         match self {
             Self::Standard { admission, .. } => Admission::close_from_endpoint(admission),
             Self::Entity { admission, .. } => Admission::close_from_endpoint(admission),
+            Self::Owned { admission, .. } => admission.close(),
         }
     }
 }
@@ -110,7 +223,9 @@ pub(crate) trait IngressMode<B: Behavior> {
         admission: Weak<Admission<Self::Item>>,
     ) -> EndpointMailbox<BehaviorAddr<B>, BehaviorMessage<B>>;
 
-    fn into_event(item: Self::Item) -> Option<B::Event>;
+    /// The event `item` carries. `serving` takes over the item's claim on its
+    /// resident, which outlives the item while the event is processed.
+    fn into_event(item: Self::Item, serving: &mut InFlightWorkGuard) -> Option<B::Event>;
 
     fn retain_at_retirement(item: Self::Item) -> Option<Self::Retired>;
 }
@@ -131,7 +246,7 @@ where
         EndpointMailbox::Standard { mailbox, admission }
     }
 
-    fn into_event(user: Self::Item) -> Option<B::Event> {
+    fn into_event(user: Self::Item, _: &mut InFlightWorkGuard) -> Option<B::Event> {
         Some(B::Event::user(user.from, user.message))
     }
 
@@ -160,9 +275,12 @@ where
         }
     }
 
-    fn into_event(item: Self::Item) -> Option<B::Event> {
+    fn into_event(item: Self::Item, serving: &mut InFlightWorkGuard) -> Option<B::Event> {
         match item {
-            LocalIngress::Message(user) => Some(B::Event::user(user.from, user.message)),
+            LocalIngress::Message { user, work } => {
+                *serving = work;
+                Some(B::Event::user(user.from, user.message))
+            }
             LocalIngress::Fence(publisher) => {
                 publisher.complete(Ok(()));
                 None
@@ -172,7 +290,7 @@ where
 
     fn retain_at_retirement(item: Self::Item) -> Option<Self::Retired> {
         match item {
-            LocalIngress::Message(user) => Some(user),
+            LocalIngress::Message { user, work: _ } => Some(user),
             LocalIngress::Fence(publisher) => {
                 publisher.complete(Err(FenceFailure::Acknowledgement));
                 None
@@ -189,8 +307,20 @@ where
     pub(in crate::local) fn new(consumer: Consumer<B::Event, M::Item>) -> Self {
         Self {
             consumer: Some(consumer),
+            serving: ResidentActivity::begin_work(None),
             mode: PhantomData,
         }
+    }
+
+    /// Take the event `item` carries. Its resident counts as busy until
+    /// [`Self::finish_serving`].
+    pub(in crate::local) fn serve(&mut self, item: M::Item) -> Option<B::Event> {
+        M::into_event(item, &mut self.serving)
+    }
+
+    /// The last served event has been processed completely.
+    pub(in crate::local) fn finish_serving(&mut self) {
+        self.serving = ResidentActivity::begin_work(None);
     }
 
     pub(in crate::local) async fn recv(&mut self) -> Option<Received<B::Event, M::Item>> {
@@ -255,9 +385,10 @@ impl<U> Admission<U> {
 /// Shared access to one affine Communication admission owner.
 ///
 /// The active environment holds the only strong reference. Actor references
-/// hold a weak reference so they cannot keep admission open. Closing takes the
-/// owner exactly once; dropping the final strong reference closes it through
-/// Communication's `MailboxOwner` drop law.
+/// hold a weak reference so they cannot keep admission open; the one exception
+/// is [`EndpointMailbox::Owned`], whose references are themselves the owners.
+/// Closing takes the owner exactly once; dropping the final strong reference
+/// closes it through Communication's `MailboxOwner` drop law.
 pub(crate) struct Admission<U> {
     owner: Mutex<Option<MailboxOwner<U>>>,
 }
@@ -269,8 +400,23 @@ pub(crate) enum AdmissionClosure {
 }
 
 pub(crate) enum LocalIngress<A, M> {
-    Message(User<A, M>),
+    Message {
+        user: User<A, M>,
+        /// Taken before the message was enqueued, so a resident with a queued
+        /// message is never found idle.
+        work: InFlightWorkGuard,
+    },
     Fence(Publisher<Result<(), FenceFailure>>),
+}
+
+impl<A, M> LocalIngress<A, M> {
+    /// The message of an ingress the mailbox refused.
+    pub(in crate::local) fn into_message(self) -> Option<M> {
+        match self {
+            Self::Message { user, .. } => Some(user.message),
+            Self::Fence(_) => None,
+        }
+    }
 }
 
 pub(crate) struct StandardIngress;
@@ -287,6 +433,12 @@ pub(crate) enum EndpointMailbox<A, M> {
         admission: Weak<Admission<LocalIngress<A, M>>>,
         activity: Option<Arc<ResidentActivity>>,
     },
+    /// An endpoint whose references keep the mailbox open. Admission closes
+    /// when the last clone is dropped.
+    Owned {
+        mailbox: MailboxRef<User<A, M>>,
+        admission: Arc<Admission<User<A, M>>>,
+    },
 }
 
 pub(in crate::local) fn collect_retired_ingress<B, M>(
@@ -296,12 +448,28 @@ where
     B: Behavior,
     M: IngressMode<B>,
 {
-    let Drained { control, user } = consumer.drain();
-    let user = user
-        .into_iter()
-        .filter_map(M::retain_at_retirement)
-        .collect();
-    Drained { control, user }
+    let Drained {
+        control,
+        high,
+        normal,
+    } = consumer.drain();
+    let retain = |lane: Vec<M::Item>| {
+        lane.into_iter()
+            .filter_map(M::retain_at_retirement)
+            .collect()
+    };
+    Drained {
+        control,
+        high: retain(high),
+        normal: retain(normal),
+    }
+}
+
+/// One unread prefix from both user lanes, in the order the mailbox would have
+/// served them: every high message precedes the normal ones.
+pub(crate) fn in_service_order<U>(mut high: Vec<U>, normal: Vec<U>) -> Vec<U> {
+    high.extend(normal);
+    high
 }
 
 pub(in crate::local) struct LocalInbox<B, M>
@@ -310,6 +478,7 @@ where
     M: IngressMode<B>,
 {
     consumer: Option<Consumer<B::Event, M::Item>>,
+    serving: InFlightWorkGuard,
     mode: PhantomData<fn() -> M>,
 }
 
@@ -321,7 +490,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Wake;
 
-    use communication::{Capacity, Config, mailbox_channel};
+    use communication::{Capacity, Config, Mailbox, mailbox_channel};
 
     use super::{Admission, AdmissionClosure};
 
@@ -344,7 +513,12 @@ mod tests {
 
     #[test]
     fn closing_admission_wakes_capacity_waiter_with_mutex_released() {
-        let (_control, owner, mailbox, _consumer) = mailbox_channel::<(), ()>(Config::new(2));
+        let Mailbox {
+            control: _control,
+            owner,
+            actor_ref: mailbox,
+            consumer: _consumer,
+        } = mailbox_channel::<(), ()>(Config::new(2));
         mailbox.try_send(()).unwrap();
         mailbox.try_send(()).unwrap();
         let admission = Arc::new(Admission::new(owner));

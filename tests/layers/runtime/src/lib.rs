@@ -49,6 +49,8 @@ mod observe;
 pub mod ports;
 #[path = "../../../../crates/bombay/src/retirement.rs"]
 mod retirement;
+#[path = "../../../../crates/bombay/src/shared_error.rs"]
+mod shared_error;
 #[path = "../../../../crates/bombay/src/sim/mod.rs"]
 pub(crate) mod sim;
 #[path = "../../../../crates/bombay/src/terminal.rs"]
@@ -83,6 +85,7 @@ pub(crate) use retirement::Retirement;
 pub use terminal::RetiredFamily;
 pub use terminal::{
     ActorNotificationReceipts, RetiredActor, RetirementNotificationError, ShutdownReport,
+    ShutdownStanding,
 };
 pub use termination::{ActorFailureAssessment, ActorRetirementReport, RetirementAssessment};
 pub use topology::Hosts;

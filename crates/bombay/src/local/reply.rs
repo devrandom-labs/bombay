@@ -8,20 +8,34 @@ use crate::capabilities::ApplicationCapabilities;
 use crate::interface::ExternalActorError;
 use crate::observe::{AffineObservation, Publisher, affine_pair};
 use behavior::{
-    ActionItem, Behavior, InterpretItem, InterpreterRequest, ItemSettlement, Never,
-    NoBirthProtocols, NoReturnToEmitter, OwnedItem, Protocol,
+    ActionItem, Behavior, InterpretItem, InterpreterRequest, InterpreterRequests, ItemSettlement,
+    Never, NoBirthProtocols, NoReturnToEmitter, OwnedItem, Protocol,
 };
+use behavior_actors::ReplySink;
 use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
+use core::pin::Pin;
+use core::task::{Context, Poll, Waker};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// One caller's non-cloneable publication capability for a correlated call.
 ///
 /// A responder answers by emitting [`Reply::respond`] or [`Reply::decline`]
-/// in its actions. Dropping or retaining an unused token publishes nothing
-/// and never wakes the caller, whose call then stays pending.
+/// in its actions. Dropping the token of a call declines that call. Retaining
+/// it leaves the call pending.
 pub struct Reply<Value> {
-    publish: Publisher<Option<Value>>,
+    publish: Option<Publisher<Option<Value>>>,
+    unused: Unused,
+}
+
+/// What dropping an unpublished token tells whoever awaits it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Unused {
+    /// The awaited value may never come, and its absence reports nothing.
+    Silent,
+    /// The awaited answer can no longer come.
+    Declines,
 }
 
 /// One terminal answer for a correlated call, interpreted outside the fold.
@@ -50,8 +64,21 @@ impl<Value> Reply<Value> {
 }
 
 impl<Value> ReplyToCaller<Value> {
-    pub(crate) fn publish(self) {
-        self.reply.publish.complete(self.value);
+    pub(crate) fn publish(mut self) {
+        if let Some(publish) = self.reply.publish.take() {
+            publish.complete(self.value);
+        }
+    }
+}
+
+impl<Value> Drop for Reply<Value> {
+    fn drop(&mut self) {
+        if let (Some(publish), Unused::Declines) = (self.publish.take(), self.unused) {
+            // This drop can run while a failed transition unwinds; a caller's
+            // panicking waker must not turn that into a double panic.
+            let publication = catch_unwind(AssertUnwindSafe(|| publish.complete(None)));
+            drop(publication);
+        }
     }
 }
 
@@ -66,6 +93,14 @@ impl<Value> fmt::Debug for ReplyToCaller<Value> {
         formatter
             .debug_struct("ReplyToCaller")
             .finish_non_exhaustive()
+    }
+}
+
+impl<Value> ReplySink<Value> for Reply<Value> {
+    type Sends = InterpreterRequests<ReplyToCaller<Value>>;
+
+    fn settle(self, outcome: Value) -> Self::Sends {
+        InterpreterRequests::one(self.respond(outcome))
     }
 }
 
@@ -107,6 +142,7 @@ where
             let Some(answer) = input.take() else {
                 return;
             };
+            self.mark_turn_epilogue();
             answer.publish();
             *received = Some(ItemSettlement::Accepted(()));
         }
@@ -182,16 +218,47 @@ pub(crate) struct AwaitedReply<Value> {
     observation: AffineObservation<Option<Value>>,
 }
 
-/// Open one fresh correlation slot for a single call attempt.
+/// Open one fresh slot for a report that may never come, such as a refusal
+/// decided after admission.
 pub(crate) fn correlate<Value>() -> (Reply<Value>, AwaitedReply<Value>) {
+    open_slot(Unused::Silent)
+}
+
+/// Open one fresh slot for the answer of a single call attempt.
+pub(crate) fn correlate_call<Value>() -> (Reply<Value>, AwaitedReply<Value>) {
+    open_slot(Unused::Declines)
+}
+
+fn open_slot<Value>(unused: Unused) -> (Reply<Value>, AwaitedReply<Value>) {
     let (publish, observation) = affine_pair();
-    (Reply { publish }, AwaitedReply { observation })
+    (
+        Reply {
+            publish: Some(publish),
+            unused,
+        },
+        AwaitedReply { observation },
+    )
 }
 
 impl<Value> AwaitedReply<Value> {
     /// Wait for the interpreter's publication of the terminal answer.
     pub(crate) async fn answer<Refusal>(self) -> Result<Value, CallError<Refusal>> {
         self.observation.await.ok_or(CallError::Declined)
+    }
+
+    /// Wait for the interpreter's publication while borrowing this handle so a
+    /// cancellation guard can inspect whether an answer already arrived on drop.
+    pub(crate) async fn answer_mut<Refusal>(&mut self) -> Result<Value, CallError<Refusal>> {
+        (&mut self.observation).await.ok_or(CallError::Declined)
+    }
+
+    /// Take an already-published terminal answer via a single non-blocking poll
+    /// with [`Waker::noop`]. Must not be called again after returning `Some`.
+    pub(crate) fn try_take<Refusal>(&mut self) -> Option<Result<Value, CallError<Refusal>>> {
+        match Pin::new(&mut self.observation).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(answer) => Some(answer.ok_or(CallError::Declined)),
+            Poll::Pending => None,
+        }
     }
 }
 

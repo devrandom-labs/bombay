@@ -21,7 +21,9 @@ use behavior::{
     Step, Stopped,
 };
 
-use crate::{ActiveEnvironment, Environment};
+use crate::{
+    Activated, Activation, ActivationRefused, ActiveEnvironment, Environment, RetirementLoans,
+};
 
 /// The complete action value emitted by one closed Behavior decision.
 pub type ActionsOf<B> = Actions<
@@ -75,9 +77,6 @@ pub enum DriverError<B, A> {
     /// The borrowing activation operation panicked before or after acquiring its reply.
     #[error("environment activation panicked")]
     ActivationPanicked(Box<dyn Any + Send>),
-    /// The borrowing retirement operation panicked while its outside owners survived.
-    #[error("environment retirement panicked")]
-    RetirementPanicked(Box<dyn Any + Send>),
     /// A host returned without conserving its exact original input and reply.
     #[error("environment receiving contract failed")]
     InterpreterContractFailed,
@@ -194,15 +193,33 @@ where
 
 /// Complete original Behavior, residual, primary disposition and additional failures.
 #[must_use = "final behavior, residual and every original failure require explicit custody"]
-#[derive(Debug, PartialEq, Eq)]
-pub struct DriverRetirement<B, R, E, Request = Never> {
-    pub behavior: B,
-    pub residual: R,
-    pub disposition: Result<Completion<Request>, E>,
+#[derive(Debug)]
+pub struct DriverRetirement<Subject, Residual, Failure, Request = Never> {
+    pub behavior: Subject,
+    pub residual: Residual,
+    pub disposition: Result<Completion<Request>, Failure>,
     /// Original construction, poll, disposal or classification failures that coexist
     /// with the primary disposition, in acquisition order.
-    pub additional_failures: Vec<E>,
+    pub additional_failures: Vec<Failure>,
+    /// Payloads of a retirement operation that panicked while its outside owners
+    /// survived, in acquisition order. Retirement starts only after `disposition`
+    /// exists, so a retirement panic is never the primary disposition.
+    pub retirement_panics: Vec<Box<dyn Any + Send>>,
 }
+
+/// The primary completion or failure of one Driver over `E` and `B`.
+pub type Disposition<B, E> = Result<
+    Completion<<E as Environment<B>>::RetirementRequest>,
+    DriverError<<B as Behavior>::Error, <E as Environment<B>>::Error>,
+>;
+
+/// The complete retirement of one Driver over `E` and `B`.
+pub type RetiredDriver<B, E> = DriverRetirement<
+    B,
+    <E as Environment<B>>::Residual,
+    DriverError<<B as Behavior>::Error, <E as Environment<B>>::Error>,
+    <E as Environment<B>>::RetirementRequest,
+>;
 
 /// One affine Driver. The original prepared/active owners and current acquired
 /// facts remain here while every host operation borrows them.
@@ -220,11 +237,7 @@ where
     active: Option<E::Active>,
     phase: ExecutionPhase,
     actions: Option<ActionsOf<B>>,
-    #[expect(
-        clippy::type_complexity,
-        reason = "activation retains the exact active owner, interpretation, error and residual"
-    )]
-    activation: Option<Result<(E::Active, Interpretation<E::Settlement>), (E::Error, E::Residual)>>,
+    activation: Option<Activation<E, B>>,
     interpretation: Option<Interpretation<E::Settlement>>,
     source_input: Option<E::Settlement>,
     source_received: Option<SourceCustody<E::Settlement>>,
@@ -234,12 +247,9 @@ where
     settlements: VecDeque<SettlementTurn<E::Settlement>>,
     retirement_input: Option<Vec<E::Settlement>>,
     residual: Option<E::Residual>,
-    #[expect(
-        clippy::type_complexity,
-        reason = "the primary disposition preserves the exact completion request or owning error"
-    )]
-    disposition: Option<Result<Completion<E::RetirementRequest>, DriverError<B::Error, E::Error>>>,
+    disposition: Option<Disposition<B, E>>,
     additional_failures: Vec<DriverError<B::Error, E::Error>>,
+    retirement_panics: Vec<Box<dyn Any + Send>>,
 }
 
 impl<B, E> Driver<B, E>
@@ -267,25 +277,25 @@ where
             residual: None,
             disposition: None,
             additional_failures: Vec::new(),
+            retirement_panics: Vec::new(),
         }
     }
 
     /// Borrow the selected primary completion or failure, if present.
     ///
     /// A disposition does not establish completed retirement or a residual.
-    #[expect(
-        clippy::type_complexity,
-        reason = "borrow the exact existing completion request or owning error without a second product"
-    )]
-    pub fn disposition(
-        &self,
-    ) -> Option<&Result<Completion<E::RetirementRequest>, DriverError<B::Error, E::Error>>> {
+    pub const fn disposition(&self) -> Option<&Disposition<B, E>> {
         self.disposition.as_ref()
     }
 
     /// Borrow coexisting original failures in acquisition order without discharge.
     pub fn additional_failures(&self) -> &[DriverError<B::Error, E::Error>] {
         &self.additional_failures
+    }
+
+    /// Borrow the payloads of a panicked retirement operation without discharge.
+    pub fn retirement_panics(&self) -> &[Box<dyn Any + Send>] {
+        &self.retirement_panics
     }
 
     fn reject(&mut self, error: DriverError<B::Error, E::Error>) {
@@ -328,23 +338,9 @@ where
     ///
     /// Panics if an internal ownership invariant is violated. The acquired
     /// residual and disposition are checked before their synchronous transfer.
-    #[expect(
-        clippy::type_complexity,
-        reason = "the complete retirement and surviving original Driver are distinct affine replies"
-    )]
     pub async fn receive_run(
         driver: &mut Option<Self>,
-        received: &mut Option<
-            Result<
-                DriverRetirement<
-                    B,
-                    E::Residual,
-                    DriverError<B::Error, E::Error>,
-                    E::RetirementRequest,
-                >,
-                Self,
-            >,
-        >,
+        received: &mut Option<Result<RetiredDriver<B, E>, Self>>,
     ) {
         if received.is_some() {
             return;
@@ -385,6 +381,7 @@ where
                 residual,
                 disposition,
                 additional_failures: owner.additional_failures,
+                retirement_panics: owner.retirement_panics,
             }));
         } else {
             *received = Some(Err(owner));
@@ -407,12 +404,7 @@ where
         clippy::result_large_err,
         reason = "incomplete retirement returns the exact existing owner without another allocation"
     )]
-    pub async fn run(
-        self,
-    ) -> Result<
-        DriverRetirement<B, E::Residual, DriverError<B::Error, E::Error>, E::RetirementRequest>,
-        Self,
-    > {
+    pub async fn run(self) -> Result<RetiredDriver<B, E>, Self> {
         let mut driver = Some(self);
         let mut received = None;
         Self::receive_run(&mut driver, &mut received).await;
@@ -474,14 +466,17 @@ where
             return;
         }
         match self.activation.take() {
-            Some(Ok((active, interpretation))) => {
+            Some(Ok(Activated {
+                active,
+                interpretation,
+            })) => {
                 self.active = Some(active);
                 self.interpretation = Some(interpretation);
                 if !matches!(self.phase, ExecutionPhase::Retiring) {
                     self.phase = ExecutionPhase::Initializing;
                 }
             }
-            Some(Err((error, residual))) => {
+            Some(Err(ActivationRefused { error, residual })) => {
                 self.residual = Some(residual);
                 self.reject(DriverError::Activation(error));
             }
@@ -632,8 +627,10 @@ where
                     return;
                 }
             }
-            Some((_, SettlementTurn::Retained(_))) => {
-                unreachable!("retained source rows are not selected")
+            Some((index, retained @ SettlementTurn::Retained(_))) => {
+                self.settlements.insert(index, retained);
+                self.reject(DriverError::InterpreterContractFailed);
+                return;
             }
             None if matches!(self.phase, ExecutionPhase::SettlingInitialization) => {
                 self.publish_initialization();
@@ -760,16 +757,16 @@ where
                 self.phase = ExecutionPhase::RetirementAttempted;
                 receive_operation(
                     || {
-                        <E::Active as ActiveEnvironment<B>>::retire(
-                            &mut self.active,
-                            &mut self.actions,
-                            &mut self.interpretation,
-                            &mut self.source_received,
-                            &mut self.source_index,
-                            &mut self.ingress,
-                            &mut self.retirement_input,
-                            &mut self.residual,
-                        )
+                        <E::Active as ActiveEnvironment<B>>::retire(RetirementLoans {
+                            environment: &mut self.active,
+                            actions: &mut self.actions,
+                            interpretation: &mut self.interpretation,
+                            source: &mut self.source_received,
+                            source_index: &mut self.source_index,
+                            ingress: &mut self.ingress,
+                            settlements: &mut self.retirement_input,
+                            received: &mut self.residual,
+                        })
                     },
                     &mut None,
                 )
@@ -777,10 +774,7 @@ where
             }
             _ => Vec::new(),
         };
-        for payload in failures {
-            self.additional_failures
-                .push(DriverError::RetirementPanicked(payload));
-        }
+        self.retirement_panics.extend(failures);
     }
 }
 
@@ -789,7 +783,9 @@ mod source_offer_custody {
     use super::{
         Completion, Driver, DriverError, DriverRetirement, ExecutionPhase, SettlementFailure,
     };
-    use crate::{ActionsOf, ActiveEnvironment, Environment};
+    use crate::{
+        ActionsOf, Activated, Activation, ActiveEnvironment, Environment, RetirementLoans,
+    };
     use behavior::{
         Actions, Behavior, BehaviorActed, Interpretation, ItemSettlement, MailAddr,
         MessageProtocol, Never, NoBirths, SourceCustody, SourceProgress, User,
@@ -910,9 +906,7 @@ mod source_offer_custody {
         fn activate(
             environment: &mut Option<Self>,
             actions: &mut Option<ActionsOf<SourceBehavior>>,
-            received: &mut Option<
-                Result<(Self, Interpretation<SourceSettlement>), (Never, SourceResidual)>,
-            >,
+            received: &mut Option<Activation<Self, SourceBehavior>>,
         ) -> impl Future<Output = ()> {
             let original = environment
                 .take()
@@ -924,10 +918,10 @@ mod source_offer_custody {
                 .trace
                 .borrow_mut()
                 .push(SourceObservation::ActivationReceived);
-            *received = Some(Ok((
-                original,
-                Interpretation::Complete(ItemSettlement::Accepted(actions.sends)),
-            )));
+            *received = Some(Ok(Activated {
+                active: original,
+                interpretation: Interpretation::Complete(ItemSettlement::Accepted(actions.sends)),
+            }));
             ready(())
         }
 
@@ -1069,16 +1063,17 @@ mod source_offer_custody {
             ControlFlow::Continue(())
         }
 
-        fn retire(
-            environment: &mut Option<Self>,
-            actions: &mut Option<ActionsOf<SourceBehavior>>,
-            interpretation: &mut Option<Interpretation<SourceSettlement>>,
-            received_source: &mut Option<SourceCustody<SourceSettlement>>,
-            index: &mut Option<usize>,
-            ingress: &mut Option<ControlFlow<SourceRetirement, Option<User<MailAddr, Never>>>>,
-            settlements: &mut Option<Vec<SourceSettlement>>,
-            received: &mut Option<SourceResidual>,
-        ) -> impl Future<Output = ()> {
+        fn retire(loans: RetirementLoans<'_, Self, SourceBehavior>) -> impl Future<Output = ()> {
+            let RetirementLoans {
+                environment,
+                actions,
+                interpretation,
+                source: received_source,
+                source_index: index,
+                ingress,
+                settlements,
+                received,
+            } = loans;
             environment
                 .as_ref()
                 .expect("active source environment")
@@ -1148,6 +1143,7 @@ mod source_offer_custody {
             residual: None,
             disposition: None,
             additional_failures,
+            retirement_panics,
         } = driver
         else {
             panic!("the full real Driver keeps its exact unpaid indexed source outside the queue");
@@ -1183,9 +1179,10 @@ mod source_offer_custody {
                 source,
                 observed_receipt,
                 settlements.len(),
-                additional_failures.len()
+                additional_failures.len(),
+                retirement_panics.len()
             ),
-            (source_pointer, &[41, 73][..], expected_receipt, 0, 0)
+            (source_pointer, &[41, 73][..], expected_receipt, 0, 0, 0)
         );
     }
 
@@ -1304,6 +1301,7 @@ mod source_offer_custody {
             residual,
             disposition,
             additional_failures,
+            retirement_panics,
         })) = received.take()
         else {
             panic!(
@@ -1356,8 +1354,8 @@ mod source_offer_custody {
             _ => vec![(source_pointer, vec![41, 73])],
         };
         assert_eq!(
-            (retained, additional_failures.len()),
-            (expected_retained, 0)
+            (retained, additional_failures.len(), retirement_panics.len()),
+            (expected_retained, 0, 0)
         );
         let observed = trace.borrow().clone();
         let expected = expected_source_trace(boundary, receipt, loan);

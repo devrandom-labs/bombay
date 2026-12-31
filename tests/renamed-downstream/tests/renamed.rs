@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use actor_runtime::actors::ActorExt;
 use actor_runtime::behavior::{
     Actions, BehaviorActed, CreateChild, CreationSequence, Creations, EstablishedDelivery,
-    EstablishedRecipient, Here, Inside, Never, NoBirths, NoSends, Step, Stopped, User,
-    delegate_transition, initialize,
+    EstablishedRecipient, Never, NoBirths, NoSends, Step, Stopped, User, delegate_transition,
+    initialize,
 };
 use actor_runtime::blocking::{self, BlockingLimiter};
 use actor_runtime::ports::identity::{
@@ -25,10 +25,9 @@ use actor_runtime::ports::identity::{
 use actor_runtime::prelude::{Protocol, StopOnShutdown};
 use actor_runtime::{
     ActorFailureAssessment, ActorNodeKind, ActorNodeStatus, ActorNotificationReceipts, ActorRef,
-    ActorRegistration, Answer, App, AppSubsystem, ApplicationIdentity, ApplicationStopState,
-    BuiltApp, HasActor, LaunchError, LaunchPhase, LocalCallError, Registrations, ReplyHandle,
-    RetirementAssessment, Snapshot, SnapshotWriter, StartupBuilder, StartupContext,
-    SupervisionStrategy, SupervisorGroup,
+    Answer, App, ApplicationIdentity, ApplicationStopState, ApplicationStore, LaunchError,
+    LaunchPhase, LocalCallError, OpenApp, ReplyHandle, RetirementAssessment, Snapshot,
+    SnapshotWriter, StartupError, SupervisionStrategy, SupervisorGroup,
 };
 
 // These caller-owned names must not capture paths emitted by the macros.
@@ -254,7 +253,10 @@ fn renamed_macros_keep_their_owner_paths_and_typed_products() {
 #[actor_runtime::test]
 async fn renamed_births_preserve_native_child_custody() {
     let observed = Arc::new(Observed::default());
-    let mut app = within(App::new().start())
+    let app = within(App::begin().open())
+        .await
+        .expect("the renamed application starts");
+    let mut app = within(app.ready())
         .await
         .expect("the renamed application starts");
 
@@ -289,21 +291,24 @@ async fn renamed_births_preserve_native_child_custody() {
 #[actor_runtime::test]
 async fn renamed_external_actors_keep_inferred_replies_and_truthful_origins() {
     let observed = Arc::new(Observed::default());
-    let app = within(
-        App::new()
-            .actor(
-                Tally {
-                    value: 5,
-                    observed: Arc::clone(&observed),
-                }
-                .stop_on_shutdown(),
-            )
-            .start(),
+    let mut app = within(App::begin().open())
+        .await
+        .expect("the renamed application starts");
+    let stop_on_shutdown = within(
+        app.actor(
+            Tally {
+                value: 5,
+                observed: Arc::clone(&observed),
+            }
+            .stop_on_shutdown(),
+        ),
     )
     .await
     .expect("the renamed application starts");
-    let tally = app
-        .actor::<StopOnShutdown<Tally>, _>()
+    let app = within(app.ready())
+        .await
+        .expect("the renamed application starts");
+    let tally = stop_on_shutdown
         .recipient()
         .expect("a single actor has an exact recipient");
     let sender = app
@@ -360,10 +365,15 @@ async fn renamed_external_actors_keep_inferred_replies_and_truthful_origins() {
 
 #[actor_runtime::test]
 async fn renamed_method_actor_answers_through_its_generated_client() {
-    let app = within(App::new().actor(Ledger { total: 5 }).start())
+    let mut app = within(App::begin().open())
         .await
         .expect("the renamed application starts");
-    let ledger = app.actor::<Ledger, _>();
+    let ledger = within(app.actor(Ledger { total: 5 }))
+        .await
+        .expect("the renamed application starts");
+    let app = within(app.ready())
+        .await
+        .expect("the renamed application starts");
 
     let recorded = within(ledger.record(8))
         .await
@@ -381,10 +391,15 @@ async fn renamed_method_actor_answers_through_its_generated_client() {
 
 #[actor_runtime::test]
 async fn renamed_generic_actor_answers_an_async_method_through_its_generated_client() {
-    let app = within(App::new().actor(Exchange { rates: Flat(3) }).start())
+    let mut app = within(App::begin().open())
         .await
         .expect("the renamed application starts");
-    let exchange = app.actor::<Exchange<Flat>, _>();
+    let exchange = within(app.actor(Exchange { rates: Flat(3) }))
+        .await
+        .expect("the renamed application starts");
+    let app = within(app.ready())
+        .await
+        .expect("the renamed application starts");
 
     let converted = within(exchange.convert(5))
         .await
@@ -413,41 +428,17 @@ impl Teller {
     }
 }
 
-/// A builder a library exports: it names the registrations it reads, never
-/// the application that holds them.
-struct TellerBuilder;
-
-impl<Actors, Store, Identity, LedgerIndex, ExchangeIndex>
-    StartupBuilder<Actors, Store, Identity, (LedgerIndex, ExchangeIndex)> for TellerBuilder
+/// Registers a teller over actors that already run, on whichever application it is given,
+/// as a function another crate exports would.
+async fn open_teller<Store, Identity>(
+    app: &mut OpenApp<Store, Identity>,
+    teller: Teller,
+) -> Result<ActorRef<Teller>, StartupError>
 where
-    Actors: Registrations<Identity>
-        + HasActor<Ledger, LedgerIndex>
-        + HasActor<Exchange<Flat>, ExchangeIndex>,
+    Store: ApplicationStore,
     Identity: ApplicationIdentity,
 {
-    type Registration = Teller;
-
-    fn build(self, context: &StartupContext<'_, Actors, Store, Identity>) -> Teller {
-        Teller {
-            ledger: context.actor::<Ledger, LedgerIndex>(),
-            exchange: context.actor::<Exchange<Flat>, ExchangeIndex>(),
-        }
-    }
-}
-
-/// Registers a teller on whichever application it is given, as a function
-/// another crate exports would: its return type is written out in full.
-fn with_teller<Actors, Store, Identity, Indices>(
-    app: App<Actors, Store, Identity>,
-) -> BuiltApp<TellerBuilder, Indices, ActorRegistration, Actors, Store, Identity>
-where
-    Actors: Registrations<Identity>,
-    Store: Clone + Send + 'static,
-    Identity: ApplicationIdentity,
-    TellerBuilder: StartupBuilder<Actors, Store, Identity, Indices, Registration = Teller>,
-    Indices: 'static,
-{
-    app.actor_built(TellerBuilder)
+    app.actor(teller).await
 }
 
 /// A group of registrations a library exports for any application that
@@ -456,44 +447,57 @@ struct Banking {
     rate: u64,
 }
 
-impl<Actors, Store, Identity, LedgerIndex> AppSubsystem<Actors, Store, Identity, LedgerIndex>
-    for Banking
-where
-    Actors: Registrations<Identity> + HasActor<Ledger, LedgerIndex>,
-    Store: Clone + Send + 'static,
-    Identity: ApplicationIdentity,
-    LedgerIndex: 'static,
-{
-    type Installed = BuiltApp<
-        TellerBuilder,
-        (Inside<LedgerIndex>, Here),
-        ActorRegistration,
-        (Exchange<Flat>, Actors),
-        Store,
-        Identity,
-    >;
+/// What [`Banking`] registered.
+struct OpenBanking {
+    exchange: ActorRef<Exchange<Flat>>,
+    teller: ActorRef<Teller>,
+}
 
-    fn install(self, app: App<Actors, Store, Identity>) -> Self::Installed {
-        app.actor(Exchange {
-            rates: Flat(self.rate),
-        })
-        .actor_built(TellerBuilder)
+impl Banking {
+    async fn open<Store, Identity>(
+        self,
+        app: &mut OpenApp<Store, Identity>,
+        ledger: ActorRef<Ledger>,
+    ) -> Result<OpenBanking, StartupError>
+    where
+        Store: ApplicationStore,
+        Identity: ApplicationIdentity,
+    {
+        let rates = Flat(self.rate);
+        let exchange = app.actor(Exchange { rates }).await?;
+        let teller = Teller {
+            ledger,
+            exchange: exchange.clone(),
+        };
+        let teller = open_teller(app, teller).await?;
+        Ok(OpenBanking { exchange, teller })
     }
 }
 
 #[actor_runtime::test]
-async fn renamed_generic_startup_builder_resolves_dependencies_at_any_position() {
-    let ledger_first = App::new()
-        .actor(Ledger { total: 1 })
-        .actor(Exchange { rates: Flat(3) });
-    let app = within(with_teller(ledger_first).start())
+async fn renamed_generic_function_registers_an_actor_over_dependencies_started_in_any_order() {
+    let mut app = within(App::begin().open())
+        .await
+        .expect("the application with the ledger registered first opens");
+    let ledger = within(app.actor(Ledger { total: 1 }))
+        .await
+        .expect("the ledger starts");
+    let exchange = within(app.actor(Exchange { rates: Flat(3) }))
+        .await
+        .expect("the exchange starts");
+    let teller = Teller {
+        ledger: ledger.clone(),
+        exchange,
+    };
+    let teller = within(open_teller(&mut app, teller))
+        .await
+        .expect("the teller starts");
+    let app = within(app.ready())
         .await
         .expect("the application with the ledger registered first starts");
-    let deposited = within(app.actor::<Teller, _>().deposit(4))
-        .await
-        .expect("the teller answers");
+    let deposited = within(teller.deposit(4)).await.expect("the teller answers");
     assert_eq!(deposited, Some(13));
-    let total = within(app.actor::<Ledger, _>().total())
+    let total = within(ledger.total())
         .await
         .expect("the ledger answers its total");
     assert_eq!(total, 13);
@@ -501,15 +505,22 @@ async fn renamed_generic_startup_builder_resolves_dependencies_at_any_position()
         .await
         .expect("the renamed application retires clean");
 
-    let exchange_first = App::new()
-        .actor(Exchange { rates: Flat(2) })
-        .actor(Ledger { total: 10 });
-    let app = within(with_teller(exchange_first).start())
+    let mut app = within(App::begin().open())
+        .await
+        .expect("the application with the exchange registered first opens");
+    let exchange = within(app.actor(Exchange { rates: Flat(2) }))
+        .await
+        .expect("the exchange starts");
+    let ledger = within(app.actor(Ledger { total: 10 }))
+        .await
+        .expect("the ledger starts");
+    let teller = within(open_teller(&mut app, Teller { ledger, exchange }))
+        .await
+        .expect("the teller starts");
+    let app = within(app.ready())
         .await
         .expect("the application with the exchange registered first starts");
-    let deposited = within(app.actor::<Teller, _>().deposit(6))
-        .await
-        .expect("the teller answers");
+    let deposited = within(teller.deposit(6)).await.expect("the teller answers");
     assert_eq!(deposited, Some(22));
     within(app.shutdown())
         .await
@@ -517,20 +528,24 @@ async fn renamed_generic_startup_builder_resolves_dependencies_at_any_position()
 }
 
 #[actor_runtime::test]
-async fn renamed_generic_subsystem_installs_on_any_application_holding_its_dependency() {
-    let app = within(
-        App::new()
-            .actor(Ledger { total: 2 })
-            .install(Banking { rate: 5 })
-            .start(),
-    )
-    .await
-    .expect("the application with the ledger registered last starts");
-    let deposited = within(app.actor::<Teller, _>().deposit(3))
+async fn renamed_generic_subsystem_opens_on_any_application_holding_its_dependency() {
+    let mut app = within(App::begin().open())
+        .await
+        .expect("the application with the ledger registered last opens");
+    let ledger = within(app.actor(Ledger { total: 2 }))
+        .await
+        .expect("the ledger starts");
+    let OpenBanking { exchange, teller } = within(Banking { rate: 5 }.open(&mut app, ledger))
+        .await
+        .expect("the subsystem starts");
+    let app = within(app.ready())
+        .await
+        .expect("the application with the ledger registered last starts");
+    let deposited = within(teller.deposit(3))
         .await
         .expect("the installed teller answers");
     assert_eq!(deposited, Some(17));
-    let converted = within(app.actor::<Exchange<Flat>, _>().convert(7))
+    let converted = within(exchange.convert(7))
         .await
         .expect("the installed exchange answers");
     assert_eq!(converted, 35);
@@ -539,20 +554,26 @@ async fn renamed_generic_subsystem_installs_on_any_application_holding_its_depen
         .expect("the renamed application retires clean");
 
     let Snapshot { writer, reader } = Snapshot::new(0);
-    let app = within(
-        App::new()
-            .actor(Ledger { total: 40 })
-            .actor(Quotes { published: writer })
-            .install(Banking { rate: 4 })
-            .start(),
-    )
-    .await
-    .expect("the application with the ledger registered deeper starts");
-    let deposited = within(app.actor::<Teller, _>().deposit(9))
+    let mut app = within(App::begin().open())
+        .await
+        .expect("the application with the ledger registered deeper opens");
+    let ledger = within(app.actor(Ledger { total: 40 }))
+        .await
+        .expect("the ledger starts");
+    let quotes = within(app.actor(Quotes { published: writer }))
+        .await
+        .expect("the quotes start");
+    let banking = within(Banking { rate: 4 }.open(&mut app, ledger))
+        .await
+        .expect("the subsystem starts");
+    let app = within(app.ready())
+        .await
+        .expect("the application with the ledger registered deeper starts");
+    let deposited = within(banking.teller.deposit(9))
         .await
         .expect("the installed teller answers");
     assert_eq!(deposited, Some(76));
-    let quoted = within(app.actor::<Quotes, _>().quote(8))
+    let quoted = within(quotes.quote(8))
         .await
         .expect("the earlier registration still answers");
     assert_eq!(quoted, 8);
@@ -577,10 +598,16 @@ impl Quotes {
 #[actor_runtime::main(worker_threads = 2)]
 async fn serve_one_quote(price: u64) -> Result<u64, blocking::BlockingError> {
     let Snapshot { writer, reader } = Snapshot::new(0);
-    let app = within(App::new().actor(Quotes { published: writer }).start())
+    let mut app = within(App::begin().open())
         .await
         .expect("the renamed application starts");
-    let answered = within(app.actor::<Quotes, _>().quote(price))
+    let quotes = within(app.actor(Quotes { published: writer }))
+        .await
+        .expect("the renamed application starts");
+    let app = within(app.ready())
+        .await
+        .expect("the renamed application starts");
+    let answered = within(quotes.quote(price))
         .await
         .expect("the quotes answer");
     assert_eq!(answered, price);
@@ -737,21 +764,25 @@ impl Picker {
 
 #[actor_runtime::test]
 async fn renamed_supervisor_group_restarts_its_later_member_and_is_inspected() {
-    let app = within(
-        App::new()
-            .supervisor(
-                SupervisorGroup::rest_for_one()
-                    .actor(Stock { held: 5 })
-                    .actor_with(|group| Picker {
-                        stock: group.actor::<Stock, _>(),
-                    }),
-            )
-            .start(),
+    let mut app = within(App::begin().open())
+        .await
+        .expect("the renamed application starts");
+    let group = within(
+        app.supervisor(
+            SupervisorGroup::rest_for_one()
+                .actor(Stock { held: 5 })
+                .actor_with(|group| Picker {
+                    stock: group.actor::<Stock, _>(),
+                }),
+        ),
     )
     .await
     .expect("the renamed application starts");
-    let stock = app.actor::<Stock, _>();
-    let picker = app.actor::<Picker, _>();
+    let app = within(app.ready())
+        .await
+        .expect("the renamed application starts");
+    let stock = group.actor::<Stock, _>();
+    let picker = group.actor::<Picker, _>();
     let added = within(stock.add(3)).await.expect("the stock answers");
     assert_eq!(added, 8);
     let stocked = within(picker.stocked())
@@ -778,7 +809,7 @@ async fn renamed_supervisor_group_restarts_its_later_member_and_is_inspected() {
 
     let tree = within(async {
         loop {
-            let tree = app.inspect();
+            let tree = app.supervision_tree();
             if tree.nodes.iter().any(|node| node.restarts == 1) {
                 break tree;
             }

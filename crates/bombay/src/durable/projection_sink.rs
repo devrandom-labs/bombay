@@ -1,4 +1,4 @@
-//! Zero-RAM-bloat external projection sinks ([`App::projection_sink`](crate::App::projection_sink))
+//! Zero-RAM-bloat external projection sinks ([`OpenApp::projection_sink`](crate::OpenApp::projection_sink))
 //! and shared `$all` log-following utilities.
 
 mod publication;
@@ -15,8 +15,7 @@ use std::sync::Arc;
 use futures_util::{FutureExt, StreamExt};
 use mnesis::DomainEvent;
 use mnesis_store::checkpoint::{
-    CheckpointError, CheckpointHydrated, CheckpointMode, CheckpointRejection, CheckpointStore,
-    CheckpointWrite,
+    CheckpointHydrated, CheckpointMode, CheckpointRejection, CheckpointStore, CheckpointWrite,
 };
 use mnesis_store::inbox::PolicyInbox;
 use mnesis_store::{
@@ -24,8 +23,10 @@ use mnesis_store::{
     StreamKey, Subscription, WakeSource,
 };
 use tokio::task::yield_now;
+use tokio::time::sleep;
 
 use super::error_cause::SharedError;
+use super::follow::{Paused, Setback, load_until_answered, pause, store_backoff};
 use super::mnesis_port::Streams;
 use super::projection::worker::{
     FailureOrigin, FollowEnd, FollowError, FollowGoal, ProjectionFailure, panic_detail,
@@ -34,7 +35,7 @@ use super::projection::{
     CheckpointId, ProjectionOwner, ProjectionSchemaPolicy, ProjectionStatus,
     ProjectionStreamFilter, StreamSelection, UnsupportedFilter, push_framed, store_scoped_key,
 };
-use crate::local::outbox_relay::OutboxRetryPolicy;
+use super::retry::Backoff;
 use crate::ports::identity::ProtocolName;
 
 pub(crate) use publication::SinkPublication;
@@ -43,6 +44,10 @@ pub use publication::{ProjectedEvent, ProjectionProgress, SinkCatchUpError, Sink
 const SINK_CHECKPOINT_PREFIX: &[u8] = b"bombay/durable/projection_sink/v1\0";
 pub(crate) const MAX_SINK_BATCH: usize = 256;
 pub(crate) const LIVE_SKIPPED_CHECKPOINT_CADENCE: u32 = 256;
+/// How often the checkpoint of an applied batch is written again before the sink
+/// reopens and applies the batch a second time. The pauses add up to about 1.5 to 3 s,
+/// well inside a shutdown.
+const MAX_CHECKPOINT_REPEATS: usize = 4;
 
 pub(crate) type LogItem<Backend> = Result<
     Step<(
@@ -108,10 +113,20 @@ where
         <Codec as Decode<Event>>::decode(codec, envelope)
     }))
     .map_err(|payload| sink_panicked(&*payload))?;
-    decoded.map_err(|cause| ProjectionFailure {
-        origin: FailureOrigin::ReadSideError,
-        cause: SharedError::new(cause),
-    })
+    decoded.map_err(ProjectionFailure::read_side)
+}
+
+/// When a [`ProjectionSink`] applies the events it missed while its
+/// application was down.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SinkCatchUp {
+    /// While the application starts, before any mesh route is declared.
+    BeforeExposure,
+    /// Once every mesh route is declared, for a sink that publishes to the
+    /// mesh: published earlier, an event reaches no subscriber and yet counts
+    /// as applied. [`OpenApp::ready`](crate::OpenApp::ready) declares the routes and
+    /// returns once the sink caught up.
+    AfterExposure,
 }
 
 /// External at-least-once event sink (e.g. Tantivy full-text index or external
@@ -130,6 +145,9 @@ pub trait ProjectionSink: Send + Sync + 'static {
     /// [`ProjectionSinkHosting::schema_version`].
     const SCHEMA_VERSION: NonZeroU32 = NonZeroU32::MIN;
 
+    /// When this sink catches up as its application starts.
+    const CATCH_UP: SinkCatchUp = SinkCatchUp::BeforeExposure;
+
     /// Fast pre-decode filter on `(stream, event_type)`.
     fn accepts(&self, _stream: &StreamKey, _event_type: &str) -> bool {
         true
@@ -142,7 +160,7 @@ pub trait ProjectionSink: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'a;
 }
 
-/// Configuration of one external [`ProjectionSink`] for [`App::projection_sink`](crate::App::projection_sink).
+/// Configuration of one external [`ProjectionSink`] for [`OpenApp::projection_sink`](crate::OpenApp::projection_sink).
 pub struct ProjectionSinkHosting<S: ProjectionSink> {
     name: ProtocolName,
     owner: ProjectionOwner,
@@ -199,7 +217,7 @@ impl<S: ProjectionSink> ProjectionSinkHosting<S> {
         &self.owner
     }
 
-    pub(crate) fn checkpoint_id<Authority>(&self, streams: &Streams<Authority>) -> CheckpointId {
+    pub(crate) fn checkpoint_id(&self, streams: &Streams) -> CheckpointId {
         let mut key = store_scoped_key(SINK_CHECKPOINT_PREFIX, streams);
         match &self.owner {
             ProjectionOwner::SingleProcess => key.push(0),
@@ -213,9 +231,9 @@ impl<S: ProjectionSink> ProjectionSinkHosting<S> {
         CheckpointId::new(&self.name, key)
     }
 
-    pub(crate) fn selection<Authority>(
+    pub(crate) fn selection(
         &self,
-        streams: &Streams<Authority>,
+        streams: &Streams,
     ) -> Result<StreamSelection, UnsupportedFilter> {
         self.stream_filter.resolve(streams)
     }
@@ -274,82 +292,98 @@ pub(crate) struct LoadedCursor<Pos> {
     pub(crate) mode: CheckpointMode,
 }
 
+impl<Pos> LoadedCursor<Pos> {
+    /// Before the first checkpoint was read, or when there is none.
+    pub(crate) const fn unread() -> Self {
+        Self {
+            observed: None,
+            expected_revision: None,
+            mode: CheckpointMode::Advance,
+        }
+    }
+}
+
+/// A stored checkpoint, before a policy decides about one of another schema.
+pub(crate) enum StoredCursor<Pos> {
+    Current(LoadedCursor<Pos>),
+    OtherSchema {
+        revision: core::num::NonZeroU64,
+        stored: NonZeroU32,
+        requested: NonZeroU32,
+    },
+}
+
+impl<Pos> StoredCursor<Pos> {
+    pub(crate) async fn read<Backend>(
+        store: &Store<Backend>,
+        checkpoint_id: &CheckpointId,
+        requested: NonZeroU32,
+    ) -> Result<Self, Setback>
+    where
+        Backend: RawEventStore<AllPosition = Pos> + CheckpointStore<Vec<u8>, Pos>,
+    {
+        let hydrated: CheckpointHydrated<Vec<u8>, Pos> = store
+            .hydrate_checkpoint(checkpoint_id, requested)
+            .await
+            .map_err(Setback::of_store)?;
+        Ok(match hydrated {
+            CheckpointHydrated::Absent => Self::Current(LoadedCursor::unread()),
+            CheckpointHydrated::Found {
+                revision, position, ..
+            } => Self::Current(LoadedCursor {
+                observed: Some(position),
+                expected_revision: Some(revision),
+                mode: CheckpointMode::Advance,
+            }),
+            CheckpointHydrated::Stale {
+                revision,
+                stored_schema,
+            } => Self::OtherSchema {
+                revision,
+                stored: stored_schema,
+                requested,
+            },
+        })
+    }
+
+    pub(crate) fn under(
+        self,
+        policy: ProjectionSchemaPolicy,
+    ) -> Result<LoadedCursor<Pos>, Setback> {
+        match (self, policy) {
+            (Self::Current(cursor), _) => Ok(cursor),
+            (
+                Self::OtherSchema {
+                    stored, requested, ..
+                },
+                ProjectionSchemaPolicy::FailClosed,
+            ) => Err(Setback::of_rejection(CheckpointRejection::SchemaMismatch {
+                stored,
+                requested,
+            })),
+            (Self::OtherSchema { revision, .. }, ProjectionSchemaPolicy::RebuildOnMismatch) => {
+                Ok(LoadedCursor {
+                    observed: None,
+                    expected_revision: Some(revision),
+                    mode: CheckpointMode::Rebuild,
+                })
+            }
+        }
+    }
+}
+
 pub(crate) async fn load_raw_cursor<Backend>(
     store: &Store<Backend>,
     checkpoint_id: &CheckpointId,
     schema_version: NonZeroU32,
     policy: ProjectionSchemaPolicy,
-) -> Result<LoadedCursor<Backend::AllPosition>, ProjectionFailure>
+) -> Result<LoadedCursor<Backend::AllPosition>, Setback>
 where
     Backend: RawEventStore + CheckpointStore<Vec<u8>, <Backend as RawEventStore>::AllPosition>,
 {
-    let hydrated: CheckpointHydrated<Vec<u8>, Backend::AllPosition> = store
-        .hydrate_checkpoint(checkpoint_id, schema_version)
-        .await
-        .map_err(|cause| ProjectionFailure {
-            origin: FailureOrigin::Store,
-            cause: SharedError::new(cause),
-        })?;
-    match hydrated {
-        CheckpointHydrated::Absent => Ok(LoadedCursor {
-            observed: None,
-            expected_revision: None,
-            mode: CheckpointMode::Advance,
-        }),
-        CheckpointHydrated::Found {
-            revision, position, ..
-        } => Ok(LoadedCursor {
-            observed: Some(position),
-            expected_revision: Some(revision),
-            mode: CheckpointMode::Advance,
-        }),
-        CheckpointHydrated::Stale {
-            revision,
-            stored_schema,
-        } => match policy {
-            ProjectionSchemaPolicy::FailClosed => Err(ProjectionFailure {
-                origin: FailureOrigin::ReadSideError,
-                cause: SharedError::new(CheckpointRejection::SchemaMismatch {
-                    stored: stored_schema,
-                    requested: schema_version,
-                }),
-            }),
-            ProjectionSchemaPolicy::RebuildOnMismatch => Ok(LoadedCursor {
-                observed: None,
-                expected_revision: Some(revision),
-                mode: CheckpointMode::Rebuild,
-            }),
-        },
-    }
-}
-
-pub(crate) fn raw_checkpoint_failure<StoreError>(
-    error: CheckpointError<StoreError>,
-) -> ProjectionFailure
-where
-    StoreError: core::error::Error + Send + Sync + 'static,
-{
-    match error {
-        CheckpointError::Store(cause) => ProjectionFailure {
-            origin: FailureOrigin::Store,
-            cause: SharedError::new(cause),
-        },
-        CheckpointError::Rejected(
-            rejection @ (CheckpointRejection::NonIncreasingPosition
-            | CheckpointRejection::RevisionOverflow),
-        ) => ProjectionFailure {
-            origin: FailureOrigin::Store,
-            cause: SharedError::new(rejection),
-        },
-        CheckpointError::Rejected(rejection) => ProjectionFailure {
-            origin: FailureOrigin::ReadSideError,
-            cause: SharedError::new(rejection),
-        },
-        other => ProjectionFailure {
-            origin: FailureOrigin::ReadSideError,
-            cause: SharedError::new(other),
-        },
-    }
+    StoredCursor::read(store, checkpoint_id, schema_version)
+        .await?
+        .under(policy)
 }
 
 pub(crate) fn sink_panicked(payload: &(dyn Any + Send)) -> ProjectionFailure {
@@ -359,15 +393,16 @@ pub(crate) fn sink_panicked(payload: &(dyn Any + Send)) -> ProjectionFailure {
     }
 }
 
-enum SinkInterruption {
-    Conflict,
-    Failed(ProjectionFailure),
+fn count_overflow() -> ProjectionFailure {
+    ProjectionFailure::read_side(FollowError::FoldCountOverflow)
 }
 
-impl From<ProjectionFailure> for SinkInterruption {
-    fn from(failure: ProjectionFailure) -> Self {
-        Self::Failed(failure)
-    }
+/// A batch the sink applied whose checkpoint is not stored yet.
+///
+/// While the store applies nothing, only its checkpoint write is repeated.
+struct AppliedBatch<Position> {
+    position: Position,
+    events: usize,
 }
 
 pub(crate) struct ProjectionSinkWorker<S, Backend, Codec>
@@ -390,7 +425,8 @@ where
     status: ProjectionStatus,
     applied_events: u64,
     applied_batches: u64,
-    conflicts: u32,
+    /// Grows until this worker writes a checkpoint again.
+    backoff: Backoff,
 }
 
 impl<S, Backend, Codec> ProjectionSinkWorker<S, Backend, Codec>
@@ -405,14 +441,19 @@ where
         hosting: ProjectionSinkHosting<S>,
         checkpoint: CheckpointId,
         streams: StreamSelection,
-        mut stop: Pin<&mut Stop>,
+        stop: Pin<&mut Stop>,
     ) -> Result<Option<Self>, ProjectionFailure> {
         let schema_version = hosting.schema_version;
         let schema_policy = hosting.schema_policy;
-        let cursor = tokio::select! {
-            biased;
-            () = stop.as_mut() => return Ok(None),
-            loaded = load_raw_cursor(&store, &checkpoint, schema_version, schema_policy) => loaded?,
+        let mut backoff = store_backoff();
+        let loaded = load_until_answered(
+            || load_raw_cursor(&store, &checkpoint, schema_version, schema_policy),
+            &mut backoff,
+            stop,
+        )
+        .await?;
+        let Some(cursor) = loaded else {
+            return Ok(None);
         };
         let last_seen_pos = cursor.observed;
         Ok(Some(Self {
@@ -430,7 +471,7 @@ where
             status: ProjectionStatus::CatchingUp,
             applied_events: 0,
             applied_batches: 0,
-            conflicts: 0,
+            backoff,
         }))
     }
 
@@ -451,7 +492,7 @@ where
         goal: FollowGoal,
         mut stop: Pin<&mut Stop>,
     ) -> Result<FollowEnd, ProjectionFailure> {
-        let followed = AssertUnwindSafe(self.follow_through_conflicts(goal, stop.as_mut()))
+        let followed = AssertUnwindSafe(self.follow_through_setbacks(goal, stop.as_mut()))
             .catch_unwind()
             .await
             .unwrap_or_else(|payload| Err(ProjectionFailure::worker_panicked(&*payload)));
@@ -461,7 +502,7 @@ where
         followed
     }
 
-    async fn follow_through_conflicts<Stop: Future<Output = ()> + Send>(
+    async fn follow_through_setbacks<Stop: Future<Output = ()> + Send>(
         &mut self,
         goal: FollowGoal,
         mut stop: Pin<&mut Stop>,
@@ -473,26 +514,28 @@ where
         loop {
             match self.follow_once(goal, stop.as_mut()).await {
                 Ok(end) => return Ok(end),
-                Err(SinkInterruption::Failed(failure)) => return Err(failure),
-                Err(SinkInterruption::Conflict) => {}
+                Err(Setback::Failed(failure)) => return Err(failure),
+                Err(Setback::Conflict | Setback::Refused) => {}
             }
-            self.conflicts = self.conflicts.saturating_add(1);
             if self.status == ProjectionStatus::Live {
                 self.status = ProjectionStatus::Reloading;
                 self.publication.publish(self.progress());
             }
-            let backoff = OutboxRetryPolicy::standard().backoff_for_attempt(self.conflicts);
-            tokio::select! {
-                biased;
-                () = stop.as_mut() => return Ok(FollowEnd::StopRequested),
-                () = tokio::time::sleep(backoff) => {}
+            if pause(&mut self.backoff, stop.as_mut()).await == Paused::StopRequested {
+                return Ok(FollowEnd::StopRequested);
             }
-            let reloaded = tokio::select! {
-                biased;
-                () = stop.as_mut() => return Ok(FollowEnd::StopRequested),
-                loaded = load_raw_cursor(&self.store, &self.checkpoint, self.schema_version, policy) => loaded,
+            let (store, checkpoint) = (&self.store, &self.checkpoint);
+            let schema_version = self.schema_version;
+            let reloaded = load_until_answered(
+                || load_raw_cursor(store, checkpoint, schema_version, policy),
+                &mut self.backoff,
+                stop.as_mut(),
+            )
+            .await?;
+            let Some(cursor) = reloaded else {
+                return Ok(FollowEnd::StopRequested);
             };
-            self.cursor = reloaded?;
+            self.cursor = cursor;
             self.last_seen_pos = self.cursor.observed;
             self.skipped_since_checkpoint = 0;
         }
@@ -502,15 +545,15 @@ where
         &mut self,
         goal: FollowGoal,
         stop: Pin<&mut Stop>,
-    ) -> Result<FollowEnd, SinkInterruption> {
+    ) -> Result<FollowEnd, Setback> {
         match self.follow_log(goal, stop).await? {
             // The subscription is dropped before the final checkpoint so a read it
             // left pending cannot hold the store's fair lock ahead of the write.
             // A checkpoint conflict at shutdown means a peer stored a newer cursor;
-            // never propagate `Conflict` back to re-poll the already-completed `stop`.
+            // no setback may lead back to polling the already-completed `stop`.
             FollowEnd::StopRequested => match self.checkpoint_skipped_if_needed().await {
-                Ok(()) | Err(SinkInterruption::Conflict) => Ok(FollowEnd::StopRequested),
-                Err(err @ SinkInterruption::Failed(_)) => Err(err),
+                Ok(()) | Err(Setback::Conflict | Setback::Refused) => Ok(FollowEnd::StopRequested),
+                Err(failed @ Setback::Failed(_)) => Err(failed),
             },
             reached @ FollowEnd::ReachedLiveTail => Ok(reached),
         }
@@ -520,13 +563,10 @@ where
         &mut self,
         goal: FollowGoal,
         mut stop: Pin<&mut Stop>,
-    ) -> Result<FollowEnd, SinkInterruption> {
+    ) -> Result<FollowEnd, Setback> {
         let log = Subscription::new(&self.store)
             .subscribe_all(self.cursor.observed)
-            .map_err(|cause| ProjectionFailure {
-                origin: FailureOrigin::Store,
-                cause: SharedError::new(cause),
-            })?;
+            .map_err(Setback::of_store)?;
         let mut log = pin!(log);
         let mut buffered = VecDeque::new();
         let mut batch = Vec::new();
@@ -587,7 +627,7 @@ where
         buffered: &mut VecDeque<NextLogStep<Backend>>,
         batch: &mut Vec<ProjectedEvent<S::Event>>,
         batch_last_pos: &mut Option<Backend::AllPosition>,
-    ) -> Result<bool, SinkInterruption> {
+    ) -> Result<bool, Setback> {
         let mut saw_caught_up = false;
         self.collect_item(first, batch, batch_last_pos, &mut saw_caught_up)?;
         let mut drained = 1_usize;
@@ -602,7 +642,7 @@ where
         Ok(saw_caught_up)
     }
 
-    async fn finish_iteration(&mut self, saw_caught_up: bool) -> Result<(), SinkInterruption> {
+    async fn finish_iteration(&mut self, saw_caught_up: bool) -> Result<(), Setback> {
         if saw_caught_up && self.status != ProjectionStatus::Live {
             self.checkpoint_skipped_if_needed().await?;
             self.status = ProjectionStatus::Live;
@@ -626,29 +666,18 @@ where
         batch: &mut Vec<ProjectedEvent<S::Event>>,
         batch_last_pos: &mut Option<Backend::AllPosition>,
         saw_caught_up: &mut bool,
-    ) -> Result<(), SinkInterruption> {
+    ) -> Result<(), Setback> {
         let Some(delivered) = item else {
-            return Err(ProjectionFailure {
-                origin: FailureOrigin::Store,
-                cause: SharedError::new(FollowError::SubscriptionEnded),
-            }
-            .into());
+            return Err(ProjectionFailure::store(FollowError::SubscriptionEnded).into());
         };
-        match delivered.map_err(|cause| ProjectionFailure {
-            origin: FailureOrigin::Store,
-            cause: SharedError::new(cause),
-        })? {
+        match delivered.map_err(Setback::of_store)? {
             Step::Event((position, stream, envelope)) => {
                 if self
                     .last_seen_pos
                     .as_ref()
                     .is_some_and(|prev| position <= *prev)
                 {
-                    return Err(ProjectionFailure {
-                        origin: FailureOrigin::Store,
-                        cause: SharedError::new(FollowError::PositionRegressed),
-                    }
-                    .into());
+                    return Err(ProjectionFailure::store(FollowError::PositionRegressed).into());
                 }
                 self.last_seen_pos = Some(position);
                 let sink = &self.sink;
@@ -664,7 +693,10 @@ where
                     });
                     *batch_last_pos = Some(position);
                 } else {
-                    self.skipped_since_checkpoint = self.skipped_since_checkpoint.saturating_add(1);
+                    self.skipped_since_checkpoint = self
+                        .skipped_since_checkpoint
+                        .checked_add(1)
+                        .ok_or_else(count_overflow)?;
                 }
                 Ok(())
             }
@@ -679,7 +711,7 @@ where
         &mut self,
         batch: &mut Vec<ProjectedEvent<S::Event>>,
         batch_last_pos: &mut Option<Backend::AllPosition>,
-    ) -> Result<(), SinkInterruption> {
+    ) -> Result<(), Setback> {
         if batch.is_empty() {
             return Ok(());
         }
@@ -690,30 +722,52 @@ where
         let applied = AssertUnwindSafe(self.sink.apply_batch(batch))
             .catch_unwind()
             .await
-            .map_err(|payload| SinkInterruption::from(sink_panicked(&*payload)))?;
-        applied.map_err(|cause| ProjectionFailure {
-            origin: FailureOrigin::ReadSideError,
-            cause: SharedError::new(cause),
-        })?;
-        self.save_cursor(target_pos).await?;
-        let batch_len = u64::try_from(batch.len()).unwrap_or(u64::MAX);
+            .map_err(|payload| sink_panicked(&*payload))?;
+        applied.map_err(ProjectionFailure::read_side)?;
+        let applied = AppliedBatch {
+            position: target_pos,
+            events: batch.len(),
+        };
         batch.clear();
-        self.applied_events =
-            self.applied_events
-                .checked_add(batch_len)
-                .ok_or_else(|| ProjectionFailure {
-                    origin: FailureOrigin::ReadSideError,
-                    cause: SharedError::new(FollowError::FoldCountOverflow),
-                })?;
-        self.applied_batches = self.applied_batches.saturating_add(1);
-        self.publication.publish(self.progress());
+        self.save_applied(applied).await
+    }
+
+    /// Store the checkpoint of an applied batch, repeating the write while the store
+    /// applies nothing: reading the events again would apply them a second time.
+    async fn save_applied(
+        &mut self,
+        applied: AppliedBatch<Backend::AllPosition>,
+    ) -> Result<(), Setback> {
+        for _ in 0..MAX_CHECKPOINT_REPEATS {
+            match self.save_cursor(applied.position).await {
+                Err(Setback::Refused) => {}
+                saved => {
+                    saved?;
+                    return Ok(self.count_applied(applied.events)?);
+                }
+            }
+            sleep(self.backoff.failed()).await;
+        }
+        Err(Setback::Refused)
+    }
+
+    fn count_applied(&mut self, events: usize) -> Result<(), ProjectionFailure> {
+        self.applied_events = u64::try_from(events)
+            .ok()
+            .and_then(|events| self.applied_events.checked_add(events))
+            .ok_or_else(count_overflow)?;
+        self.applied_batches = self
+            .applied_batches
+            .checked_add(1)
+            .ok_or_else(count_overflow)?;
         let progress = self.progress();
+        self.publication.publish(progress);
         self.publication
             .satisfy_reached(self.cursor.observed.as_ref(), progress);
         Ok(())
     }
 
-    async fn checkpoint_skipped_if_needed(&mut self) -> Result<(), SinkInterruption> {
+    async fn checkpoint_skipped_if_needed(&mut self) -> Result<(), Setback> {
         if let Some(pos) = self.last_seen_pos
             && self.cursor.observed != Some(pos)
         {
@@ -724,10 +778,7 @@ where
         Ok(())
     }
 
-    async fn save_cursor(
-        &mut self,
-        position: Backend::AllPosition,
-    ) -> Result<(), SinkInterruption> {
+    async fn save_cursor(&mut self, position: Backend::AllPosition) -> Result<(), Setback> {
         let empty = Vec::new();
         let write = CheckpointWrite {
             position,
@@ -742,13 +793,10 @@ where
                 self.cursor.expected_revision = Some(revision);
                 self.cursor.mode = CheckpointMode::Advance;
                 self.skipped_since_checkpoint = 0;
-                self.conflicts = 0;
+                self.backoff.succeeded();
                 Ok(())
             }
-            Err(CheckpointError::Rejected(CheckpointRejection::Conflict { .. })) => {
-                Err(SinkInterruption::Conflict)
-            }
-            Err(other) => Err(raw_checkpoint_failure(other).into()),
+            Err(refused) => Err(Setback::of_checkpoint(refused)),
         }
     }
 }

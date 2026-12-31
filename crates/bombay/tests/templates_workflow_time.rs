@@ -16,8 +16,11 @@ use core::time::Duration;
 use templates::{Inbox, Route, admit, assert_drained, assert_pending, exchange, reply};
 
 async fn started() -> RunningApp {
-    App::new()
-        .start()
+    let app = App::begin()
+        .open()
+        .await
+        .expect("an application without registrations starts");
+    app.ready()
         .await
         .expect("an application without registrations starts")
 }
@@ -315,9 +318,13 @@ impl Ledger {
 
 #[tokio::test(flavor = "current_thread")]
 async fn bounded_stash_replays_the_held_fifo_prefix_before_already_queued_new_work() {
-    let mut app = App::new()
+    let app = App::begin()
         .mailbox_capacity(MailboxCapacity::new(4).expect("room for the release and queued suffix"))
-        .start()
+        .open()
+        .await
+        .expect("an application without registrations starts");
+    let mut app = app
+        .ready()
         .await
         .expect("an application without registrations starts");
     let mut notices = app

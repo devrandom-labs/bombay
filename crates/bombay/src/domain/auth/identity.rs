@@ -1,6 +1,7 @@
 use core::cmp::Ordering;
 use core::convert::Infallible;
 use core::fmt;
+use core::hash::{Hash, Hasher};
 use core::str::FromStr;
 use std::sync::Arc;
 
@@ -266,6 +267,13 @@ impl PrincipalAid {
     #[must_use]
     pub fn to_qb64(&self) -> String {
         identifier_qb64(&self.0)
+    }
+}
+
+/// Hashes what the ordering compares, so equal principals hash alike.
+impl Hash for PrincipalAid {
+    fn hash<State: Hasher>(&self, state: &mut State) {
+        identifier_order(&self.0).hash(state);
     }
 }
 
@@ -626,6 +634,31 @@ pub enum VerificationFailure<Cause = Infallible> {
     Invalid(InvalidEvidence<Cause>),
     Stale(Option<Cause>),
     Unavailable(Option<Cause>),
+}
+
+impl<Cause> InvalidEvidence<Cause> {
+    fn map_cause<Mapped>(self, map: impl FnOnce(Cause) -> Mapped) -> InvalidEvidence<Mapped> {
+        match self {
+            Self::Proof(cause) => InvalidEvidence::Proof(cause.map(map)),
+            Self::Binding => InvalidEvidence::Binding,
+            Self::Purpose => InvalidEvidence::Purpose,
+            Self::Assurance => InvalidEvidence::Assurance,
+        }
+    }
+}
+
+impl<Cause> VerificationFailure<Cause> {
+    /// The same verdict with its provider cause converted by `map`.
+    pub fn map_cause<Mapped>(
+        self,
+        map: impl FnOnce(Cause) -> Mapped,
+    ) -> VerificationFailure<Mapped> {
+        match self {
+            Self::Invalid(evidence) => VerificationFailure::Invalid(evidence.map_cause(map)),
+            Self::Stale(cause) => VerificationFailure::Stale(cause.map(map)),
+            Self::Unavailable(cause) => VerificationFailure::Unavailable(cause.map(map)),
+        }
+    }
 }
 
 impl<Cause> fmt::Debug for InvalidEvidence<Cause> {

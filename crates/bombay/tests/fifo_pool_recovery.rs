@@ -9,6 +9,7 @@ use core::convert::Infallible;
 use core::time::Duration;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
@@ -16,8 +17,9 @@ use behavior_actors::pool::queue::{
     self, AdmissionRejection, AssignedReturnReason, FifoCommand, FifoOutcome, FifoPool,
 };
 use behavior_actors::pool::{
-    Assignment, BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery, RecoveryPolicy,
-    SubmissionId, pool_worker,
+    Admission, Assignment, BacklogCapacity, FailOnInterruption, InterruptionPolicy,
+    PoolFailureReaction, PoolRecovery, RecoveryPolicy, RetryOnInterruption, SubmissionId,
+    pool_worker,
 };
 use behavior_actors::worker::{
     OrderedRoles, RestartLimit, RestartRelease, StartupLimit, StartupPlan, WorkerSource,
@@ -175,7 +177,7 @@ impl WorkerPreparationSource<WorkerRole, RecoverableWorker, CountedActivation>
     }
 }
 
-type Pool = FifoPool<
+type Pool<Policy> = FifoPool<
     WorkerRole,
     RecoverableWorker,
     CountedActivation,
@@ -184,16 +186,17 @@ type Pool = FifoPool<
     u8,
     u16,
     ExactReplies,
+    Policy,
 >;
 
 type Outcomes = MessageProtocol<MailAddr, FifoOutcome<WorkerRole, u8, u16>>;
 
-fn recovery_pool(
+fn recovery_pool<Policy: InterruptionPolicy<u8>>(
     observed: &Recovery,
     initial_availability: WorkerAvailability,
-    interruption: Interruption,
+    interruption: Policy,
     release: PreparationRelease,
-) -> Pool {
+) -> Pool<Policy> {
     let roles =
         OrderedRoles::new(WorkerRole::Primary, []).expect("one role is a valid worker roster");
     let activations = Arc::clone(&observed.activations);
@@ -216,6 +219,7 @@ fn recovery_pool(
                 },
             ),
             backlog: BacklogCapacity::new(8),
+            dwell: None,
             interruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
@@ -254,10 +258,11 @@ async fn fifo_pool_prepares_one_replacement_and_drains_both_workers() {
     let pool = recovery_pool(
         &observed,
         WorkerAvailability::RetireAfterAssignment,
-        Interruption::Retry,
+        RetryOnInterruption,
         PreparationRelease::Immediate,
     );
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app.launch(pool).await.expect("the pool launches");
     let pool = root.established_recipient();
     let mut caller = app
@@ -266,7 +271,12 @@ async fn fifo_pool_prepares_one_replacement_and_drains_both_workers() {
     caller
         .send(
             &pool,
-            FifoCommand::submit(SubmissionId::new(7), 3, caller.recipient()),
+            FifoCommand::submit(
+                SubmissionId::new(7),
+                3,
+                caller.recipient(),
+                Admission::at(Instant::now()),
+            ),
         )
         .await
         .expect("the first job reaches the pool");
@@ -288,7 +298,12 @@ async fn fifo_pool_prepares_one_replacement_and_drains_both_workers() {
     caller
         .send(
             &pool,
-            FifoCommand::submit(SubmissionId::new(8), 4, caller.recipient()),
+            FifoCommand::submit(
+                SubmissionId::new(8),
+                4,
+                caller.recipient(),
+                Admission::at(Instant::now()),
+            ),
         )
         .await
         .expect("the second job reaches the pool");
@@ -325,10 +340,11 @@ async fn fifo_pool_retries_the_exact_assigned_job_after_worker_stop() {
     let pool = recovery_pool(
         &observed,
         WorkerAvailability::RetireWithoutCompletion,
-        Interruption::Retry,
+        RetryOnInterruption,
         PreparationRelease::Immediate,
     );
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app.launch(pool).await.expect("the pool launches");
     let pool = root.established_recipient();
     let mut caller = app
@@ -337,7 +353,12 @@ async fn fifo_pool_retries_the_exact_assigned_job_after_worker_stop() {
     caller
         .send(
             &pool,
-            FifoCommand::submit(SubmissionId::new(9), 5, caller.recipient()),
+            FifoCommand::submit(
+                SubmissionId::new(9),
+                5,
+                caller.recipient(),
+                Admission::at(Instant::now()),
+            ),
         )
         .await
         .expect("the interrupted job reaches the pool");
@@ -368,15 +389,16 @@ async fn fifo_pool_retries_the_exact_assigned_job_after_worker_stop() {
 }
 
 #[tokio::test]
-async fn fifo_pool_returns_the_assigned_payload_when_interruption_fails() {
+async fn fifo_pool_fails_the_assigned_job_without_a_payload_when_its_worker_stops() {
     let observed = Recovery::new();
     let pool = recovery_pool(
         &observed,
         WorkerAvailability::RetireWithoutCompletion,
-        Interruption::Fail,
+        FailOnInterruption,
         PreparationRelease::Immediate,
     );
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app.launch(pool).await.expect("the pool launches");
     let pool = root.established_recipient();
     let mut caller = app
@@ -385,7 +407,12 @@ async fn fifo_pool_returns_the_assigned_payload_when_interruption_fails() {
     caller
         .send(
             &pool,
-            FifoCommand::submit(SubmissionId::new(10), 6, caller.recipient()),
+            FifoCommand::submit(
+                SubmissionId::new(10),
+                6,
+                caller.recipient(),
+                Admission::at(Instant::now()),
+            ),
         )
         .await
         .expect("the first job reaches the pool");
@@ -394,13 +421,13 @@ async fn fifo_pool_returns_the_assigned_payload_when_interruption_fails() {
         .into_accepted()
         .unwrap_or_else(|_| panic!("the first outcome admits the interrupted job"));
     assert_eq!(submission, SubmissionId::new(10));
-    let returned = outcome(&mut caller).await;
-    assert_eq!(returned.role(), Some(&WorkerRole::Primary));
-    let (returned_job, payload, reason) = returned
-        .into_returned_assigned()
-        .unwrap_or_else(|_| panic!("the pool returns the exact assigned job"));
-    assert_eq!(returned_job, job);
-    assert_eq!(payload, 6);
+    let failed = outcome(&mut caller).await;
+    assert_eq!(failed.role(), Some(&WorkerRole::Primary));
+    assert_eq!(failed.payload(), None);
+    let (failed_job, reason) = failed
+        .into_assigned_failed()
+        .unwrap_or_else(|_| panic!("the pool fails the exact assigned job"));
+    assert_eq!(failed_job, job);
     assert_eq!(reason, AssignedReturnReason::WorkerStopped);
 
     within(observed.prepared.notified()).await;
@@ -408,7 +435,12 @@ async fn fifo_pool_returns_the_assigned_payload_when_interruption_fails() {
     caller
         .send(
             &pool,
-            FifoCommand::submit(SubmissionId::new(11), 7, caller.recipient()),
+            FifoCommand::submit(
+                SubmissionId::new(11),
+                7,
+                caller.recipient(),
+                Admission::at(Instant::now()),
+            ),
         )
         .await
         .expect("the replacement receives another job");
@@ -442,10 +474,11 @@ async fn shutdown_while_worker_source_is_held_avoids_replacement() {
     let pool = recovery_pool(
         &observed,
         WorkerAvailability::RetireAfterAssignment,
-        Interruption::Retry,
+        RetryOnInterruption,
         PreparationRelease::Await(release),
     );
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app.launch(pool).await.expect("the pool launches");
     let pool = root.established_recipient();
     let mut caller = app
@@ -454,7 +487,12 @@ async fn shutdown_while_worker_source_is_held_avoids_replacement() {
     caller
         .send(
             &pool,
-            FifoCommand::submit(SubmissionId::new(12), 8, caller.recipient()),
+            FifoCommand::submit(
+                SubmissionId::new(12),
+                8,
+                caller.recipient(),
+                Admission::at(Instant::now()),
+            ),
         )
         .await
         .expect("the first job reaches the pool");
@@ -477,7 +515,12 @@ async fn shutdown_while_worker_source_is_held_avoids_replacement() {
     caller
         .send(
             &pool,
-            FifoCommand::submit(SubmissionId::new(13), 9, caller.recipient()),
+            FifoCommand::submit(
+                SubmissionId::new(13),
+                9,
+                caller.recipient(),
+                Admission::at(Instant::now()),
+            ),
         )
         .await
         .expect("the later job is admitted while preparation is held");
@@ -512,10 +555,11 @@ async fn source_task_failure_terminates_the_active_pool() {
     let pool = recovery_pool(
         &observed,
         WorkerAvailability::RetireAfterAssignment,
-        Interruption::Retry,
+        RetryOnInterruption,
         PreparationRelease::Panic,
     );
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app.launch(pool).await.expect("the pool launches");
     let pool = root.established_recipient();
     let mut caller = app
@@ -524,7 +568,12 @@ async fn source_task_failure_terminates_the_active_pool() {
     caller
         .send(
             &pool,
-            FifoCommand::submit(SubmissionId::new(41), 8, caller.recipient()),
+            FifoCommand::submit(
+                SubmissionId::new(41),
+                8,
+                caller.recipient(),
+                Admission::at(Instant::now()),
+            ),
         )
         .await
         .expect("the first job reaches the pool");
@@ -575,24 +624,26 @@ async fn fifo_factory_replaces_workers_and_drains_the_complete_graph() {
                 },
             ),
             backlog: BacklogCapacity::new(8),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
     )
     .build()
     .unwrap_or_else(|_| panic!("the first worker is prepared"));
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app.launch(pool).await.expect("the pool launches");
     let pool = root.established_recipient();
     let mut caller = app
         .external::<Outcomes>()
         .expect("the pool caller is established");
+    let customer = caller.recipient();
+    let submission =
+        |id, job| FifoCommand::submit(id, job, customer.clone(), Admission::at(Instant::now()));
     caller
-        .send(
-            &pool,
-            FifoCommand::submit(SubmissionId::new(7), 3, caller.recipient()),
-        )
+        .send(&pool, submission(SubmissionId::new(7), 3))
         .await
         .expect("the first job reaches the pool");
     let (first_id, first_job) = outcome(&mut caller)
@@ -611,10 +662,7 @@ async fn fifo_factory_replaces_workers_and_drains_the_complete_graph() {
     within(observed.prepared.notified()).await;
     assert_eq!(observed.preparations.load(Ordering::SeqCst), 1);
     caller
-        .send(
-            &pool,
-            FifoCommand::submit(SubmissionId::new(8), 4, caller.recipient()),
-        )
+        .send(&pool, submission(SubmissionId::new(8), 4))
         .await
         .expect("the second job reaches the pool");
     let (second_id, second_job) = outcome(&mut caller)

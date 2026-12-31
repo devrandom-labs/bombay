@@ -1,0 +1,25 @@
+id: no-weak-proptest-config
+valid:
+  - |
+    fn config() -> ProptestConfig {
+        ProptestConfig::with_cases(256)
+    }
+  - |
+    fn config() -> ProptestConfig {
+        ProptestConfig {
+            cases: 128,
+            ..ProptestConfig::default()
+        }
+    }
+invalid:
+  - |
+    fn gamed() -> ProptestConfig {
+        ProptestConfig::with_cases(8)
+    }
+  - |
+    fn gamed_struct() -> ProptestConfig {
+        ProptestConfig {
+            cases: 16,
+            ..ProptestConfig::default()
+        }
+    }

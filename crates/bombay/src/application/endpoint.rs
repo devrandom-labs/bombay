@@ -8,15 +8,11 @@ use core::fmt;
 
 use behavior::{EstablishedRecipient, Never, Protocol};
 
-use super::actor::{
-    ActorRef, LocalCallError, LocalTrySendError, ProtocolOf, RegisteredActor, closed,
-};
+use super::actor::{LocalCallError, LocalTrySendError, closed};
 use super::answer::CallReply;
-use super::registration::{HasActor, StartRegistrations};
-use super::{AppIdentity, RunningApp};
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::interface::{ExternalActorError, ExternalTarget, try_send_from};
-use crate::local::reply::{CallError, Reply, correlate};
+use crate::local::reply::{CallError, Reply, correlate_call};
 
 /// Cloneable, zero-`dyn` message endpoint parameterized strictly by [`Protocol`].
 ///
@@ -107,7 +103,7 @@ where
         Build: FnOnce(Reply<Value>) -> Proto::Msg + Send,
     {
         let origin = self.origin()?;
-        let (reply, awaited) = correlate();
+        let (reply, awaited) = correlate_call();
         self.recipient
             .send_from(origin, build(reply))
             .await
@@ -124,7 +120,8 @@ where
     ///
     /// # Errors
     /// Returns [`LocalCallError::Allocation`], [`LocalCallError::Closed`],
-    /// [`LocalCallError::Unread`], or [`LocalCallError::Unanswered`].
+    /// [`LocalCallError::Unread`], [`LocalCallError::StashFull`], or
+    /// [`LocalCallError::Unanswered`].
     pub async fn call_method<Value, Build>(&self, build: Build) -> Result<Value, LocalCallError>
     where
         Value: Send,
@@ -149,39 +146,5 @@ impl<Proto: Protocol<Addr = MailAddr>> fmt::Debug for EndpointRef<Proto> {
             .debug_struct("EndpointRef")
             .field("protocol", &core::any::type_name::<Proto>())
             .finish_non_exhaustive()
-    }
-}
-
-impl<Actor: RegisteredActor> ActorRef<Actor> {
-    /// Project a flat [`EndpointRef`] for a single or supervised actor, erasing
-    /// its internal behavior wrapper stack.
-    ///
-    /// Returns `None` for pooled or keyed-pool actors, whose workers are
-    /// reached exclusively through their pool router.
-    #[must_use]
-    pub fn endpoint(actor: &Self) -> Option<EndpointRef<ProtocolOf<Actor>>> {
-        let local = Self::local(actor);
-        let recipient = local.recipient()?;
-        Some(EndpointRef::new(recipient, local.allocations().clone()))
-    }
-}
-
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
-    /// Project a flat [`EndpointRef`] for registered actor `Actor`, erasing its
-    /// internal behavior wrapper stack.
-    ///
-    /// Returns `None` if `Actor` was registered as a worker pool or keyed pool.
-    #[must_use]
-    pub fn endpoint<Actor, Index>(&self) -> Option<EndpointRef<ProtocolOf<Actor>>>
-    where
-        Actor: RegisteredActor,
-        Actors: HasActor<Actor, Index>,
-    {
-        let actor = self.actor::<Actor, Index>();
-        ActorRef::endpoint(&actor)
     }
 }

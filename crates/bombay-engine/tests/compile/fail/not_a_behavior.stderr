@@ -1,20 +1,11 @@
-error[E0277]: the trait bound `u8: behavior::transition::Behavior` is not satisfied
- --> tests/compile/fail/not_a_behavior.rs:4:25
+error[E0277]: the trait bound `NotABehavior: behavior::transition::Behavior` is not satisfied
+ --> tests/compile/fail/not_a_behavior.rs:6:25
   |
-4 |     let _ = Driver::new(7_u8, ());
-  |             ----------- ^^^^ the trait `behavior::transition::Behavior` is not implemented for `u8`
+6 |     let _ = Driver::new(value, ());
+  |             ----------- ^^^^^ the trait `behavior::transition::Behavior` is not implemented for `NotABehavior`
   |             |
   |             required by a bound introduced by this call
   |
-help: the trait `behavior::transition::Behavior` is implemented for `behavior::sum::SumBehavior<L, R>`
- --> $CARGO/bombay-behavior-$VERSION/src/sum.rs
-  |
-  | / impl<L, R> Behavior for SumBehavior<L, R>
-  | | where
-  | |     L: Behavior<Ph = Never, Birth = NoBirths>,
-  | |     R: Behavior<Ph = Never, Birth = NoBirths>,
-  | |     R::Protocol: Protocol<Addr = BehaviorAddr<L>>,
-  | |__________________________________________________^
 note: required by a bound in `Driver::<B, E>::new`
  --> src/driver.rs
   |
@@ -23,12 +14,16 @@ note: required by a bound in `Driver::<B, E>::new`
 ...
   |     pub fn new(behavior: B, environment: E) -> Self {
   |            --- required by a bound in this associated function
-
-error[E0277]: the trait bound `(): Environment<u8>` is not satisfied
- --> tests/compile/fail/not_a_behavior.rs:4:31
+help: consider restricting type parameter `NotABehavior` with trait `Behavior`
   |
-4 |     let _ = Driver::new(7_u8, ());
-  |             -----------       ^^ the trait `Environment<u8>` is not implemented for `()`
+5 | fn drive<NotABehavior: behavior::transition::Behavior>(value: NotABehavior) {
+  |                      ++++++++++++++++++++++++++++++++
+
+error[E0277]: the trait bound `(): Environment<NotABehavior>` is not satisfied
+ --> tests/compile/fail/not_a_behavior.rs:6:32
+  |
+6 |     let _ = Driver::new(value, ());
+  |             -----------        ^^ the trait `Environment<NotABehavior>` is not implemented for `()`
   |             |
   |             required by a bound introduced by this call
   |
@@ -41,21 +36,12 @@ note: required by a bound in `Driver::<B, E>::new`
   |     pub fn new(behavior: B, environment: E) -> Self {
   |            --- required by a bound in this associated function
 
-error[E0277]: the trait bound `u8: behavior::transition::Behavior` is not satisfied
- --> tests/compile/fail/not_a_behavior.rs:4:13
+error[E0277]: the trait bound `NotABehavior: behavior::transition::Behavior` is not satisfied
+ --> tests/compile/fail/not_a_behavior.rs:6:13
   |
-4 |     let _ = Driver::new(7_u8, ());
-  |             ^^^^^^^^^^^^^^^^^^^^^ the trait `behavior::transition::Behavior` is not implemented for `u8`
+6 |     let _ = Driver::new(value, ());
+  |             ^^^^^^^^^^^^^^^^^^^^^^ the trait `behavior::transition::Behavior` is not implemented for `NotABehavior`
   |
-help: the trait `behavior::transition::Behavior` is implemented for `behavior::sum::SumBehavior<L, R>`
- --> $CARGO/bombay-behavior-$VERSION/src/sum.rs
-  |
-  | / impl<L, R> Behavior for SumBehavior<L, R>
-  | | where
-  | |     L: Behavior<Ph = Never, Birth = NoBirths>,
-  | |     R: Behavior<Ph = Never, Birth = NoBirths>,
-  | |     R::Protocol: Protocol<Addr = BehaviorAddr<L>>,
-  | |__________________________________________________^
 note: required by a bound in `Driver`
  --> src/driver.rs
   |
@@ -64,12 +50,16 @@ note: required by a bound in `Driver`
   | where
   |     B: Behavior<Ph = Never>,
   |        ^^^^^^^^^^^^^^^^^^^^ required by this bound in `Driver`
-
-error[E0277]: the trait bound `(): Environment<u8>` is not satisfied
- --> tests/compile/fail/not_a_behavior.rs:4:13
+help: consider restricting type parameter `NotABehavior` with trait `Behavior`
   |
-4 |     let _ = Driver::new(7_u8, ());
-  |             ^^^^^^^^^^^^^^^^^^^^^ the trait `Environment<u8>` is not implemented for `()`
+5 | fn drive<NotABehavior: behavior::transition::Behavior>(value: NotABehavior) {
+  |                      ++++++++++++++++++++++++++++++++
+
+error[E0277]: the trait bound `(): Environment<NotABehavior>` is not satisfied
+ --> tests/compile/fail/not_a_behavior.rs:6:13
+  |
+6 |     let _ = Driver::new(value, ());
+  |             ^^^^^^^^^^^^^^^^^^^^^^ the trait `Environment<NotABehavior>` is not implemented for `()`
   |
 note: required by a bound in `Driver`
  --> src/driver.rs

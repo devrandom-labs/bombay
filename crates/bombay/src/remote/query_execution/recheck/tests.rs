@@ -5,7 +5,7 @@
 
 use core::num::NonZeroUsize;
 
-use super::super::{ResolvedRoute, synthetic_test_authority};
+use super::super::{Delivery, ResolvedRoute, RouteDomain, synthetic_test_authority};
 use super::{CachedRouteCheck, RouteStanding, WrongHostRechecks, standing};
 use crate::domain::wire::key::QueryKey;
 use crate::ports::identity::{
@@ -85,6 +85,8 @@ fn forwarded_route(target: &ActorHost) -> ResolvedRoute {
         )),
         send_key: QueryKey::try_from("bombay/v1-gw/recheck-unit/gateway/forward").unwrap(),
         redirect_hops: Vec::new(),
+        domain: RouteDomain::Mesh,
+        delivery: Delivery::Mesh,
     }
 }
 

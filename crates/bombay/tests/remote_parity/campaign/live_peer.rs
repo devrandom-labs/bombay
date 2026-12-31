@@ -9,7 +9,8 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env::{self, VarError};
-use std::path::{Path, PathBuf};
+#[cfg(feature = "durable")]
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use behavior_actors::StopOnShutdown;
@@ -20,6 +21,7 @@ use tokio::time::{Instant, sleep, timeout};
 use zenoh_config::Config;
 
 use crate::actors::ActorExt as _;
+use crate::application::calls;
 use crate::behavior::{
     Actions, BehaviorActed, EstablishedDelivery, EstablishedRecipient, MessageProtocol, User,
 };
@@ -34,15 +36,15 @@ use crate::ports::identity::{
 };
 use crate::ports::topic::{TopicAuthorityRequest, TopicName, TopicPublicationBinding};
 use crate::remote::{
-    CallOutput, ConfiguredIdentity, DispatchError, InboundCall, OperationMutability, RemoteActor,
+    CallOutput, DispatchError, InboundCall, MeshControl, OperationMutability, RemoteActor,
     RemoteProtocol, RemoteRef,
 };
 use crate::remote_adapter::envelope::decode_request;
-use crate::remote_adapter::mesh::node_key;
+use crate::remote_adapter::keys::{actor_key, node_key};
+use crate::remote_adapter::tls::test_credentials::credentials_in;
 use crate::remote_adapter::{
     DiscoveryPublishPhase, ExpectedEpoch, MeshIdentity, Network, OwnedResponderAuthority,
-    OwnershipEpoch, PlacedSessionEnd, QueryLimits, ResponderGrantRefusal, TransportSession,
-    actor_key, json as wire_json,
+    OwnershipEpoch, QueryLimits, ResponderGrantRefusal, TransportSession, json as wire_json,
 };
 use crate::terminal::RetiredActor;
 use crate::{
@@ -62,13 +64,15 @@ pub(super) use quarantine::{SubjectHostLaunch, subject_host_routes};
 
 use super::super::peer::{
     CALLER_AID, HOST_AID, HostPolicy, ParityCallerIdentity, ParityHostIdentity, ProofMode,
-    SiblingParityCounter, emit_line, endpoints_for, host_identity, parity_deployment, parse_aid,
-    roots_for, spawn_stdin_lines,
+    SiblingParityCounter, emit_line, endpoint, host_identity, parity_deployment, parse_aid,
+    spawn_stdin_lines,
 };
+#[cfg(feature = "durable")]
+use super::credit_jobs::LedgerDrain;
 #[cfg(feature = "durable")]
 use super::durable_evidence::{Credit, DirectCredit, QuarantineCause, StoppedCredit};
 #[cfg(feature = "durable")]
-use super::durable_sim::{LedgerDrain, LedgerReply};
+use super::durable_sim::LedgerReply;
 use super::fault::{AclBlock, AclDirection, RestrictedAcl, RouterPolicy};
 #[cfg(feature = "durable")]
 use super::law::WakeSubject;
@@ -77,12 +81,11 @@ use super::law::{
     classify_remote_call,
 };
 #[cfg(feature = "durable")]
-use super::wake_subjects::ReminderDrain;
+use super::wake_subjects::WakeDrain;
 use super::{HostRetirement, HostShutdown};
 
 pub(super) const ENV_ROLE: &str = "BOMBAY_CAMPAIGN_ROLE";
 pub(super) const ENV_ADDR: &str = "BOMBAY_CAMPAIGN_ADDR";
-pub(super) const ENV_CERTS: &str = "BOMBAY_CAMPAIGN_CERTS";
 pub(super) const LINE_PREFIX: &str = "BOMBAY_CAMPAIGN_LINE:";
 
 /// Campaign calls during cuts settle by this deadline; dropped requests are honest `Uncertain`.
@@ -226,7 +229,7 @@ pub(super) enum CampaignLine {
     #[cfg(feature = "durable")]
     DurableCommitted(CallId),
     #[cfg(feature = "durable")]
-    OutboxDrained(LedgerDrain),
+    JobsDrained(LedgerDrain),
     #[cfg(feature = "durable")]
     SettledRead(SettledRead),
     /// The calls that the recipient ledger has settled.
@@ -240,7 +243,7 @@ pub(super) enum CampaignLine {
     #[cfg(feature = "durable")]
     DirectSettled(DirectSettlement),
     #[cfg(feature = "durable")]
-    RemindersDrained(ReminderDrain),
+    WakesDrained(WakeDrain),
 }
 
 /// One direct credit that a quarantined ledger refused on the host.
@@ -280,12 +283,12 @@ pub(super) enum LiveCallerCommand {
     WarmRoute {
         schema_version: NonZeroU64,
     },
-    /// C-05: commit the credit and its outbox intent; nothing is relayed yet.
+    /// C-05: commit the credit, whose event is its job; nothing is relayed yet.
     #[cfg(feature = "durable")]
     CommitDurable(Credit),
     /// C-05: run one relay cycle at this authority time.
     #[cfg(feature = "durable")]
-    DrainOutbox {
+    DrainJobs {
         now_ms: u64,
     },
     #[cfg(feature = "durable")]
@@ -293,7 +296,7 @@ pub(super) enum LiveCallerCommand {
         call: CallId,
         budget: CallBudget,
     },
-    /// C-06: credit one persisted ledger without the outbox.
+    /// C-06: credit one persisted ledger without the queue.
     #[cfg(feature = "durable")]
     CallDirect {
         direct: DirectCredit,
@@ -315,9 +318,9 @@ pub(super) enum LiveHostCommand {
     ReportLedger,
     #[cfg(feature = "durable")]
     RepublishDiscovery,
-    /// C-06: run one reminder cycle at this authority time.
+    /// C-06: run one wake cycle at this authority time.
     #[cfg(feature = "durable")]
-    DrainReminders {
+    DrainWakes {
         subject: WakeSubject,
         now_ms: u64,
     },
@@ -583,7 +586,7 @@ async fn dispatch_hosted_increment(
     let local_id = ctx.allocate_local_call_id();
     let reply_rx = ctx.register_reply(local_id);
     let (unread_tx, unread_rx) = oneshot::channel();
-    let recipient = ActorRef::local(actor)
+    let recipient = calls::local(actor)
         .recipient()
         .expect("hosted campaign counter is a single actor");
     let send_result = {
@@ -616,7 +619,7 @@ async fn dispatch_hosted_increment(
 impl RemoteProtocol for HostedCampaignCounter {
     const PROTOCOL: &'static str = <CampaignCounter as RemoteProtocol>::PROTOCOL;
     const SCHEMA_VERSION: NonZeroU64 = <CampaignCounter as RemoteProtocol>::SCHEMA_VERSION;
-    type RemoteClient<Id: MeshIdentity> = <CampaignCounter as RemoteProtocol>::RemoteClient<Id>;
+    type RemoteClient = <CampaignCounter as RemoteProtocol>::RemoteClient;
 
     fn operation_permission(method: &str) -> Option<OperationPermission> {
         <CampaignCounter as RemoteProtocol>::operation_permission(method)
@@ -639,7 +642,7 @@ impl RemoteActor for HostedCampaignCounter {
                 let local_id = ctx.allocate_local_call_id();
                 let reply_rx = ctx.register_reply(local_id);
                 let (unread_tx, unread_rx) = oneshot::channel();
-                let sent = ActorRef::local(actor)
+                let sent = calls::local(actor)
                     .send(CounterMessage::Value {
                         local_id,
                         unread: Some(unread_tx),
@@ -888,22 +891,6 @@ impl<Inner: MeshIdentity> MeshIdentity for RecordingHostIdentity<Inner> {
         self.inner.topic_publication_epoch()
     }
 
-    fn prepare_placed_session<'a>(
-        &'a self,
-        runtime: &'a RuntimeSessionId,
-        protocols: &'a [AdvertisedProtocol],
-    ) -> impl Future<Output = Result<(), AuthorizationRefusal>> + Send + 'a {
-        self.inner.prepare_placed_session(runtime, protocols)
-    }
-
-    fn abandon_placed_session(&self) -> impl Future<Output = ()> + Send + '_ {
-        self.inner.abandon_placed_session()
-    }
-
-    fn end_placed_session(&self, end: PlacedSessionEnd) {
-        self.inner.end_placed_session(end);
-    }
-
     fn advertisable_protocols(
         &self,
         phase: DiscoveryPublishPhase,
@@ -925,18 +912,13 @@ impl<Inner: MeshIdentity> MeshIdentity for RecordingHostIdentity<Inner> {
 /// router waits until both match before releasing any caller command.
 #[must_use]
 pub(super) fn host_routes() -> Vec<String> {
-    let deployment = parity_deployment();
     let host = parse_aid(HOST_AID);
     vec![
         String::from(
-            actor_key(
-                &deployment,
-                &host,
-                <CampaignCounter as RemoteProtocol>::PROTOCOL,
-            )
-            .expect("valid campaign host counter route"),
+            actor_key(&host, <CampaignCounter as RemoteProtocol>::PROTOCOL)
+                .expect("valid campaign host counter route"),
         ),
-        String::from(node_key(&deployment, &host).expect("valid campaign host discovery route")),
+        String::from(node_key(&host).expect("valid campaign host discovery route")),
     ]
 }
 
@@ -961,7 +943,7 @@ fn another_call_fits(deadline: Instant, call_timeout: Duration) -> bool {
 /// Render a [`RouterPolicy`] as the Zenoh `access_control` JSON block.
 ///
 /// `Restricted` denies, per block, ingress `{query, put}` or egress `{reply, put}` on both
-/// `bombay/v1/*/<target>/**` and `bombay/v1-disc/*/<target>` for the block's subject `ZenohId`s,
+/// `bombay/v1/mesh/*/<target>/**` and `bombay/v1-disc/*/<target>` for the block's subject `ZenohId`s,
 /// with `default_permission: allow` so every unnamed flow stays open.
 #[must_use]
 pub(super) fn render_access_control(policy: &RouterPolicy) -> Value {
@@ -997,7 +979,7 @@ fn render_rule(index: usize, block: &AclBlock) -> Value {
     json!({
         "id": format!("rule{index}"),
         "key_exprs": [
-            format!("bombay/v1/*/{}/**", block.target_node_aid),
+            format!("bombay/v1/mesh/*/{}/**", block.target_node_aid),
             format!("bombay/v1-disc/*/{}", block.target_node_aid),
         ],
         "messages": messages,
@@ -1018,19 +1000,18 @@ pub(super) async fn run_from_env() {
     };
     let role: CampaignRole = serde_json::from_str(&role_raw).expect("valid CampaignRole JSON");
     let addr = env::var(ENV_ADDR).expect("BOMBAY_CAMPAIGN_ADDR set");
-    let certs = PathBuf::from(env::var(ENV_CERTS).expect("BOMBAY_CAMPAIGN_CERTS set"));
     match role {
-        CampaignRole::Router(policy) => run_router(&policy, &addr, &certs).await,
-        CampaignRole::Caller => run_caller(&addr, &certs).await,
-        CampaignRole::Host(launch) => run_host(&addr, &certs, launch).await,
+        CampaignRole::Router(policy) => run_router(&policy, &addr).await,
+        CampaignRole::Caller => run_caller(&addr).await,
+        CampaignRole::Host(launch) => run_host(&addr, launch).await,
         #[cfg(feature = "durable")]
-        CampaignRole::LedgerCaller(store) => ledger::run_caller(&addr, &certs, &store).await,
+        CampaignRole::LedgerCaller(store) => ledger::run_caller(&addr, &store).await,
         #[cfg(feature = "durable")]
-        CampaignRole::LedgerHost(launch) => ledger::run_host(&addr, &certs, &launch).await,
+        CampaignRole::LedgerHost(launch) => ledger::run_host(&addr, &launch).await,
         #[cfg(feature = "durable")]
-        CampaignRole::SubjectCaller => quarantine::run_caller(&addr, &certs).await,
+        CampaignRole::SubjectCaller => quarantine::run_caller(&addr).await,
         #[cfg(feature = "durable")]
-        CampaignRole::SubjectHost(launch) => quarantine::run_host(&addr, &certs, &launch).await,
+        CampaignRole::SubjectHost(launch) => quarantine::run_host(&addr, &launch).await,
     }
 }
 
@@ -1055,8 +1036,8 @@ fn emit_peer_ready(runtime: &RuntimeSessionId, aid: &str) {
     }));
 }
 
-async fn open_router(policy: &RouterPolicy, addr: &str, certs: &Path) -> TransportSession {
-    let network = Network::router(endpoints_for(certs, "router", addr), None, roots_for(certs));
+async fn open_router(policy: &RouterPolicy, addr: &str) -> TransportSession {
+    let network = Network::router(endpoint(addr));
     let access_control = render_access_control(policy).to_string();
     let mut attempt = 0_u8;
     loop {
@@ -1066,7 +1047,9 @@ async fn open_router(policy: &RouterPolicy, addr: &str, certs: &Path) -> Transpo
         config
             .insert_json5("access_control", &access_control)
             .expect("campaign router access_control is valid json5");
-        match TransportSession::open_config(config).await {
+        match TransportSession::open_config(config, credentials_in(parity_deployment(), &network))
+            .await
+        {
             Ok(session) => return session,
             Err(error) => {
                 attempt = attempt
@@ -1129,8 +1112,8 @@ async fn await_router_ready(session: &TransportSession, request: &RouterAwait) -
     }
 }
 
-async fn run_router(policy: &RouterPolicy, addr: &str, certs: &Path) {
-    let session = open_router(policy, addr, certs).await;
+async fn run_router(policy: &RouterPolicy, addr: &str) {
+    let session = open_router(policy, addr).await;
     emit(&CampaignLine::RouterListening {
         router_pid: std::process::id(),
     });
@@ -1145,16 +1128,14 @@ async fn run_router(policy: &RouterPolicy, addr: &str, certs: &Path) {
 // Caller
 // ---------------------------------------------------------------------------
 
-type CampaignCallerApp = RunningApp<(), (), ConfiguredIdentity<ParityCallerIdentity>>;
-
 struct CallerRefs {
-    counter: RemoteRef<CampaignCounter, ParityCallerIdentity>,
-    absent: RemoteRef<SiblingParityCounter, ParityCallerIdentity>,
+    counter: RemoteRef<CampaignCounter>,
+    absent: RemoteRef<SiblingParityCounter>,
     mode: Arc<AtomicU8>,
 }
 
 impl CallerRefs {
-    fn new(app: &CampaignCallerApp, mode: Arc<AtomicU8>) -> Self {
+    fn new(app: &RunningApp, mode: Arc<AtomicU8>) -> Self {
         let host = parse_aid(HOST_AID);
         Self {
             counter: app.remote::<CampaignCounter>(host.clone()),
@@ -1283,17 +1264,19 @@ impl CallerRefs {
     }
 }
 
-async fn run_caller(addr: &str, certs: &Path) {
+async fn run_caller(addr: &str) {
     let mode = Arc::new(AtomicU8::new(ProofMode::Authentic as u8));
-    let network = Network::client(endpoints_for(certs, "caller", addr), roots_for(certs));
+    let network = Network::client(endpoint(addr));
     let identity = ParityCallerIdentity::new(parse_aid(CALLER_AID), network, Arc::clone(&mode))
         .with_max_route_ttl(CAMPAIGN_ROUTE_TTL_MILLIS);
-    let app = App::new()
+    let app = App::begin()
         .test_identity(identity)
-        .start()
+        .open()
         .await
         .expect("campaign caller starts");
-    emit_peer_ready(app.remote_runtime_id(), CALLER_AID);
+    let runtime = app.mesh_control().runtime().clone();
+    let app = app.ready().await.expect("campaign caller starts");
+    emit_peer_ready(&runtime, CALLER_AID);
     let refs = CallerRefs::new(&app, mode);
     let mut lines = spawn_stdin_lines();
     while let Some(command) = next_command::<LiveCallerCommand>(&mut lines).await {
@@ -1318,7 +1301,7 @@ async fn run_caller(addr: &str, certs: &Path) {
             }
             #[cfg(feature = "durable")]
             ledger @ (LiveCallerCommand::CommitDurable(_)
-            | LiveCallerCommand::DrainOutbox { .. }
+            | LiveCallerCommand::DrainJobs { .. }
             | LiveCallerCommand::ReadSettled { .. }
             | LiveCallerCommand::CallDirect { .. }) => {
                 panic!("the counter caller has no ledger for {ledger:?}")
@@ -1341,12 +1324,6 @@ fn drain_observed(observed: &Arc<Mutex<Vec<CampaignLine>>>) {
     }
 }
 
-type CampaignHostApp = RunningApp<
-    (crate::remote::Exposed<HostedCampaignCounter>, ()),
-    (),
-    ConfiguredIdentity<RecordingHostIdentity<ParityHostIdentity>>,
->;
-
 struct HostState {
     observed: Arc<Mutex<Vec<CampaignLine>>>,
     caller_grant: Arc<AtomicU8>,
@@ -1357,9 +1334,11 @@ struct HostState {
     applied_router: tokio::task::JoinHandle<()>,
     replies_router: tokio::task::JoinHandle<()>,
     applied_before_hold: u64,
+    counter: ActorRef<HostedCampaignCounter>,
+    mesh: MeshControl<RecordingHostIdentity<ParityHostIdentity>>,
 }
 
-async fn release_host_gate(state: &mut HostState, app: &CampaignHostApp) {
+async fn release_host_gate(state: &mut HostState) {
     // The first held increment applies before it blocks on the gate; every later apply is one the
     // gate held back. A hold that never applies is reported, so that `judge` rejects the run.
     let first_held = state
@@ -1369,11 +1348,11 @@ async fn release_host_gate(state: &mut HostState, app: &CampaignHostApp) {
     let held = timeout(HOLD_APPLY_BOUND, state.ctx.wait_applied(first_held)).await;
     let applied_while_held = *state.ctx.applied_rx.borrow();
     state.ctx.set_gate_mode(GateMode::Open);
-    let counter = app.actor::<HostedCampaignCounter, _>();
+    let counter = state.counter.clone();
     let local_id = state.ctx.allocate_local_call_id();
     let rx = state.ctx.register_reply(local_id);
     let value_fut = async {
-        ActorRef::local(&counter)
+        calls::local(&counter)
             .send(CounterMessage::Value {
                 local_id,
                 unread: None,
@@ -1405,7 +1384,7 @@ async fn release_host_gate(state: &mut HostState, app: &CampaignHostApp) {
     });
 }
 
-async fn shutdown_host_app(mut state: HostState, app: CampaignHostApp) {
+async fn shutdown_host_app(mut state: HostState, app: RunningApp) {
     let mut shutdown_task = tokio::spawn(app.shutdown_with_report());
     let report = loop {
         tokio::select! {
@@ -1481,7 +1460,7 @@ fn spawn_replies_router(
     })
 }
 
-async fn start_host(addr: &str, certs: &Path, launch: HostLaunch) -> (HostState, CampaignHostApp) {
+async fn start_host(addr: &str, launch: HostLaunch) -> (HostState, RunningApp) {
     let observed = Arc::new(Mutex::new(Vec::new()));
     let caller_grant = Arc::new(AtomicU8::new(CallerGrant::Authorized as u8));
     let schema_version = Arc::new(core::sync::atomic::AtomicU64::new(
@@ -1490,31 +1469,34 @@ async fn start_host(addr: &str, certs: &Path, launch: HostLaunch) -> (HostState,
     let generation =
         NonZeroU64::new(u64::from(launch.generation)).expect("campaign host generation is nonzero");
 
-    let builder = App::new()
+    let mut app = App::begin()
         .mailbox_capacity(MailboxCapacity::new(1).expect("positive mailbox capacity"))
         .test_identity(RecordingHostIdentity::<ParityHostIdentity> {
-            inner: host_identity(addr, certs, HostPolicy::AllowAll),
+            inner: host_identity(addr, HostPolicy::AllowAll),
             observed: Arc::clone(&observed),
             generation,
             caller_grant: Arc::clone(&caller_grant),
             schema_version: Arc::clone(&schema_version),
-        });
+        })
+        .open()
+        .await
+        .expect("campaign host opens");
 
-    let applied_ext = builder
+    let applied_ext = app
         .external::<AppliedOutcomeProtocol>()
         .expect("applied outcome external actor");
     let applied_recipient = applied_ext.recipient();
     let (applied_tx, applied_rx) = watch::channel(0_u64);
     let applied_router = spawn_applied_router(applied_ext, Arc::clone(&observed), applied_tx);
 
-    let gate_ext = builder
+    let gate_ext = app
         .external::<CampaignGateProtocol>()
         .expect("gate external actor");
     let gate_recipient = gate_ext.recipient();
-    let ingress_ext = builder
+    let ingress_ext = app
         .external::<CampaignGateProtocol>()
         .expect("ingress external actor");
-    let replies_ext = builder
+    let replies_ext = app
         .external::<ReplyOutcomeProtocol>()
         .expect("reply outcome external actor");
     let replies_recipient = replies_ext.recipient();
@@ -1535,7 +1517,7 @@ async fn start_host(addr: &str, certs: &Path, launch: HostLaunch) -> (HostState,
         .expect("host dispatch context initialized once per process");
     let replies_router = spawn_replies_router(replies_ext, Arc::clone(&ctx));
 
-    let app = builder
+    let counter = app
         .actor(
             HostedCampaignCounter(GatedCampaignCounter {
                 value: 0,
@@ -1546,9 +1528,10 @@ async fn start_host(addr: &str, certs: &Path, launch: HostLaunch) -> (HostState,
             })
             .expose(),
         )
-        .start()
         .await
-        .expect("campaign host starts");
+        .expect("campaign counter starts");
+    let mesh = app.mesh_control();
+    let app = app.ready().await.expect("campaign host starts");
     let state = HostState {
         observed,
         caller_grant,
@@ -1559,13 +1542,15 @@ async fn start_host(addr: &str, certs: &Path, launch: HostLaunch) -> (HostState,
         applied_router,
         replies_router,
         applied_before_hold: 0,
+        counter,
+        mesh,
     };
     (state, app)
 }
 
-async fn run_host(addr: &str, certs: &Path, launch: HostLaunch) {
-    let (mut state, app) = start_host(addr, certs, launch).await;
-    emit_peer_ready(app.remote_runtime_id(), HOST_AID);
+async fn run_host(addr: &str, launch: HostLaunch) {
+    let (mut state, app) = start_host(addr, launch).await;
+    emit_peer_ready(state.mesh.runtime(), HOST_AID);
     let mut lines = spawn_stdin_lines();
     while let Some(command) = next_command::<LiveHostCommand>(&mut lines).await {
         match command {
@@ -1595,14 +1580,16 @@ async fn run_host(addr: &str, certs: &Path, launch: HostLaunch) {
                 state.ctx.set_gate_mode(next_mode);
                 emit(&CampaignLine::Synced);
             }
-            LiveHostCommand::ReleaseGate => release_host_gate(&mut state, &app).await,
+            LiveHostCommand::ReleaseGate => release_host_gate(&mut state).await,
             LiveHostCommand::Shutdown => {
                 shutdown_host_app(state, app).await;
                 return;
             }
             LiveHostCommand::SetSchemaVersion(version) => {
                 state.schema_version.store(version.get(), Ordering::Release);
-                app.republish_discovery()
+                state
+                    .mesh
+                    .republish_discovery()
                     .await
                     .expect("campaign host republishes discovery with new schema version");
                 emit(&CampaignLine::Synced);
@@ -1614,7 +1601,7 @@ async fn run_host(addr: &str, certs: &Path, launch: HostLaunch) {
             #[cfg(feature = "durable")]
             LiveHostCommand::ReportLedger
             | LiveHostCommand::RepublishDiscovery
-            | LiveHostCommand::DrainReminders { .. } => {
+            | LiveHostCommand::DrainWakes { .. } => {
                 panic!("the counter host has no ledger")
             }
         }

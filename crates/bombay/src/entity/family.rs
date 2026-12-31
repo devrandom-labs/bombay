@@ -11,31 +11,37 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::Semaphore;
 use tokio::task::JoinError;
+use tokio::time::{Instant, timeout_at};
 
 use behavior::{
     AllocationRejection, BehaviorBase, BehaviorMessage, BehaviorSettlements, BirthMode,
     ClassifySettlement, Here, InjectEvent, Never, Protocol,
 };
 use behavior_actors::ShutdownRequested;
+use communication::UserPriority;
 
 use crate::address::MailAddr;
 use crate::launch::{LaunchPhase, LaunchRefusal, SpawnError};
+use crate::local::mailbox::MailboxCapacity;
 use crate::terminal::RetirementNotificationError;
 use crate::termination::ActorRetirementReport;
 use crate::topology::AppSpaces;
 
 #[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
 use super::EntityShutdown;
-use super::bombay::{BombayEntityRuntime, EntityHost, NativeEntity, bombay_entity_runtime};
 #[cfg(feature = "durable")]
-use super::bombay::{HostIdentity, HydrationHost};
+use super::bombay::HydrationHost;
+use super::bombay::{
+    BombayEntityRuntime, CommandOrigin, EntityHost, NativeEntity, bombay_entity_runtime,
+};
 #[cfg(feature = "durable")]
 use super::durable::BarrierPending;
 #[cfg(feature = "durable")]
 use super::runtime::EntityReceptionist;
+use super::runtime::{EntityStanding, Eviction};
 use super::{
     ActivationId, AdmissionFailure, DirectoryConfig, DrainFailure, EntityId, EntityRuntime,
-    FamilyRetirement, Passivation,
+    FamilyRetirement, Passivation, Refusal,
 };
 #[cfg(feature = "durable")]
 use super::{EntityRetirementError, RetirementMode};
@@ -76,6 +82,11 @@ pub trait EntityDefinition: Send + Sync + 'static {
     /// passivates the resident incarnation (`B14`, `B15`).
     fn idle_timeout(&self) -> Option<Duration> {
         None
+    }
+
+    /// The mailbox of one incarnation, given the capacity the host configured.
+    fn mailbox(&self, configured: MailboxCapacity) -> MailboxCapacity {
+        configured
     }
 
     /// Native hydration accounting for this definition.
@@ -133,6 +144,20 @@ pub trait EntityDefinition: Send + Sync + 'static {
         _retirement_report: ActorRetirementReport,
     ) {
     }
+
+    /// The lane on which the next incarnation takes a command that an ended one
+    /// never read. The default takes none, and the command is dropped.
+    #[doc(hidden)]
+    fn moves_unread(&self, _command: &BehaviorMessage<Self::Behavior>) -> Option<UserPriority> {
+        None
+    }
+}
+
+/// Whether a command may still move to the incarnation that replaces one that ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Replacement {
+    Available,
+    Used,
 }
 
 /// When the native family spends a hydration permit.
@@ -207,16 +232,35 @@ impl fmt::Debug for EntityRetirementFailure {
     }
 }
 
+/// What a family does when a new entity needs a resident slot and none is free.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResidentRetention {
+    /// Passivate a resident with no queued or running work, and refuse only when
+    /// every resident has some.
+    ///
+    /// The victim is the longest idle resident of the first directory shard that
+    /// has an idle one, which is not always the longest idle of the family.
+    #[default]
+    EvictIdle,
+    /// Refuse with [`EntityActivationError::ResidentCapacity`].
+    RefuseWhenFull,
+}
+
 /// Validated native hydration and resident limits for one family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EntityCapacity {
     concurrent_hydrations: NonZeroUsize,
     residents: NonZeroUsize,
+    retention: ResidentRetention,
+    eviction_wait: Duration,
 }
 
 impl EntityCapacity {
     /// Largest supported value for either limit.
     pub const MAX_PERMITS: usize = Semaphore::MAX_PERMITS;
+
+    /// How long an activation waits for the slot of an evicted resident by default.
+    pub const DEFAULT_EVICTION_WAIT: Duration = Duration::from_secs(5);
 
     /// Bind independent hydration-work and active-or-activating limits.
     ///
@@ -238,7 +282,27 @@ impl EntityCapacity {
         Ok(Self {
             concurrent_hydrations,
             residents,
+            retention: ResidentRetention::EvictIdle,
+            eviction_wait: Self::DEFAULT_EVICTION_WAIT,
         })
+    }
+
+    /// Choose what happens when a new entity finds every resident slot taken.
+    #[must_use]
+    pub const fn with_retention(self, retention: ResidentRetention) -> Self {
+        Self { retention, ..self }
+    }
+
+    /// Bound how long an activation waits for an evicted, departing, or
+    /// turn-completing resident to free a slot.
+    ///
+    /// On expiry it is refused with [`EntityActivationError::ResidentCapacity`].
+    #[must_use]
+    pub const fn with_eviction_wait(self, eviction_wait: Duration) -> Self {
+        Self {
+            eviction_wait,
+            ..self
+        }
     }
 
     /// Limits for a small family with two concurrent hydrations and 32 residents.
@@ -260,6 +324,14 @@ impl EntityCapacity {
 
     pub(crate) const fn residents(self) -> NonZeroUsize {
         self.residents
+    }
+
+    pub(super) const fn retention(self) -> ResidentRetention {
+        self.retention
+    }
+
+    pub(super) const fn eviction_wait(self) -> Duration {
+        self.eviction_wait
     }
 }
 
@@ -294,8 +366,11 @@ pub enum EntityActivationError<Hydration, B> {
     /// The exact directory activation ended before native launch.
     #[cfg(feature = "durable")]
     ActivationEnded,
-    /// The explicit active-or-activating family bound was full.
+    /// The active-or-activating family bound was full, and no idle resident
+    /// left in time to make room.
     ResidentCapacity,
+    /// The family stopped handing out resident slots before this activation got one.
+    FamilyStopped,
     /// Domain reconstruction failed before address allocation.
     Hydration(Hydration),
     /// Address allocation refused before an actor task existed.
@@ -340,6 +415,8 @@ pub struct EntityMetrics {
     pub hydration_failures: usize,
     pub launch_failures: usize,
     pub capacity_refusals: usize,
+    /// Idle residents passivated to make room for a new entity.
+    pub evicted_idle: usize,
     pub forced_retirements: usize,
     pub peak_hydrations: usize,
     pub residents: usize,
@@ -351,6 +428,7 @@ pub(crate) struct EntityMetricState {
     hydration_failures: AtomicUsize,
     launch_failures: AtomicUsize,
     capacity_refusals: AtomicUsize,
+    evicted_idle: AtomicUsize,
     forced_retirements: AtomicUsize,
     active_hydrations: AtomicUsize,
     peak_hydrations: AtomicUsize,
@@ -384,6 +462,10 @@ impl EntityMetricState {
         self.capacity_refusals.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn evicted_idle(&self) {
+        self.evicted_idle.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn forced_retirement(&self) {
         self.forced_retirements.fetch_add(1, Ordering::Relaxed);
     }
@@ -398,12 +480,17 @@ impl EntityMetricState {
             hydration_failures: self.hydration_failures.load(Ordering::Relaxed),
             launch_failures: self.launch_failures.load(Ordering::Relaxed),
             capacity_refusals: self.capacity_refusals.load(Ordering::Relaxed),
+            evicted_idle: self.evicted_idle.load(Ordering::Relaxed),
             forced_retirements: self.forced_retirements.load(Ordering::Relaxed),
             peak_hydrations: self.peak_hydrations.load(Ordering::Relaxed),
             residents: self.residents.load(Ordering::Relaxed),
         }
     }
 }
+
+#[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
+#[path = "../../tests/entity_whitebox/family.rs"]
+mod tests;
 
 #[cfg(test)]
 pub(super) fn assert_activation_metrics(metrics: &EntityMetricState, expected: EntityMetrics) {
@@ -528,20 +615,46 @@ where
         self.receptionist.passivate(&EntityId::new(id.clone()))
     }
 
+    /// Begin passivation of `id` if its live incarnation is still `activation`.
+    pub(crate) fn passivate_activation(
+        &self,
+        id: &EntityId<D::Id>,
+        activation: ActivationId,
+    ) -> Passivation {
+        self.receptionist.passivate_activation(id, activation)
+    }
+
+    /// Passivate an idle resident when fewer than `waiters` slots are departing,
+    /// or directly when `shield` no longer shields idle siblings behind a slow departure.
+    pub(super) fn evict_idle_for_waiters(
+        &self,
+        newcomer: &EntityId<D::Id>,
+        waiters: usize,
+        shield: super::runtime::DepartureShield,
+    ) -> Eviction {
+        let eviction = self
+            .receptionist
+            .evict_idle_for_waiters(newcomer, waiters, shield);
+        if eviction == Eviction::Begun {
+            self.metrics.evicted_idle();
+        }
+        eviction
+    }
+
     /// Settle every turn of `id` admitted before this call, without retiring or activating it.
     ///
     /// # Errors
     /// Returns the exact [`BarrierPending`] stage that has not settled.
     #[cfg(feature = "durable")]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the ordered processing barrier has no production caller since planned migration left (#1070); the entity whitebox suites settle residents through it"
+        )
+    )]
     pub(crate) async fn barrier(&self, id: &EntityId<D::Id>) -> Result<(), BarrierPending> {
         self.receptionist.barrier(id).await
-    }
-
-    /// The host identity this family's runtime writes under, if one is configured.
-    #[cfg(feature = "durable")]
-    #[must_use]
-    pub(crate) fn host_identity(&self) -> Option<&HostIdentity> {
-        self.receptionist.port().identity.as_deref()
     }
 }
 
@@ -575,25 +688,103 @@ where
         self.id.get()
     }
 
+    #[cfg(feature = "durable")]
     pub(crate) async fn admit_from(
         &self,
         origin: MailAddr,
         command: BehaviorMessage<D::Behavior>,
     ) -> Result<(), AdmissionFailure<BehaviorMessage<D::Behavior>>> {
-        self.entities
-            .receptionist
-            .admit(origin, self.id.clone(), command)
-            .await
+        self.admit_at(UserPriority::Normal, origin, command).await
     }
 
-    pub(crate) fn try_admit_from(
+    /// Admit `command` on the lane `priority` of the incarnation's mailbox. An
+    /// incarnation without a high lane takes it on the normal one.
+    pub(crate) async fn admit_at(
         &self,
-        origin: MailAddr,
+        priority: UserPriority,
+        address: MailAddr,
         command: BehaviorMessage<D::Behavior>,
     ) -> Result<(), AdmissionFailure<BehaviorMessage<D::Behavior>>> {
         self.entities
             .receptionist
-            .offer(origin, self.id.clone(), command)
+            .admit(
+                CommandOrigin { address, priority },
+                self.id.clone(),
+                command,
+            )
+            .await
+    }
+
+    /// [`Self::admit_at`], past an incarnation that is on its way out.
+    ///
+    /// An incarnation that ended by itself is replaced once. An activation that
+    /// failed is not repeated.
+    pub(crate) async fn admit_live(
+        &self,
+        priority: UserPriority,
+        address: MailAddr,
+        mut command: BehaviorMessage<D::Behavior>,
+    ) -> Result<(), AdmissionFailure<BehaviorMessage<D::Behavior>>> {
+        let mut replacement = Replacement::Available;
+        loop {
+            let found = match self.standing() {
+                EntityStanding::Retiring(retirement) => {
+                    self.entities.receptionist.retired(retirement).await;
+                    continue;
+                }
+                EntityStanding::Active(activation) => Some(activation),
+                EntityStanding::Dormant => None,
+            };
+            let refused = match self.admit_at(priority, address, command).await {
+                Ok(()) => return Ok(()),
+                Err(refused) => refused,
+            };
+            command = match (refused, found) {
+                (
+                    AdmissionFailure::Refused {
+                        command,
+                        reason: Refusal::Draining,
+                    },
+                    _,
+                ) => command,
+                (
+                    AdmissionFailure::Refused {
+                        command,
+                        reason: Refusal::Unavailable,
+                    },
+                    Some(ended),
+                ) if replacement == Replacement::Available => {
+                    let _passivation = self.passivate_activation(ended);
+                    replacement = Replacement::Used;
+                    command
+                }
+                (refused, _) => return Err(refused),
+            };
+        }
+    }
+
+    /// What a command admitted now would find.
+    pub(crate) fn standing(&self) -> EntityStanding {
+        self.entities.receptionist.standing(&self.id)
+    }
+
+    /// Begin passivation if the live incarnation is still `activation`.
+    pub(crate) fn passivate_activation(&self, activation: ActivationId) -> Passivation {
+        self.entities.passivate_activation(&self.id, activation)
+    }
+
+    /// [`Self::admit_at`] without waiting for an outcome.
+    pub(crate) fn try_admit_at(
+        &self,
+        priority: UserPriority,
+        address: MailAddr,
+        command: BehaviorMessage<D::Behavior>,
+    ) -> Result<(), AdmissionFailure<BehaviorMessage<D::Behavior>>> {
+        self.entities.receptionist.offer(
+            CommandOrigin { address, priority },
+            self.id.clone(),
+            command,
+        )
     }
 }
 
@@ -633,9 +824,7 @@ where
         .with_self_exit_target(Arc::clone(&self_exit_target));
         #[cfg(feature = "durable")]
         let runtime = EntityRuntime::new_cyclic(directory, capacity.residents(), |family| {
-            runtime
-                .with_identity(host.identity.clone())
-                .bind_family(family)
+            runtime.bind_family(family)
         });
         #[cfg(not(feature = "durable"))]
         let runtime = EntityRuntime::new(directory, runtime);
@@ -656,9 +845,16 @@ where
         (*self.entities).clone()
     }
 
-    /// Shut the family down and join every owned incarnation.
-    pub(crate) async fn retire(self) -> FamilyRetirement<D::Id> {
-        let shutdown = self.runtime.shutdown().await;
+    /// Shut the family down and join every owned incarnation, or abandon what is
+    /// left at `deadline`.
+    ///
+    /// The deadline belongs in here: dropping this future instead would hand the
+    /// unjoined tasks back still running, and lose the metrics and the disposal.
+    pub(crate) async fn retire(self, deadline: Instant) -> FamilyRetirement<D::Id> {
+        let shutdown = match timeout_at(deadline, self.runtime.shutdown()).await {
+            Ok(shutdown) => shutdown,
+            Err(_elapsed) => self.runtime.abandon(),
+        };
         let metrics = self.metrics.snapshot();
         let disposal_failure = catch_unwind(AssertUnwindSafe(|| drop(self))).err();
         FamilyRetirement::new(shutdown, metrics, disposal_failure)

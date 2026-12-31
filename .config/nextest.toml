@@ -7,6 +7,11 @@
 [test-groups]
 trybuild = { max-threads = 1 }
 
+[profile.default]
+# Cap concurrent multi-threaded Tokio test binaries on 4-vCPU CI runners so
+# spawned worker pools do not oversubscribe OS threads.
+test-threads = 2
+
 [[profile.default.overrides]]
 test-group = "trybuild"
 filter = """
@@ -38,6 +43,12 @@ filter = """
 | (binary_id(=bombay-rs::worker_factory) & test(=worker_factory_rejects_invalid_capabilities))
 | (binary_id(=observe-tests::observe_contract) & test(=observe_authority_is_affine_at_the_public_compilation_boundary))
 """
+
+# Run multi-rustc trybuild suites with exclusive Nextest thread slots so
+# compiler subprocesses do not starve concurrent Tokio runtime tests.
+[[profile.default.overrides]]
+threads-required = "num-test-threads"
+filter = "test(/(driver_surface_conformance|active_behavior_cannot_be_initialized_twice|interface_denies_lifecycle_and_receive_authority_duplication|actor_reference_and_installed_authority_remain_distinct|aggregates_need_a_store_and_a_registration|read_only_entities_have_no_write_or_lifecycle_methods|looking_up_an_unregistered_actor_does_not_compile|an_actor_answer_method_is_neither_async_nor_read_only|application_shutdown_requires_its_original_event_capability|root_clients_preserve_authority_and_protocol_denials|shutdown_requires_a_present_unambiguous_lane|entity_identity_is_nominally_typed_by_domain_family|invalid_or_mutated_directory_configuration_cannot_be_forged|entity_has_no_second_machine_dependency|lifecycle_representation_is_private_to_the_entity_owner|ordinary_and_advanced_entity_exports_remain_addressable|entrypoint_arguments_are_checked_at_compile_time|infallible_test_extraction_is_statically_bounded|native_interpreter_rejects_absence_and_wrong_owner|owning_macro_receiver_mismatch_is_rejected_at_the_authored_method|actor_facade_compile_contract|ordinary_prelude_keeps_foundational_mechanisms_deliberate|remote_actors_require_an_identity_and_a_routable_name|finite_stashes_preserve_static_capabilities|behavior_layer_authoring_contract|worker_factory_rejects_invalid_capabilities|observe_authority_is_affine_at_the_public_compilation_boundary)/)"
 
 [profile.mutants]
 inherits = "default"

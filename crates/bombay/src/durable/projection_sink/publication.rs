@@ -11,8 +11,9 @@ use mnesis_store::{AllWatermarkStore, Store, StreamKey};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::durable::error_cause::SharedError;
+use crate::durable::fault_escalation::{StoreAnswer, classify};
 use crate::durable::projection::ProjectionStatus;
-use crate::durable::projection::worker::{FailureOrigin, ProjectionFailure};
+use crate::durable::projection::worker::ProjectionFailure;
 use crate::local::snapshot::{Snapshot, SnapshotReader, SnapshotWriter};
 
 const CATCH_UP_CHANNEL_CAPACITY: usize = 64;
@@ -174,7 +175,7 @@ struct PendingWaiter<Pos> {
 }
 
 /// Shared MVCC-safe `SinkRef::catch_up` publication and waiter coordinator for
-/// `ProjectionSinkWorker` and `TableProjectionWorker`.
+/// `ProjectionSinkWorker` and `TableFollower`.
 pub(crate) struct SinkPublication<Pos> {
     writer: SnapshotWriter<ProjectionProgress>,
     failure: Arc<OnceLock<SharedError>>,
@@ -243,13 +244,19 @@ impl<Pos: Clone + Ord> SinkPublication<Pos> {
             return Ok(());
         }
         self.waiters.retain(|waiter| !waiter.reply.is_closed());
-        let head = store
-            .await_readable_head()
-            .await
-            .map_err(|cause| ProjectionFailure {
-                origin: FailureOrigin::Store,
-                cause: SharedError::new(cause),
-            })?;
+        let head = match store.await_readable_head().await {
+            Ok(head) => head,
+            Err(cause) => {
+                let answer = classify(&cause);
+                let cause = SharedError::new(cause);
+                let _gone = reply.send(Err(cause.clone()));
+                return match answer {
+                    // Only this caller is affected: the log itself is still followed.
+                    StoreAnswer::Repeat => Ok(()),
+                    StoreAnswer::Fault => Err(ProjectionFailure::shared_store(cause)),
+                };
+            }
+        };
         match head {
             None => {
                 let _gone = reply.send(Ok(progress));

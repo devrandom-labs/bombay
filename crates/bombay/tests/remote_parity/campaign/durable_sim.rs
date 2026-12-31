@@ -1,47 +1,42 @@
-//! Deterministic durable host: a real [`App`](crate::App) with the production outbox relay and
-//! recipient deduplication, driven on a current-thread runtime that has no time and no I/O driver.
+//! Deterministic durable host: a real [`App`](crate::App) with the production job queue and
+//! recipient deduplication, driven on a current-thread runtime without an I/O driver. A queue
+//! reads campaign time from a manual clock; the timers of the runtime only pace its cycles.
 //!
 //! A crash drops the host. Only the [`Store`] in its [`DurableSimConfig`] outlives it.
 
-use core::convert::Infallible;
 use core::future::Future;
-use core::num::{NonZeroU32, NonZeroU128};
+use core::mem;
+use core::num::{NonZeroU32, NonZeroU64};
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::Arc;
 
 use bombay_durable_drivers::memory::InMemoryStore;
-use mnesis_store::inbox::PolicyInbox;
-use mnesis_store::{JsonCodec, RawEventStore, Store};
+use mnesis_store::{RawEventStore, Store};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, yield_now};
+use tokio::time::sleep;
 
-use crate::application::{App, HostedAggregate, RunningApp};
+use crate::application::{App, RunningApp};
 use crate::domain::auth::{ReplayRefusal, ReplayWindow, RequestSequence};
-use crate::durable::{
-    ConfiguredStore, Decision, EntityRef, Handled, MnesisOutbox, Namespace, OrdinaryCommandId,
-    OutboxDelivery, StoreConfig,
-};
+use crate::durable::{Decision, Entities, EntityRef, Handled, Namespace, StoreConfig};
 use crate::ports::identity::{
     DeploymentId, NodeAid, OperationPermission, ProofSubject, ProtocolName, RequestBinding,
     TenantId,
 };
-use crate::ports::outbox::{
-    ActionableOutbox, CommandId, HostingEpoch, OutboxDispatch, OutboxDraft, OutboxPort,
-    OutboxProgress, OutboxRelay, OutboxRelayConfig, OutboxRetryPolicy, OutboxTime,
-    OutboxTransportPort, OwnedOutboxRoute, OwnedOutboxStamp, OwnedStreamScope, PublicationAck,
-    PublicationConfirmation, PublicationOutcome, TerminalPoisonDisposition,
+use crate::ports::job::{
+    EventOrigin, JobAttempt, JobDelivery, JobId, JobOrigin, JobOutcome, JobWorker, Occurrence,
+    PersistentTimestamp, PriorAttempt,
 };
-use crate::ports::reminder::PersistentTimestamp;
 use crate::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
 use crate::prelude::Hosted;
-use crate::remote::{DEFAULT_MESH_WIRE_LIMITS, OutboxDeliveryOutcome, json, outbox_protocol_name};
+use crate::remote::{DEFAULT_MESH_WIRE_LIMITS, JobDeliveryOutcome, job_protocol_name, json};
 use crate::remote_adapter::envelope;
-use crate::remote_adapter::outbox::{OUTBOX_DELIVER_OPERATION, WireOutboxReply, WireOutboxRequest};
+use crate::remote_adapter::job::{JOB_DELIVER_OPERATION, WireJobReply, WireJobRequest, WireJobRun};
 use crate::sim::{HostInput, HostStep, SimHost};
 use crate::testing::SimulatedMeshIdentity;
 
@@ -49,19 +44,21 @@ use super::super::sim_runner::{
     CALL_DEADLINE, PACKET_LIMIT, REPLAY_CAPACITY, SECRET, SimRoute, protocol_name, proves_reply,
     proves_request, request_binding, signed_datagram, sim_deployment, sim_network,
 };
+use super::credit_jobs::{CreditJobs, CreditOrigin, commit_credit, credit_of, credit_queue};
 use super::durable_evidence::{
-    Credit, DirectCredit, DrainedOutbox, DrainedReminders, QuarantineCause, StoppedCredit,
+    Credit, DirectCredit, DrainedJobs, DrainedWakes, QuarantineCause, StoppedCredit,
 };
 use super::durable_ledger::{
     CampaignCodec, CodecRelease, LedgerState, OriginLedger, RecipientLedger, Wake,
 };
+use super::job_cycle::{CYCLE_PAUSE, SharedAttempts};
 use super::law::{C06_RECOVERED_AT_MS, CallId, WakeSubject};
-use super::wake_subjects::{
-    SubjectEntity, credit_subject, drain_subject, seed_subjects, subject_id,
-};
+use super::wake_subjects::{SubjectEntity, WakeHost, credit_subject, seed_subjects, subject_id};
 
 /// Scheduler passes of one host turn, as in the `durable_whitebox` simulation.
 const TURN_YIELDS: usize = 32;
+/// Pauses in which a relay cycle must reach its next packet or its end: ten seconds in all.
+const CYCLE_PAUSES: u32 = 10_000;
 pub(super) const ORIGIN_FAMILY: &str = "campaign-origin";
 pub(super) const RECIPIENT_FAMILY: &str = "campaign-recipient";
 pub(super) const LEDGER_ID: &str = "ledger";
@@ -75,13 +72,11 @@ const DIRECT_ROUTE: SimRoute<'static> = SimRoute {
     operation: "credit",
     permission: OperationPermission::Send,
 };
-/// Later than every retry deadline, so a read at this time sees each row that is not settled.
-const BACKLOG_HORIZON: OutboxTime = OutboxTime::from_unix_millis(u64::MAX / 2);
 
 /// Whether the recipient executes a delivery through its production deduplication (`OUT-05`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum RecipientDedup {
-    Token,
+    Job,
     /// Defect inversion: each delivery runs under a fresh command identity.
     Bypassed,
 }
@@ -117,6 +112,7 @@ impl DurableSimConfig {
 pub(super) fn seed_sim_subjects(store: Store<InMemoryStore>, host: &Endpoint) -> io::Result<()> {
     let namespace = ledger_namespace(sim_deployment(), RECIPIENT_FAMILY, host.node());
     Builder::new_current_thread()
+        .enable_time()
         .build()?
         .block_on(seed_subjects(store, namespace));
     Ok(())
@@ -126,7 +122,7 @@ pub(super) fn seed_sim_subjects(store: Store<InMemoryStore>, host: &Endpoint) ->
 #[derive(Debug)]
 pub(super) enum DurableSimInput {
     Commit(Credit),
-    DrainOutbox {
+    DrainJobs {
         recipient: Endpoint,
     },
     ReadSettled {
@@ -138,7 +134,7 @@ pub(super) enum DurableSimInput {
         direct: DirectCredit,
         recipient: Endpoint,
     },
-    DrainReminders(WakeSubject),
+    DrainWakes(WakeSubject),
 }
 
 /// The signed reply of a ledger. A quarantine is an authoritative answer: nothing was applied.
@@ -166,7 +162,7 @@ pub(super) enum DurableSimObservation {
     Ledger(LedgerState),
     ReceiptLost,
     ReplayRejected,
-    OutboxDrained(DrainedOutbox),
+    JobsDrained(DrainedJobs),
     Quarantined {
         call: CallId,
         subject: WakeSubject,
@@ -181,14 +177,10 @@ pub(super) enum DurableSimObservation {
         subject: WakeSubject,
         wake: Wake,
     },
-    RemindersDrained(DrainedReminders),
+    WakesDrained(DrainedWakes),
 }
 
 type Observed<'step, 'network> = &'step mut HostStep<'network, DurableSimObservation>;
-type LedgerApp<Ledger, Codec> = RunningApp<
-    (HostedAggregate<Ledger, InMemoryStore, Codec>, ()),
-    ConfiguredStore<InMemoryStore, Codec>,
->;
 type RecipientEntity = SubjectEntity;
 
 /// Run `future` to its end in one host turn. It never waits for a packet or for the clock.
@@ -208,10 +200,10 @@ async fn pass_turn() {
     }
 }
 
-fn outbox_route(protocol: &ProtocolName) -> SimRoute<'_> {
+fn job_route(protocol: &ProtocolName) -> SimRoute<'_> {
     SimRoute {
         protocol: protocol.as_str(),
-        operation: OUTBOX_DELIVER_OPERATION,
+        operation: JOB_DELIVER_OPERATION,
         permission: OperationPermission::Send,
     }
 }
@@ -227,128 +219,6 @@ pub(super) fn ledger_namespace(
         protocol_name(family),
         node.clone().into(),
     )
-}
-
-/// The standard relay with a retry budget that the campaign cannot exhaust: the standard policy
-/// quarantines a row at its fifth unresolved attempt, which a plan with five drains under a cut
-/// reaches.
-pub(super) fn relay_config() -> OutboxRelayConfig {
-    let retry = OutboxRetryPolicy::new(
-        NonZeroU32::new(64).expect("positive attempts"),
-        Duration::from_millis(50),
-        Duration::from_millis(200),
-        TerminalPoisonDisposition::Quarantine,
-    )
-    .expect("ordered backoff bounds");
-    OutboxRelayConfig::standard().with_retry(retry)
-}
-
-/// The durable route of every campaign credit: the one recipient ledger of `deployment`.
-pub(super) fn recipient_scope(deployment: &DeploymentId) -> OwnedStreamScope {
-    OwnedStreamScope::new(deployment.as_str(), RECIPIENT_FAMILY, LEDGER_ID.as_bytes())
-}
-
-/// Commit the credit and its outbox intent in one append.
-///
-/// The relay pages rows in token order, so the call chooses the command identity: a random one
-/// would reorder a backlog between two runs of one seed. Bit 0 is reserved for reminders.
-pub(super) async fn commit_credit(
-    entity: &EntityRef<OriginLedger>,
-    credit: Credit,
-    recipient: OwnedStreamScope,
-) {
-    let issued = entity
-        .issue_command_id()
-        .await
-        .expect("the open window issues a command identity");
-    let discriminator = u128::from(credit.call.0)
-        .checked_mul(2)
-        .and_then(NonZeroU128::new)
-        .expect("call identities start at one");
-    let command =
-        OrdinaryCommandId::try_from(CommandId::new(issued.get().generation(), discriminator))
-            .expect("an even discriminator is an ordinary command");
-    let payload = serde_json::to_vec(&credit).expect("encode credit");
-    let draft = OutboxDraft::new(
-        OwnedOutboxRoute::Durable {
-            recipient,
-            acknowledgement: PublicationAck::RecipientCommitted,
-        },
-        payload.clone(),
-    );
-    let handled = entity
-        .handle_with_id_and_outbox(command, &payload, credit, &[draft])
-        .await
-        .expect("the origin commits its intent");
-    assert!(
-        matches!(handled, Handled::Decided(Decision::Changed(_))),
-        "a new command identity commits a new event"
-    );
-}
-
-/// One relay cycle at `now`, and the calls whose rows it published. A row also leaves the backlog
-/// when it is quarantined or dead-lettered, so the store names the end of each one.
-pub(super) async fn drain_cycle<Backend, Transport>(
-    relay: &OutboxRelay<MnesisOutbox<Backend>, Transport>,
-    outbox: &MnesisOutbox<Backend>,
-    origin: &OwnedStreamScope,
-    epoch: HostingEpoch,
-    now: OutboxTime,
-) -> LedgerDrain
-where
-    Backend: PolicyInbox + Send + Sync + 'static,
-    Transport: OutboxTransportPort,
-{
-    let before = load_backlog(outbox, origin).await;
-    let report = relay
-        .drain_origin(origin, epoch, now)
-        .await
-        .expect("the store loads the backlog");
-    let mut published = Vec::new();
-    for record in before.records() {
-        let ended = outbox
-            .load_record(record.intent().token())
-            .await
-            .expect("the store loads a row");
-        let progress = ended.record().map(|row| row.head().progress());
-        if matches!(progress, Some(OutboxProgress::Published(_))) {
-            let credit = serde_json::from_slice::<Credit>(record.intent().payload())
-                .expect("the origin encoded this credit");
-            published.push(credit.call);
-        }
-    }
-    LedgerDrain {
-        drained: DrainedOutbox {
-            remaining: load_backlog(outbox, origin).await.records().len(),
-            quarantined: report.quarantined,
-            dead_lettered: report.dead_lettered,
-            fenced: report.fenced,
-        },
-        published,
-    }
-}
-
-/// Every row that no relay cycle has ended yet, whatever its retry time.
-async fn load_backlog<Backend: PolicyInbox + Send + Sync + 'static>(
-    outbox: &MnesisOutbox<Backend>,
-    origin: &OwnedStreamScope,
-) -> ActionableOutbox {
-    let backlog = outbox
-        .load_actionable(origin, BACKLOG_HORIZON, None, PACKET_LIMIT)
-        .await
-        .expect("the store loads the backlog");
-    assert!(
-        backlog.next_cursor().is_none(),
-        "the campaign backlog fits one page"
-    );
-    backlog
-}
-
-/// What one relay cycle left behind, with the calls whose acknowledgement it received.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct LedgerDrain {
-    pub(super) drained: DrainedOutbox,
-    pub(super) published: Vec<CallId>,
 }
 
 /// The identity, session and clock of one booted host.
@@ -374,9 +244,9 @@ impl SimNode {
         }
     }
 
-    fn relay_time(&self) -> OutboxTime {
+    fn relay_time(&self) -> PersistentTimestamp {
         let millis = u64::try_from(self.now.as_millis()).expect("simulated time fits in u64");
-        OutboxTime::from_unix_millis(millis)
+        PersistentTimestamp::from_unix_millis(millis)
     }
 
     /// Sign and send one request. The returned binding is open until its reply or its deadline;
@@ -420,40 +290,50 @@ impl SimNode {
     }
 }
 
-struct PendingPublication {
-    dispatch: OutboxDispatch,
-    answer: oneshot::Sender<PublicationOutcome>,
+/// One dispatched job whose answer the queue awaits.
+struct PendingDelivery {
+    credit: Credit,
+    request: WireJobRequest,
+    awaited: AwaitedDelivery,
 }
 
-/// Production [`OutboxTransportPort`] seam: the host sends each dispatch as a signed packet and
-/// answers it. Dropping the answer, at the deadline or in a crash, is `Uncertain`, never a refusal.
-struct SimOutboxTransport {
-    outbound: mpsc::Sender<PendingPublication>,
+struct AwaitedDelivery {
+    run: WireJobRun,
+    answer: oneshot::Sender<JobOutcome>,
 }
 
-impl OutboxTransportPort for SimOutboxTransport {
-    type Error = Infallible;
+/// Production [`JobWorker`] seam: the host sends each dispatch as a signed packet and answers it.
+/// Dropping the answer, at the deadline or in a crash, leaves the job to the retry policy.
+#[derive(Clone)]
+struct SimJobTransport {
+    outbound: mpsc::Sender<PendingDelivery>,
+}
 
-    async fn publish(&self, dispatch: &OutboxDispatch) -> Result<PublicationOutcome, Infallible> {
+impl JobWorker<CreditJobs> for SimJobTransport {
+    type Error = oneshot::error::RecvError;
+
+    async fn run(&self, attempt: JobAttempt<Credit>) -> Result<JobOutcome, Self::Error> {
         let (answer, answered) = oneshot::channel();
-        let queued = self
+        // A closed channel drops the answer, which the queue reads as any other lost one.
+        let _closed = self
             .outbound
-            .send(PendingPublication {
-                dispatch: dispatch.clone(),
-                answer,
+            .send(PendingDelivery {
+                credit: *attempt.payload(),
+                request: WireJobRequest::from_attempt(&attempt),
+                awaited: AwaitedDelivery {
+                    run: WireJobRun::of(&attempt),
+                    answer,
+                },
             })
             .await;
-        if queued.is_err() {
-            return Ok(PublicationOutcome::Uncertain);
-        }
-        Ok(answered.await.unwrap_or(PublicationOutcome::Uncertain))
+        answered.await
     }
 }
 
 enum AwaitedReply {
-    Publication {
+    Delivery {
         call: CallId,
-        pending: Box<PendingPublication>,
+        awaited: AwaitedDelivery,
     },
     Settled(CallId),
     Direct(CallId),
@@ -466,124 +346,145 @@ struct OpenRequest {
 }
 
 struct OriginHost {
-    _app: LedgerApp<OriginLedger, JsonCodec>,
+    _app: RunningApp,
     entity: EntityRef<OriginLedger>,
-    epoch: HostingEpoch,
-    outbox: Arc<MnesisOutbox<InMemoryStore>>,
-    relay: OutboxRelay<MnesisOutbox<InMemoryStore>, SimOutboxTransport>,
-    outbound: mpsc::Receiver<PendingPublication>,
+    store: Store<InMemoryStore>,
+    namespace: Namespace,
+    transport: SimJobTransport,
+    outbound: mpsc::Receiver<PendingDelivery>,
     drain: Option<ActiveDrain>,
     open: BTreeMap<u64, OpenRequest>,
 }
 
 struct ActiveDrain {
     recipient: Endpoint,
-    cycle: JoinHandle<DrainedOutbox>,
+    cycle: JoinHandle<DrainedJobs>,
+    attempts: SharedAttempts<CreditJobs>,
+    dispatch: Dispatch,
+}
+
+/// The deliveries of one relay cycle.
+enum Dispatch {
+    /// Received from the queue, which runs due jobs in no fixed order.
+    Collecting(Vec<PendingDelivery>),
+    Sent,
+}
+
+impl ActiveDrain {
+    /// The deliveries of the cycle in the order of their calls, once the queue has handed over
+    /// every one: any other order would differ between two runs of one seed.
+    fn collect(
+        &mut self,
+        outbound: &mut mpsc::Receiver<PendingDelivery>,
+    ) -> Option<Vec<PendingDelivery>> {
+        let Dispatch::Collecting(pending) = &mut self.dispatch else {
+            return None;
+        };
+        while let Ok(delivery) = outbound.try_recv() {
+            pending.push(delivery);
+        }
+        if self.attempts.lock().due != Some(pending.len()) {
+            return None;
+        }
+        let mut all = mem::take(pending);
+        all.sort_unstable_by_key(|delivery| delivery.credit.call);
+        self.dispatch = Dispatch::Sent;
+        Some(all)
+    }
 }
 
 impl OriginHost {
     async fn boot(store: Store<InMemoryStore>, endpoint: &Endpoint) -> Self {
-        let app = App::new()
-            .store(store)
-            .actor(OriginLedger.namespace(ledger_namespace(
-                sim_deployment(),
-                ORIGIN_FAMILY,
-                endpoint.node(),
-            )))
-            .start()
+        let namespace = ledger_namespace(sim_deployment(), ORIGIN_FAMILY, endpoint.node());
+        let mut app = App::begin()
+            .store(StoreConfig::new(store.clone()).namespace(namespace.clone()))
+            .open()
             .await
             .expect("the origin application starts");
-        let entity = app.entity::<OriginLedger, _>(LEDGER_ID);
-        let epoch = entity
-            .activate()
+        let entities = app
+            .entity(OriginLedger.namespace(namespace.clone()))
             .await
-            .expect("the origin writer activates");
-        let outbox = Arc::new(app.outbox_for::<OriginLedger, _>());
+            .expect("the origin application starts");
+        let app = app.ready().await.expect("the origin application starts");
+        let entity = entities.get(LEDGER_ID);
         let (sender, outbound) = mpsc::channel(PACKET_LIMIT.get());
-        let relay = OutboxRelay::new(
-            Arc::clone(&outbox),
-            Arc::new(SimOutboxTransport { outbound: sender }),
-            relay_config(),
-        );
         Self {
             _app: app,
             entity,
-            epoch,
-            outbox,
-            relay,
+            store,
+            namespace,
+            transport: SimJobTransport { outbound: sender },
             outbound,
             drain: None,
             open: BTreeMap::new(),
         }
     }
 
-    async fn commit(&self, credit: Credit) {
-        commit_credit(&self.entity, credit, recipient_scope(&sim_deployment())).await;
-    }
-
-    fn start_drain(&mut self, runtime: &Runtime, recipient: Endpoint, now: OutboxTime) {
+    fn start_drain(&mut self, runtime: &Runtime, recipient: Endpoint, now: PersistentTimestamp) {
         assert!(self.drain.is_none(), "one relay cycle runs at a time");
-        let relay = self.relay.clone();
-        let outbox = Arc::clone(&self.outbox);
-        let origin = self.entity.outbox_scope();
-        let epoch = self.epoch;
-        let cycle = runtime.spawn(async move {
-            drain_cycle(&relay, &outbox, &origin, epoch, now)
-                .await
-                .drained
+        let origin = CreditOrigin {
+            store: self.store.clone(),
+            namespace: self.namespace.clone(),
+        };
+        let transport = self.transport.clone();
+        let attempts = SharedAttempts::<CreditJobs>::default();
+        let observed = Arc::clone(&attempts);
+        let cycle =
+            runtime.spawn(async move { origin.relay(transport, now, observed).await.drained });
+        self.drain = Some(ActiveDrain {
+            recipient,
+            cycle,
+            attempts,
+            dispatch: Dispatch::Collecting(Vec::new()),
         });
-        self.drain = Some(ActiveDrain { recipient, cycle });
     }
 
-    /// Run the relay until it only waits for packets, and send every dispatch it hands over.
+    /// Run the relay until it only waits for packets, and send every delivery it hands over.
     fn pump(&mut self, runtime: &Runtime, node: &mut SimNode, step: Observed<'_, '_>) {
-        loop {
-            runtime.block_on(pass_turn());
-            let Some(drain) = &self.drain else { return };
+        for _ in 0..CYCLE_PAUSES {
+            let Some(drain) = &mut self.drain else { return };
             if drain.cycle.is_finished() {
                 let ActiveDrain { cycle, .. } = self.drain.take().expect("the finished cycle");
                 let drained = settle(runtime, cycle).expect("the relay cycle does not panic");
-                step.observe(DurableSimObservation::OutboxDrained(drained));
+                step.observe(DurableSimObservation::JobsDrained(drained));
                 return;
             }
-            let recipient = drain.recipient.clone();
-            let Ok(pending) = self.outbound.try_recv() else {
-                assert!(
-                    !self.open.is_empty(),
-                    "an unfinished relay cycle waits for an open publication"
-                );
+            if let Some(deliveries) = drain.collect(&mut self.outbound) {
+                let recipient = drain.recipient.clone();
+                for delivery in deliveries {
+                    self.send_delivery(delivery, &recipient, node, step);
+                }
+            }
+            if self.awaits_a_delivery() {
                 return;
-            };
-            self.send_publication(pending, &recipient, node, step);
+            }
+            runtime.block_on(async { sleep(CYCLE_PAUSE).await });
         }
+        panic!("a relay cycle without an open delivery must end");
     }
 
-    fn send_publication(
+    fn awaits_a_delivery(&self) -> bool {
+        self.open
+            .values()
+            .any(|request| matches!(request.awaited, AwaitedReply::Delivery { .. }))
+    }
+
+    fn send_delivery(
         &mut self,
-        pending: PendingPublication,
+        delivery: PendingDelivery,
         recipient: &Endpoint,
         node: &mut SimNode,
         step: Observed<'_, '_>,
     ) {
-        let intent = pending.dispatch.intent();
-        let OwnedOutboxRoute::Durable {
-            recipient: scope,
-            acknowledgement,
-        } = intent.route()
-        else {
-            panic!("the campaign commits only durable routes");
-        };
-        let credit: Credit =
-            serde_json::from_slice(intent.payload()).expect("the origin encoded this credit");
-        let body = WireOutboxRequest::from_dispatch(&pending.dispatch, scope, *acknowledgement);
-        let protocol = outbox_protocol_name(scope.family()).expect("valid outbox family");
-        step.observe(DurableSimObservation::Dispatched(credit.call));
-        if let Some(binding) = node.send_request(recipient, &outbox_route(&protocol), &body, step) {
-            let awaited = AwaitedReply::Publication {
-                call: credit.call,
-                pending: Box::new(pending),
-            };
-            self.await_reply(binding, node.now, awaited);
+        let PendingDelivery {
+            credit: Credit { call, .. },
+            request,
+            awaited,
+        } = delivery;
+        let protocol = job_protocol_name(&credit_queue()).expect("a valid queue route");
+        step.observe(DurableSimObservation::Dispatched(call));
+        if let Some(binding) = node.send_request(recipient, &job_route(&protocol), &request, step) {
+            self.await_reply(binding, node.now, AwaitedReply::Delivery { call, awaited });
         }
     }
 
@@ -634,24 +535,19 @@ impl OriginHost {
         };
         let request = self.open.remove(&sequence).expect("the matched request");
         match request.awaited {
-            AwaitedReply::Publication { call, pending } => {
-                let reply: WireOutboxReply =
+            AwaitedReply::Delivery { call, awaited } => {
+                let AwaitedDelivery { run, answer } = awaited;
+                let reply: WireJobReply =
                     envelope::decode_reply(datagram.protected(), &request.binding)
-                        .expect("a proven publication reply decodes");
-                assert!(
-                    reply.matches_dispatch(&pending.dispatch),
-                    "a proven reply names its own attempt"
-                );
-                let outcome = PublicationOutcome::from(reply.outcome);
-                if outcome
-                    == PublicationOutcome::Confirmed(PublicationConfirmation::RecipientCommitted)
-                {
+                        .expect("a proven delivery reply decodes");
+                assert!(reply.answers(&run), "a proven reply names its own attempt");
+                let outcome = JobOutcome::from(reply.outcome);
+                if outcome == JobOutcome::Done {
                     step.observe(DurableSimObservation::Published(call));
                 }
-                pending
-                    .answer
+                answer
                     .send(outcome)
-                    .expect("the relay awaits each open publication");
+                    .expect("the queue awaits each open delivery");
             }
             AwaitedReply::Settled(call) => {
                 let reply = envelope::decode_reply(datagram.protected(), &request.binding)
@@ -670,24 +566,96 @@ impl OriginHost {
     }
 }
 
-/// One decoded and routed request, in the order of the production `admit_outbox`.
+/// One decoded and routed request, in the order of the production `admit_job`.
 struct InboundLedgerRequest {
     binding: RequestBinding,
     body: LedgerRequest,
 }
 
-enum LedgerRequest {
-    Deliver {
-        stamp: OwnedOutboxStamp,
-        payload: Arc<[u8]>,
+/// One validated job of the credit queue.
+struct DeliveredJob {
+    run: WireJobRun,
+    delivery: JobDelivery,
+}
+
+/// The fields of a job frame that a credit's delivery needs. A validated production request
+/// keeps them private to its route.
+#[derive(Deserialize)]
+struct CreditJobFrame {
+    queue: Box<str>,
+    origin: CreditJobOrigin,
+    run: CreditJobRun,
+    payload: Box<[u8]>,
+}
+
+/// A credit's job always comes from its committed event.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CreditJobOrigin {
+    Event {
+        stream: Box<[u8]>,
+        version: NonZeroU64,
+        index: u32,
     },
+}
+
+#[derive(Deserialize)]
+struct CreditJobRun {
+    id: [u8; 32],
+    occurrence: CreditOccurrence,
+    attempt: NonZeroU32,
+}
+
+/// A credit's job never repeats.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CreditOccurrence {
+    Single,
+}
+
+impl DeliveredJob {
+    /// Read the job of a request that production validation accepts.
+    fn decode(protected: &[u8]) -> Option<Self> {
+        let _accepted = envelope::decode_request_as::<WireJobRequest>(protected)
+            .ok()?
+            .arguments
+            .into_validated()?;
+        let CreditJobFrame {
+            queue,
+            origin,
+            run,
+            payload,
+        } = envelope::decode_request_as(protected).ok()?.arguments;
+        let queue = Some(credit_queue()).filter(|served| served.as_str() == &*queue)?;
+        let CreditJobOrigin::Event {
+            stream,
+            version,
+            index,
+        } = origin;
+        let origin = JobOrigin::Event(EventOrigin::new(stream, version, index));
+        let id = JobId::from_bytes(run.id);
+        let occurrence = match run.occurrence {
+            CreditOccurrence::Single => Occurrence::Single,
+        };
+        let delivery = JobDelivery::received(queue, origin, id, occurrence, payload);
+        let attempt = JobAttempt::new(delivery, (), run.attempt, PriorAttempt::Resolved);
+        let run = WireJobRun::of(&attempt);
+        let (delivery, ()) = attempt.into_parts();
+        Some(Self { run, delivery })
+    }
+}
+
+enum LedgerRequest {
+    Deliver(DeliveredJob),
     ReadSettled(CallId),
     Credit(DirectCredit),
 }
 
 struct RecipientHost {
-    app: LedgerApp<RecipientLedger, CampaignCodec>,
+    _app: RunningApp,
+    entities: Entities<RecipientLedger>,
     entity: RecipientEntity,
+    wakes: WakeHost<InMemoryStore>,
     dedup: RecipientDedup,
     replay: ReplayWindow,
 }
@@ -697,29 +665,40 @@ impl RecipientHost {
         store: Store<InMemoryStore>,
         endpoint: &Endpoint,
         dedup: RecipientDedup,
-        codec: CampaignCodec,
+        release: CodecRelease,
     ) -> Self {
-        let app = App::new()
-            .store(StoreConfig::new(store).codec(codec))
-            .actor(RecipientLedger.namespace(ledger_namespace(
-                sim_deployment(),
-                RECIPIENT_FAMILY,
-                endpoint.node(),
-            )))
-            .start()
+        let namespace = ledger_namespace(sim_deployment(), RECIPIENT_FAMILY, endpoint.node());
+        let mut app = App::begin()
+            .store(
+                StoreConfig::new(store.clone())
+                    .codec(CampaignCodec::new(release))
+                    .namespace(namespace.clone()),
+            )
+            .open()
             .await
             .expect("the recipient application starts");
-        let entity = app.entity::<RecipientLedger, _>(LEDGER_ID);
+        let entities = app
+            .entity(RecipientLedger.namespace(namespace.clone()))
+            .await
+            .expect("the recipient application starts");
+        let app = app.ready().await.expect("the recipient application starts");
+        let entity = entities.get(LEDGER_ID);
         Self {
-            app,
+            _app: app,
+            entities,
             entity,
+            wakes: WakeHost {
+                store,
+                namespace,
+                release,
+            },
             dedup,
             replay: ReplayWindow::new(REPLAY_CAPACITY),
         }
     }
 
     /// Check the wire limits and the whole route, as production does before it verifies a proof.
-    fn decode(&self, packet: InboundPacket<'_>, node: &SimNode) -> Option<InboundLedgerRequest> {
+    fn decode(packet: InboundPacket<'_>, node: &SimNode) -> Option<InboundLedgerRequest> {
         let protected = packet.datagram.protected();
         json::check(
             protected,
@@ -731,17 +710,9 @@ impl RecipientHost {
         let routed_by = |route: &SimRoute<'_>| {
             binding == request_binding(packet.from, &node.endpoint, route, binding.sequence)
         };
-        let served = outbox_protocol_name(RECIPIENT_FAMILY).expect("valid outbox family");
-        let body = if routed_by(&outbox_route(&served)) {
-            let request = envelope::decode_request_as::<WireOutboxRequest>(protected).ok()?;
-            let delivery = request.arguments.into_validated()?;
-            if delivery.recipient != self.entity.outbox_scope() {
-                return None;
-            }
-            LedgerRequest::Deliver {
-                stamp: delivery.stamp,
-                payload: delivery.payload,
-            }
+        let served = job_protocol_name(&credit_queue()).expect("a valid queue route");
+        let body = if routed_by(&job_route(&served)) {
+            LedgerRequest::Deliver(DeliveredJob::decode(protected)?)
         } else if routed_by(&READER_ROUTE) {
             LedgerRequest::ReadSettled(envelope::decode_request_as(protected).ok()?.arguments)
         } else if routed_by(&DIRECT_ROUTE) {
@@ -760,7 +731,7 @@ impl RecipientHost {
         node: &SimNode,
         step: Observed<'_, '_>,
     ) {
-        let Some(InboundLedgerRequest { binding, body }) = self.decode(packet, node) else {
+        let Some(InboundLedgerRequest { binding, body }) = Self::decode(packet, node) else {
             return;
         };
         let InboundPacket { from, datagram } = packet;
@@ -776,9 +747,9 @@ impl RecipientHost {
             Err(refusal) => panic!("the campaign only replays a packet, got {refusal:?}"),
         }
         match body {
-            LedgerRequest::Deliver { stamp, payload } => {
-                let outcome = settle(runtime, self.deliver(&stamp, &payload, step));
-                let reply = WireOutboxReply::new(stamp.epoch(), stamp.revision(), outcome);
+            LedgerRequest::Deliver(job) => {
+                let outcome = settle(runtime, self.deliver(&job, step));
+                let reply = WireJobReply::new(job.run, outcome);
                 node.send_reply(from, &binding, &reply, step);
             }
             LedgerRequest::ReadSettled(call) => {
@@ -793,21 +764,10 @@ impl RecipientHost {
         }
     }
 
-    async fn deliver(
-        &self,
-        stamp: &OwnedOutboxStamp,
-        payload: &[u8],
-        step: Observed<'_, '_>,
-    ) -> OutboxDeliveryOutcome {
-        let credit: Credit = serde_json::from_slice(payload).expect("the origin sent a credit");
+    async fn deliver(&self, job: &DeliveredJob, step: Observed<'_, '_>) -> JobDeliveryOutcome {
+        let credit = credit_of(job.delivery.payload()).expect("the origin sent a credit");
         let handled = match self.dedup {
-            RecipientDedup::Token => {
-                let delivery = OutboxDelivery {
-                    token: stamp.token(),
-                    payload,
-                };
-                self.entity.deliver_outbox(delivery, credit).await
-            }
+            RecipientDedup::Job => self.entity.handle_job(&job.delivery, credit).await,
             RecipientDedup::Bypassed => self.entity.handle(credit).await.map(Handled::Decided),
         };
         match handled.expect("the in-memory recipient settles each delivery") {
@@ -816,7 +776,7 @@ impl RecipientHost {
                     call: credit.call,
                     value: state.settled[&credit.call],
                 });
-                OutboxDeliveryOutcome::Committed
+                JobDeliveryOutcome::Committed
             }
             Handled::Decided(Decision::NoOp(_)) => {
                 panic!("a credit always changes the ledger")
@@ -824,7 +784,7 @@ impl RecipientHost {
             Handled::Decided(Decision::Rejected(rejection)) => match rejection {},
             Handled::Recorded(_) => {
                 step.observe(DurableSimObservation::Deduplicated(credit.call));
-                OutboxDeliveryOutcome::Recorded
+                JobDeliveryOutcome::Recorded
             }
         }
     }
@@ -833,7 +793,7 @@ impl RecipientHost {
     /// live host does when anything but a campaign quarantine stops the ledger.
     async fn credit(&self, direct: DirectCredit, step: Observed<'_, '_>) -> Option<LedgerReply> {
         let DirectCredit { credit, subject } = direct;
-        let entity = self.app.entity::<RecipientLedger, _>(subject_id(subject));
+        let entity = self.entities.get(subject_id(subject));
         let reply = match credit_subject(&entity, credit).await {
             Ok(reply) => reply,
             Err(error) => {
@@ -859,19 +819,15 @@ impl RecipientHost {
         Some(reply)
     }
 
-    /// Run one production reminder cycle at the authority time of the recovery.
-    async fn drain_reminders(&self, subject: WakeSubject, step: Observed<'_, '_>) {
-        let drain = drain_subject(
-            self.app.entity::<RecipientLedger, _>(subject_id(subject)),
-            self.app.reminders_for::<RecipientLedger, _>(),
-            subject,
-            PersistentTimestamp::from_unix_millis(C06_RECOVERED_AT_MS),
-        )
-        .await;
+    /// Run one production queue cycle at the authority time of the recovery.
+    async fn drain_wakes(&self, subject: WakeSubject, step: Observed<'_, '_>) {
+        let entity = self.entities.get(subject_id(subject));
+        let now = PersistentTimestamp::from_unix_millis(C06_RECOVERED_AT_MS);
+        let drain = self.wakes.drain(entity, subject, now).await;
         for wake in drain.woken {
             step.observe(DurableSimObservation::Woke { subject, wake });
         }
-        step.observe(DurableSimObservation::RemindersDrained(drain.drained));
+        step.observe(DurableSimObservation::WakesDrained(drain.drained));
     }
 
     fn report(&self, runtime: &Runtime) -> LedgerState {
@@ -904,7 +860,7 @@ impl SimHost for DurableSimHost {
     type StartupError = io::Error;
 
     fn boot(config: &Self::Config, endpoint: &Endpoint, now: Duration) -> io::Result<Self> {
-        let runtime = Builder::new_current_thread().build()?;
+        let runtime = Builder::new_current_thread().enable_time().build()?;
         let store = config.store.clone();
         let role = match &config.role {
             DurableSimRole::Origin => LedgerRole::Origin(Box::new(settle(
@@ -912,10 +868,10 @@ impl SimHost for DurableSimHost {
                 OriginHost::boot(store, endpoint),
             ))),
             DurableSimRole::Recipient { dedup, codec } => {
-                let codec = CampaignCodec::new(*codec.lock());
+                let release = *codec.lock();
                 LedgerRole::Recipient(Box::new(settle(
                     &runtime,
-                    RecipientHost::boot(store, endpoint, *dedup, codec),
+                    RecipientHost::boot(store, endpoint, *dedup, release),
                 )))
             }
         };
@@ -943,10 +899,10 @@ impl SimHost for DurableSimHost {
             LedgerRole::Origin(origin) => {
                 match input {
                     HostInput::Local(DurableSimInput::Commit(credit)) => {
-                        settle(runtime, origin.commit(credit));
+                        settle(runtime, commit_credit(&origin.entity, credit));
                         step.observe(DurableSimObservation::Committed(credit.call));
                     }
-                    HostInput::Local(DurableSimInput::DrainOutbox { recipient }) => {
+                    HostInput::Local(DurableSimInput::DrainJobs { recipient }) => {
                         origin.start_drain(runtime, recipient, node.relay_time());
                     }
                     HostInput::Local(DurableSimInput::ReadSettled { call, recipient }) => {
@@ -956,8 +912,7 @@ impl SimHost for DurableSimHost {
                         origin.call_direct(direct, &recipient, node, step);
                     }
                     HostInput::Local(
-                        refused @ (DurableSimInput::ReportLedger
-                        | DurableSimInput::DrainReminders(_)),
+                        refused @ (DurableSimInput::ReportLedger | DurableSimInput::DrainWakes(_)),
                     ) => panic!("only the recipient accepts {refused:?}"),
                     HostInput::Packet { datagram, .. } => origin.receive(&datagram, node, step),
                     HostInput::Tick(now) => origin.open.retain(|_, open| open.deadline > now),
@@ -968,8 +923,9 @@ impl SimHost for DurableSimHost {
                 HostInput::Local(DurableSimInput::ReportLedger) => {
                     step.observe(DurableSimObservation::Ledger(recipient.report(runtime)));
                 }
-                HostInput::Local(DurableSimInput::DrainReminders(subject)) => {
-                    settle(runtime, recipient.drain_reminders(subject, step));
+                HostInput::Local(DurableSimInput::DrainWakes(subject)) => {
+                    // A cycle ends by itself, but its queue also waits for short timers.
+                    runtime.block_on(recipient.drain_wakes(subject, step));
                 }
                 HostInput::Local(refused) => panic!("only the caller accepts {refused:?}"),
                 HostInput::Packet { from, datagram } => {

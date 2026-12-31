@@ -1,0 +1,20 @@
+{
+  "attribution": {
+    "commit": "",
+    "pr": "",
+    "sessionUrl": false
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${HARNESS_ANTIGAME_GUARD:?set HARNESS_ANTIGAME_GUARD to architecture/antigame-guard.sh}\" --role blue || exit 2"
+          }
+        ]
+      }
+    ]
+  }
+}

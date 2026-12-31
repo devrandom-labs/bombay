@@ -12,7 +12,6 @@ use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::sync::{Arc, PoisonError};
 
-use network_support::certificates::{Holder, deployment_roots, endpoints};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::timeout;
 
@@ -27,6 +26,7 @@ use crate::ports::identity::{
     ActorName, AuthorityRevision, DeploymentId, DeploymentMode, ScopedActorId,
 };
 use crate::ports::topic::{SubscriberOverflowPolicy, TopicContract, TopicName, TopicOperation};
+use crate::remote::ConnectionEndpoints;
 use crate::remote::{MeshIdentity, Network};
 use crate::testing::SimulatedMeshIdentity;
 
@@ -36,12 +36,8 @@ const SUBSCRIBERS: usize = 2;
 
 async fn open_mesh() -> Mesh<SimulatedMeshIdentity> {
     let listening = Network::peer(
-        Some(endpoints(
-            &Holder::Recipient,
-            vec!["localhost:0".to_owned()],
-        )),
+        Some(ConnectionEndpoints::new(vec!["localhost:0".to_owned()])),
         None,
-        deployment_roots(),
     );
     let deployment = DeploymentId::try_from(Box::from("whitebox")).expect("valid deployment");
     let identity = SimulatedMeshIdentity::new(

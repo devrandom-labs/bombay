@@ -169,7 +169,8 @@ impl Destructor {
 
 async fn retired_owners(service: Destructor, constructor: Destructor) -> Retired {
     let (dropped, drops) = mpsc::sync_channel(2);
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let document = Document {
         file: Some(OpenFile {
             path: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),

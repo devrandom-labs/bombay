@@ -1,20 +1,29 @@
 use core::future::{Future, ready};
-use core::num::NonZeroU64;
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::pin::Pin;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bombay_durable_drivers::memory::{InMemoryAllPos, InMemoryStore, InMemoryStoreError};
 use futures_util::{Stream, TryStreamExt, stream};
-use mnesis::Version;
+use mnesis::{Id, Version};
+use mnesis_store::checkpoint::{
+    CheckpointError, CheckpointHydrated, CheckpointStore, CheckpointWrite,
+};
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandOutcome,
-    CommandReceipt, CommandWrite, GuardedCommit, GuardedWrite, PolicyChange, PolicyInbox,
-    PolicyRead, PolicyRevision, PolicyValue, RecordedCommand,
+    CommandReceipt, CommandWrite, GuardedCommit, GuardedWrite, InboxError, PolicyChange,
+    PolicyInbox, PolicyRead, PolicyRevision, PolicyValue, RecordedCommand,
+};
+use mnesis_store::state::{Hydrated, SnapshotStore};
+use mnesis_store::table::{
+    AtomicCheckpointError, AtomicProjectionStore, CommittedBatch, ExpiredCursor, ExpiredPage,
+    ExpiryTick, ScanLimit, ScopedTableBatch, StateTableStore, TableBatch, TableBatchesError,
+    TableEntry, TableError, TableKey, TablePage, TableRange,
 };
 use mnesis_store::{
-    AllPosition, AppendError, PendingBatch, PendingEnvelope, PersistedEnvelope, RawEventStore,
-    Store, StreamKey,
+    AllPosition, AllWatermarkStore, AppendError, ErrorProvenance, PendingBatch, PendingEnvelope,
+    PersistedEnvelope, RawEventStore, Store, StoreError, StreamKey, WakeSource,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -36,6 +45,21 @@ pub(crate) enum Fault {
     Unguarded,
     #[error("test transport failed with marker {0}")]
     Transport(Box<u64>),
+}
+
+impl StoreError for Fault {
+    /// No injected failure proves that nothing was written.
+    fn provenance(&self) -> ErrorProvenance {
+        match self {
+            Self::Native(cause) => cause.provenance(),
+            Self::Lost(_)
+            | Self::LostTransfer
+            | Self::LostPolicy
+            | Self::WrongPartition
+            | Self::Unguarded
+            | Self::Transport(_) => ErrorProvenance::Store,
+        }
+    }
 }
 
 pub(crate) enum ReadReply {
@@ -213,8 +237,17 @@ fn append_error(error: AppendError<InMemoryStoreError>) -> AppendError<Fault> {
             expected,
             actual,
         },
+        AppendError::NotApplied(cause) => AppendError::NotApplied(Fault::Native(cause)),
         AppendError::Store(cause) => AppendError::Store(Fault::Native(cause)),
         _ => panic!("unexpected append error in the pinned inbox"),
+    }
+}
+
+fn inbox_error(error: InboxError<InMemoryStoreError>) -> InboxError<Fault> {
+    match error {
+        InboxError::NotApplied(cause) => InboxError::NotApplied(Fault::Native(cause)),
+        InboxError::Store(cause) => InboxError::Store(Fault::Native(cause)),
+        _ => panic!("unexpected inbox error in the pinned inbox"),
     }
 }
 
@@ -275,15 +308,18 @@ impl CommandInbox for Observed {
         &self,
         stream: &StreamKey,
         expected: Option<NonZeroU64>,
-    ) -> Result<AuthorityChange, Fault> {
+    ) -> Result<AuthorityChange, InboxError<Fault>> {
         self.counts.transfers.fetch_add(1, Ordering::Relaxed);
         let reply = self
             .store
             .raw()
             .transfer_authority(stream, expected)
-            .await?;
+            .await
+            .map_err(inbox_error)?;
         match (&self.transfer_reply, reply) {
-            (Acknowledgement::Lost, AuthorityChange::Advanced(_)) => Err(Fault::LostTransfer),
+            (Acknowledgement::Lost, AuthorityChange::Advanced(_)) => {
+                Err(InboxError::from_store(Fault::LostTransfer))
+            }
             (_, reply) => Ok(reply),
         }
     }
@@ -292,13 +328,13 @@ impl CommandInbox for Observed {
         &self,
         stream: &StreamKey,
         key: CommandKey,
-    ) -> Result<CommandLookup<Cursor>, Fault> {
+    ) -> Result<CommandLookup<Cursor>, InboxError<Fault>> {
         self.store
             .raw()
             .lookup_command(stream, key)
             .await
             .map(lookup)
-            .map_err(Fault::Native)
+            .map_err(inbox_error)
     }
 
     fn commit_command(
@@ -315,14 +351,14 @@ impl PolicyInbox for Observed {
         &self,
         stream: &StreamKey,
         key: Option<CommandKey>,
-    ) -> Result<PolicyRead<Cursor>, Fault> {
+    ) -> Result<PolicyRead<Cursor>, InboxError<Fault>> {
         let mut store = &self.store;
         let restored;
         if key.is_some() {
             self.counts.reads.fetch_add(1, Ordering::Relaxed);
             let next = self.reads.0.lock().expect("point read fixture").take();
             match next {
-                Some(ReadReply::Failed(cause)) => return Err(cause),
+                Some(ReadReply::Failed(cause)) => return Err(InboxError::from_store(cause)),
                 Some(ReadReply::Restored(previous)) => {
                     restored = previous;
                     store = &restored;
@@ -335,7 +371,7 @@ impl PolicyInbox for Observed {
             .read_policy(stream, key)
             .await
             .map(point)
-            .map_err(Fault::Native)
+            .map_err(inbox_error)
     }
 
     async fn compare_policy(
@@ -343,7 +379,7 @@ impl PolicyInbox for Observed {
         stream: &StreamKey,
         expected: Option<PolicyRevision>,
         value: PolicyValue,
-    ) -> Result<PolicyChange, Fault> {
+    ) -> Result<PolicyChange, InboxError<Fault>> {
         if let Some(gate) = &self.policy_gate {
             gate.wait().await;
         }
@@ -351,9 +387,12 @@ impl PolicyInbox for Observed {
             .store
             .raw()
             .compare_policy(stream, expected, value)
-            .await?;
+            .await
+            .map_err(inbox_error)?;
         match (&self.policy_reply, reply) {
-            (Acknowledgement::Lost, PolicyChange::Applied(_)) => Err(Fault::LostPolicy),
+            (Acknowledgement::Lost, PolicyChange::Applied(_)) => {
+                Err(InboxError::from_store(Fault::LostPolicy))
+            }
             (_, reply) => Ok(reply),
         }
     }
@@ -397,5 +436,191 @@ impl PolicyInbox for Observed {
         answer
             .await
             .map_err(|cause| AppendError::Store(Fault::Lost(cause)))?
+    }
+}
+
+// The writer's guarded path alone is observed. Checkpoints, tables, snapshots and wakes
+// pass through to the backing store, whose positions are those of this one partition.
+
+impl AllWatermarkStore for Observed {
+    async fn await_readable_head(&self) -> Result<Option<Cursor>, Fault> {
+        self.store
+            .raw()
+            .await_readable_head()
+            .await
+            .map(|head| head.map(Cursor::at))
+            .map_err(Fault::Native)
+    }
+}
+
+impl WakeSource for Observed {
+    type Registration = <InMemoryStore as WakeSource>::Registration;
+    type Error = <InMemoryStore as WakeSource>::Error;
+
+    fn register(
+        &self,
+        stream: Option<&[u8]>,
+    ) -> Result<Self::Registration, <Self as WakeSource>::Error> {
+        self.store.raw().register(stream)
+    }
+
+    fn wake(&self, stream: &[u8]) {
+        self.store.raw().wake(stream);
+    }
+}
+
+impl SnapshotStore<Vec<u8>, Version> for Observed {
+    type Error = InMemoryStoreError;
+
+    fn hydrate(
+        &self,
+        id: &impl Id,
+        schema_version: NonZeroU32,
+    ) -> impl Future<Output = Result<Hydrated<Vec<u8>, Version>, InMemoryStoreError>> + Send {
+        SnapshotStore::<Vec<u8>, Version>::hydrate(self.store.raw(), id, schema_version)
+    }
+
+    fn commit(
+        &self,
+        id: &impl Id,
+        schema_version: NonZeroU32,
+        position: Version,
+        state: &Vec<u8>,
+    ) -> impl Future<Output = Result<(), InMemoryStoreError>> + Send {
+        SnapshotStore::<Vec<u8>, Version>::commit(
+            self.store.raw(),
+            id,
+            schema_version,
+            position,
+            state,
+        )
+    }
+}
+
+fn native_write<'state>(
+    write: &CheckpointWrite<'state, Vec<u8>, Cursor>,
+) -> CheckpointWrite<'state, Vec<u8>, InMemoryAllPos> {
+    CheckpointWrite {
+        expected: write.expected,
+        schema_version: write.schema_version,
+        position: write.position.position,
+        state: write.state,
+        mode: write.mode,
+    }
+}
+
+impl CheckpointStore<Vec<u8>, Cursor> for Observed {
+    type Error = InMemoryStoreError;
+
+    async fn hydrate_checkpoint(
+        &self,
+        id: &impl Id,
+        schema_version: NonZeroU32,
+    ) -> Result<CheckpointHydrated<Vec<u8>, Cursor>, InMemoryStoreError> {
+        let hydrated = CheckpointStore::<Vec<u8>, InMemoryAllPos>::hydrate_checkpoint(
+            self.store.raw(),
+            id,
+            schema_version,
+        )
+        .await?;
+        Ok(match hydrated {
+            CheckpointHydrated::Absent => CheckpointHydrated::Absent,
+            CheckpointHydrated::Stale {
+                revision,
+                stored_schema,
+            } => CheckpointHydrated::Stale {
+                revision,
+                stored_schema,
+            },
+            CheckpointHydrated::Found {
+                revision,
+                position,
+                state,
+            } => CheckpointHydrated::Found {
+                revision,
+                position: Cursor::at(position),
+                state,
+            },
+        })
+    }
+
+    fn commit_checkpoint(
+        &self,
+        id: &impl Id,
+        write: CheckpointWrite<'_, Vec<u8>, Cursor>,
+    ) -> impl Future<Output = Result<NonZeroU64, CheckpointError<InMemoryStoreError>>> + Send {
+        self.store.raw().commit_checkpoint(id, native_write(&write))
+    }
+}
+
+impl StateTableStore for Observed {
+    type Error = InMemoryStoreError;
+
+    fn get_entry(
+        &self,
+        table: &impl Id,
+        key: &TableKey,
+    ) -> impl Future<Output = Result<Option<TableEntry>, TableError<InMemoryStoreError>>> + Send
+    {
+        self.store.raw().get_entry(table, key)
+    }
+
+    fn scan_entries(
+        &self,
+        table: &impl Id,
+        range: &TableRange,
+        limit: ScanLimit,
+    ) -> impl Future<Output = Result<TablePage, TableError<InMemoryStoreError>>> + Send {
+        self.store.raw().scan_entries(table, range, limit)
+    }
+
+    fn scan_expired_entries(
+        &self,
+        table: &impl Id,
+        as_of: ExpiryTick,
+        after: Option<&ExpiredCursor>,
+        limit: ScanLimit,
+    ) -> impl Future<Output = Result<ExpiredPage, TableError<InMemoryStoreError>>> + Send {
+        self.store
+            .raw()
+            .scan_expired_entries(table, as_of, after, limit)
+    }
+
+    fn commit_table_batch(
+        &self,
+        table: &impl Id,
+        batch: &TableBatch,
+    ) -> impl Future<Output = Result<CommittedBatch, TableError<InMemoryStoreError>>> + Send {
+        self.store.raw().commit_table_batch(table, batch)
+    }
+
+    fn commit_table_batches(
+        &self,
+        tables: &[ScopedTableBatch<'_>],
+    ) -> impl Future<Output = Result<Vec<CommittedBatch>, TableBatchesError<InMemoryStoreError>>> + Send
+    {
+        self.store.raw().commit_table_batches(tables)
+    }
+
+    fn point_lock_keys(&self) -> Option<NonZeroUsize> {
+        self.store.raw().point_lock_keys()
+    }
+}
+
+impl AtomicProjectionStore<Cursor> for Observed {
+    fn commit_checkpoint_with_tables(
+        &self,
+        checkpoint_id: &impl Id,
+        checkpoint: CheckpointWrite<'_, Vec<u8>, Cursor>,
+        tables_to_clear: &[&StreamKey],
+        tables: &[ScopedTableBatch<'_>],
+    ) -> impl Future<Output = Result<NonZeroU64, AtomicCheckpointError<InMemoryStoreError>>> + Send
+    {
+        self.store.raw().commit_checkpoint_with_tables(
+            checkpoint_id,
+            native_write(&checkpoint),
+            tables_to_clear,
+            tables,
+        )
     }
 }

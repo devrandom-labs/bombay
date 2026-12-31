@@ -1,0 +1,16 @@
+id: no-foldhash-in-placement
+language: Rust
+severity: error
+message: Per-process seeded `foldhash` / `DefaultHasher` / `RandomState` is forbidden in placement and shard routing; use deterministic `blake3` + `jumphash`.
+note: |-
+  Source: Cycle B Lease-Fenced Sharded Placement Spec (Lamping & Veach 2014; Kleppmann DDIA Ch. 8).
+  Fix: Derive shard seeds deterministically with `blake3` and map virtual shards via `jumphash`.
+files:
+  - crates/bombay/src/domain/placement/**/*.rs
+  - crates/bombay/src/durable/**/*.rs
+rule:
+  any:
+    - kind: identifier
+      regex: '^(foldhash|DefaultHasher|RandomState)$'
+    - kind: scoped_identifier
+      regex: '(^|::)(foldhash|DefaultHasher|RandomState)(::|$)'

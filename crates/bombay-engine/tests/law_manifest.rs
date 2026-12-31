@@ -486,8 +486,8 @@ fn manifest_exactly_matches_canonical_law_index() {
     let manifest = manifest();
     assert_eq!(manifest.schema, 2);
     assert_eq!(manifest.law_source, "docs/driver-law.md");
-    assert_eq!(manifest.behavior.core, "0.36.0");
-    assert_eq!(manifest.behavior.actors, "0.36.0");
+    assert_eq!(manifest.behavior.core, "0.37.0");
+    assert_eq!(manifest.behavior.actors, "0.37.0");
     assert_eq!(manifest.behavior.macros, "0.17.0");
     assert_eq!(manifest.behavior.revision, BEHAVIOR_REVISION);
     assert_eq!(manifest.behavior.macros_revision, MACROS_REVISION);
@@ -740,7 +740,7 @@ fn engine_does_not_mirror_actor_template_laws() {
     }
     for (field, expected) in [
         ("package", "bombay-behavior-actors"),
-        ("version", "0.36.0"),
+        ("version", "0.37.0"),
         ("revision", ACTORS_REVISION),
     ] {
         if manifest["owner"][field] != expected {
@@ -897,7 +897,6 @@ fn repository_has_one_direct_driver_path_and_no_obsolete_product_api() {
         "    TransitionPanicked(Box<dyn Any + Send>),",
         "    HostExecutionPanicked(Box<dyn Any + Send>),",
         "    ActivationPanicked(Box<dyn Any + Send>),",
-        "    RetirementPanicked(Box<dyn Any + Send>),",
     ] {
         assert_eq!(errors.matches(declaration).count(), 1);
         errors = errors.replacen(declaration, "", 1);
@@ -907,6 +906,9 @@ fn repository_has_one_direct_driver_path_and_no_obsolete_product_api() {
         "async fn receive_operation<F, Operation>(\n    operation: Operation,\n    received: &mut Option<F::Output>,\n) -> Vec<Box<dyn Any + Send>>",
         "    fn receive_activation_failures(&mut self, failures: Vec<Box<dyn Any + Send>>) {",
         "    fn receive_execution_failures(&mut self, failures: Vec<Box<dyn Any + Send>>) {",
+        "    pub retirement_panics: Vec<Box<dyn Any + Send>>,",
+        "\n    retirement_panics: Vec<Box<dyn Any + Send>>,",
+        "    pub fn retirement_panics(&self) -> &[Box<dyn Any + Send>] {",
     ] {
         assert_eq!(
             driver_source_without_native_causes
@@ -972,7 +974,7 @@ fn repository_has_one_direct_driver_path_and_no_obsolete_product_api() {
 
     let exports = std::fs::read_to_string(root.join("crates/bombay-engine/src/lib.rs")).unwrap();
     assert!(exports.contains(
-        "pub use driver::{ActionsOf, Completion, Driver, DriverError, DriverRetirement, SettlementFailure};"
+        "pub use driver::{\n    ActionsOf, Completion, Disposition, Driver, DriverError, DriverRetirement, RetiredDriver,\n    SettlementFailure,\n};"
     ));
     assert!(exports.contains("ActiveEnvironment"));
     assert!(exports.contains("Environment"));

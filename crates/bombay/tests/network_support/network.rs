@@ -1,30 +1,28 @@
-//! Shared concrete TLS inputs for public remote application tests.
-use super::certificates::{Holder, deployment_roots, endpoints};
-use bombay::remote::{ConnectionEndpoints, CredentialSource, Network, NetworkLayout};
+//! Shared concrete network inputs for public remote application tests.
+use bombay::remote::{ConnectionEndpoints, Network, NetworkLayout};
 use std::net::TcpListener;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
 
 pub(crate) fn client_layout(connect: ConnectionEndpoints) -> NetworkLayout {
-    Network::client(connect, CredentialSource::Base64(Box::from(""))).layout
+    Network::client(connect).layout
 }
 
 pub(crate) fn network(layout: NetworkLayout) -> Network {
-    Network {
-        max_retained_queries: NonZeroUsize::new(2).expect("positive fixture limit"),
-        max_sessions: NonZeroUsize::new(1_000).expect("positive fixture limit"),
-        max_pending_links: NonZeroUsize::new(100).expect("positive fixture limit"),
-        max_tls_connections: NonZeroUsize::new(16).expect("positive fixture limit"),
-        batch_bytes: NonZeroU16::MAX,
-        receive_buffer_bytes: NonZeroU32::new(1 << 20).expect("positive fixture limit"),
-        reassembly_bytes: NonZeroUsize::new(1 << 30).expect("positive fixture limit"),
-        ..Network::with_defaults(layout, deployment_roots())
-    }
+    let mut net = Network::with_defaults(layout);
+    net.max_retained_queries = NonZeroUsize::new(2).expect("positive fixture limit");
+    net.max_sessions = NonZeroUsize::new(1_000).expect("positive fixture limit");
+    net.max_pending_links = NonZeroUsize::new(100).expect("positive fixture limit");
+    net.max_tls_connections = NonZeroUsize::new(16).expect("positive fixture limit");
+    net.batch_bytes = NonZeroU16::MAX;
+    net.receive_buffer_bytes = NonZeroU32::new(1 << 20).expect("positive fixture limit");
+    net.reassembly_bytes = NonZeroUsize::new(1 << 30).expect("positive fixture limit");
+    net
 }
 
-pub(crate) fn listening(holder: &Holder) -> Network {
+pub(crate) fn listening() -> Network {
     network(NetworkLayout::Peer {
         connect: None,
-        listen: Some(endpoints(holder, vec!["localhost:0".to_owned()])),
+        listen: Some(ConnectionEndpoints::new(vec!["localhost:0".to_owned()])),
     })
 }
 
@@ -36,16 +34,12 @@ pub(crate) fn configuration(address: &str, role: &EndpointRole) -> Network {
             .to_owned(),
     ];
     network(match role {
-        EndpointRole::Receiver => NetworkLayout::Peer {
+        EndpointRole::Receiver | EndpointRole::Router => NetworkLayout::Peer {
             connect: None,
-            listen: Some(endpoints(&Holder::Recipient, addresses)),
-        },
-        EndpointRole::Router => NetworkLayout::Peer {
-            connect: None,
-            listen: Some(endpoints(&Holder::Router, addresses)),
+            listen: Some(ConnectionEndpoints::new(addresses)),
         },
         EndpointRole::Caller => NetworkLayout::Peer {
-            connect: Some(endpoints(&Holder::Caller, addresses)),
+            connect: Some(ConnectionEndpoints::new(addresses)),
             listen: None,
         },
     })
@@ -77,6 +71,10 @@ pub(crate) fn reserve_localhost_addresses<const N: usize>() -> [String; N] {
     addresses
         .try_into()
         .expect("exact reserved address count matches N")
+}
+
+pub(crate) const fn endpoints(addresses: Vec<String>) -> ConnectionEndpoints {
+    ConnectionEndpoints::new(addresses)
 }
 
 pub(crate) fn listener_address(addresses: Vec<String>) -> String {

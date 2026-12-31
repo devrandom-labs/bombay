@@ -1,0 +1,42 @@
+# Zero-tolerance checks for crates/bombay/src/ports/ (step.sh): trait contracts
+# and value types only. Syntax nodes, so comments and strings never match.
+id: ports-lock
+language: Rust
+severity: hint
+message: Found a lock in a port.
+rule:
+  any: [{kind: type_identifier}, {kind: identifier}]
+  regex: '(Mutex|RwLock)$'
+---
+id: ports-tokio
+language: Rust
+severity: hint
+message: Found a tokio path in a port.
+rule:
+  kind: identifier
+  regex: '^(r#)?tokio$'
+---
+id: ports-async-body
+language: Rust
+severity: hint
+message: Found an async function with a body in a port.
+rule:
+  kind: function_item
+  has: {kind: function_modifiers, regex: '\basync\b'}
+---
+id: ports-reexport
+language: Rust
+severity: hint
+message: Found a public re-export in a port.
+rule:
+  kind: use_declaration
+  has: {kind: visibility_modifier, regex: '^pub$'}
+---
+# The child modules a re-export path may start at.
+id: ports-module
+language: Rust
+severity: hint
+message: Found a module declared in a port.
+rule:
+  kind: mod_item
+  has: {field: name, pattern: $NAME}

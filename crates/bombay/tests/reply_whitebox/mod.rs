@@ -74,7 +74,7 @@ fn receive_once(command: Command) -> (Vec<ReplyToCaller<Box<u64>>>, usize) {
         .expect("the responder folds");
     (
         actions.sends.replies.into_iter().collect(),
-        responder.forgotten,
+        responder.definition().forgotten,
     )
 }
 

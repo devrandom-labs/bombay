@@ -5,20 +5,19 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Weak};
 
 use behavior::{
-    AllocationRejection, BehaviorMessage, BehaviorSettlements, BirthMode, ChildOccurrenceProduct,
-    ClassifySettlement, Here, Ingress, InjectEvent, Never, Protocol,
+    AllocationRejection, BehaviorMessage, BehaviorSettlements, BirthMode, ClassifySettlement, Here,
+    Ingress, InjectEvent, Never, Protocol,
 };
 use behavior_actors::{ShutdownRejection, ShutdownRequested};
-use communication::{Config, ControlSender};
+use communication::ControlSender;
 
+use super::actor::CallLanes;
 use super::custody::{NodeVitalSigns, mailbox_probe};
 use super::inspect::ActorNodeKind;
 use super::registration::StartupRefusal;
 use super::{Custody, JoinAfter, RunningActor};
 use crate::address::{ApplicationAddresses, MailAddr};
-use crate::capabilities::children::{
-    ChildBindings, ChildBindingsIn, RetireChildTasks, RuntimeChildBindings,
-};
+use crate::capabilities::children::{BindActor, ChildBindings, ChildBindingsIn, RetireChildTasks};
 use crate::capabilities::interpreters::{
     NativeCapabilities, NativeConstruction, NativeHost, Runtime,
 };
@@ -40,6 +39,17 @@ pub(crate) struct RootHost {
     pub(crate) spaces: Arc<AppSpaces>,
     pub(crate) allocations: ApplicationAddresses,
     pub(crate) mailbox_capacity: MailboxCapacity,
+}
+
+impl RootHost {
+    /// The same host, whose mailboxes have the lanes `lanes` names. Actors
+    /// created beneath one launched here inherit them.
+    pub(crate) fn with_lanes(&self, lanes: CallLanes) -> Self {
+        Self {
+            mailbox_capacity: lanes.mailbox(self.mailbox_capacity),
+            ..self.clone()
+        }
+    }
 }
 
 /// A behavior stack the application runtime can own: it uses `MailAddr`, has
@@ -126,8 +136,7 @@ pub(crate) trait LaunchOn<Host>: RootBehavior {
 
 impl<B, Host> LaunchOn<Host> for B
 where
-    B: RootBehavior,
-    <B::Birth as BirthMode>::Child: ChildOccurrenceProduct<RuntimeChildBindings>,
+    B: RootBehavior + BindActor,
     ChildBindings<B>: ChildBindingsIn<B, Host> + RetireChildTasks + Send + 'static,
     ActionInterpreter<NativeCapabilities<B, Host, NoParent, ChildBindings<B>>>:
         CommitActions<B, Retired = ()> + Send + 'static,
@@ -143,7 +152,7 @@ where
         let mailbox_capacity = root.mailbox_capacity;
         spawn_registered_with(
             Hosts::<B::Protocol>::space(host.as_ref()),
-            Config::new(mailbox_capacity.get()),
+            mailbox_capacity.config(),
             address,
             self,
             move |control, terminal_reports, timers, observations| {
@@ -183,7 +192,7 @@ pub(crate) struct StartedRoot<B: RootBehavior> {
 pub(crate) fn start_root<B>(
     actor: &'static str,
     behavior: B,
-    settle: SettleUnread<B>,
+    settle: impl SettleUnread<B>,
     custody: &Custody,
 ) -> impl Future<Output = Result<StartedRoot<B>, LaunchError>> + Send
 where
@@ -201,7 +210,7 @@ pub(crate) fn start_root_on<B, Host, Path>(
     actor: &'static str,
     behavior: B,
     host: Arc<Host>,
-    settle: SettleUnread<B>,
+    settle: impl SettleUnread<B>,
     custody: &Custody,
 ) -> impl Future<Output = Result<StartedRoot<B>, LaunchError>> + Send
 where
@@ -216,7 +225,7 @@ pub(crate) async fn start_root_with_host<B, Host, Path>(
     actor: &'static str,
     behavior: B,
     host: Arc<Host>,
-    settle: SettleUnread<B>,
+    settle: impl SettleUnread<B>,
     root_host: &RootHost,
 ) -> Result<StartedRoot<B>, LaunchError>
 where

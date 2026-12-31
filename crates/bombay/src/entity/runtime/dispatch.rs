@@ -16,6 +16,7 @@ use super::{
     LocalEntityRuntime, Refusal, Runtime, SlotSettlement,
 };
 use crate::address::MailAddr;
+use crate::entity::bombay::CommandOrigin;
 use crate::local::endpoint::ActorRef;
 use crate::observe::AffineObservation;
 
@@ -111,22 +112,22 @@ impl<Id, Command, Port> EntityRuntime<Id, Command, Port>
 where
     Id: Clone + Eq + Hash + Send + Sync + 'static,
     Command: Send + 'static,
-    Port: LocalEntityRuntime<Id, Command, Origin = MailAddr>,
+    Port: LocalEntityRuntime<Id, Command>,
 {
     /// Admit `command` at once, or return it.
     ///
     /// A dormant entity keeps the command as a waiter of the activation it
     /// starts; a later activation failure is not reported. Until every earlier
     /// dispatched command reached the mailbox, an offer is [`Refusal::Busy`],
-    /// so it never overtakes one.
+    /// so it never overtakes one on its own lane.
     pub(crate) fn offer<Target>(
         &self,
-        origin: MailAddr,
+        origin: CommandOrigin,
         entity_id: EntityId<Id>,
         command: Command,
     ) -> Result<(), AdmissionFailure<Command>>
     where
-        Port: LocalEntityRuntime<Id, Command, Endpoint = ActorRef<Target>>,
+        Port: LocalEntityRuntime<Id, Command, Origin = CommandOrigin, Endpoint = ActorRef<Target>>,
         Target: Protocol<Addr = MailAddr, Msg = Command>,
     {
         // Held across the attempt: a drain starts under this lock, so its
@@ -149,7 +150,7 @@ where
             }
             SlotSettlement::Fence(endpoint) => {
                 return endpoint
-                    .try_send_from(origin, command)
+                    .try_send_at(origin.priority, origin.address, command)
                     .map_err(|refused| match refused {
                         TrySendError::Full(command) => AdmissionFailure::Refused {
                             command,
@@ -173,11 +174,11 @@ impl<Id, Command, Port> EntityReceptionist<Id, Command, Port>
 where
     Id: Clone + Eq + Hash + Send + Sync + 'static,
     Command: Send + 'static,
-    Port: LocalEntityRuntime<Id, Command, Origin = MailAddr>,
+    Port: LocalEntityRuntime<Id, Command, Origin = CommandOrigin>,
 {
     pub(crate) fn offer<Target>(
         &self,
-        origin: MailAddr,
+        origin: CommandOrigin,
         entity_id: EntityId<Id>,
         command: Command,
     ) -> Result<(), AdmissionFailure<Command>>

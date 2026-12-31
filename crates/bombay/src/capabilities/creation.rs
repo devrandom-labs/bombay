@@ -3,8 +3,9 @@ use crate::ActorExecutionOutcome;
 use crate::NativeHost;
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::capabilities::children::{
-    ChildBindings, ChildBindingsIn, ChildCreationAt, CreationBinding, CreationNamespace,
-    RetireChildTasks, RuntimeChildBindings, StartupRetirement, record_child_creation,
+    BindActor, ChildBindings, ChildBindingsIn, ChildCreationAt, ChildStopVisibility,
+    CreationBinding, CreationNamespace, EndedChildren, RetireChildTasks, StartupCustody,
+    StartupRetirement, record_child_creation,
 };
 use crate::capabilities::reports::LocalParentReports;
 use crate::capabilities::{
@@ -25,10 +26,10 @@ use crate::terminal::ActorRetirementReport;
 use crate::worker_preparation::{PrepareInContext, settle_worker_preparation};
 use behavior::{
     ActionItem, Behavior, BehaviorMessage, BehaviorSettlements, BirthMode, ChildCreationOutcome,
-    ChildNamespaceExhausted, ChildOccurrenceProduct, ClassifySettlement, CommittedChild,
-    CreateChild, CreationId, CreationKind, CreationRejection, Creations, EstablishChild,
-    EstablishedActor, EventIngress, InjectEvent, InterpretItem, InterpretationProgress,
-    ItemSettlement, Never, Protocol, RoutedCreation, SourceAdmission,
+    ChildNamespaceExhausted, ClassifySettlement, CommittedChild, CreateChild, CreationId,
+    CreationKind, CreationRejection, Creations, EstablishChild, EstablishedActor, EventIngress,
+    InjectEvent, InterpretItem, InterpretationProgress, ItemSettlement, Never, Protocol,
+    RoutedCreation, SourceAdmission,
 };
 use behavior_actors::worker::{
     PrepareWorkers, StartWorker, StartupPlan, WorkerPreparation, WorkerSource, WorkerStartup,
@@ -38,8 +39,9 @@ use bombay_engine::DriverError;
 use communication::{ControlClosed, ControlSender};
 use core::future::Future;
 use core::marker::PhantomData;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::Instant;
 
 impl<C, N, P, Bindings, New, RootEvent, Path, Services>
     InterpretItem<Creations<CreateChild<MailAddr, New>>, RootEvent, Path>
@@ -90,7 +92,7 @@ where
                     routed
                 }))
             };
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -120,12 +122,8 @@ where
                 return;
             };
             let event = C::Event::ingress(input);
-            match self.control.send(event) {
-                Ok(()) => *received = Some(Ok(())),
-                Err(ControlClosed(_)) => {
-                    unreachable!("the actor control lane remains live while its effects commit")
-                }
-            }
+            self.send_to_self(event);
+            *received = Some(Ok(()));
         }
     }
 }
@@ -175,6 +173,7 @@ where
         let PendingChild {
             creations,
             creation_order,
+            ended,
             mailbox_capacity,
             actors,
             actor_spaces,
@@ -186,6 +185,7 @@ where
         N::establish(PendingChild {
             creations,
             creation_order,
+            ended,
             mailbox_capacity,
             actors,
             actor_spaces: Arc::clone(actor_spaces.as_ref()),
@@ -205,7 +205,8 @@ where
     Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>,
 {
     creations: &'a mut HashMap<CreationId, CreationBinding<Child>>,
-    creation_order: &'a mut Vec<CreationId>,
+    creation_order: &'a mut VecDeque<CreationId>,
+    ended: &'a mut EndedChildren,
     actors: ActorSpace<Child::Protocol>,
     actor_spaces: Arc<N>,
     allocations: ApplicationAddresses,
@@ -286,8 +287,10 @@ where
     BehaviorMessage<C>: Send,
     N: NativeHost + Send + Sync + 'static,
     N::Runtime: NativeConstruction,
-    <Child::Birth as BirthMode>::Child: ChildOccurrenceProduct<RuntimeChildBindings>,
-    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never> + Send + 'static,
+    Child: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>
+        + BindActor
+        + Send
+        + 'static,
     Child::Settlements: ClassifySettlement + Send + 'static,
     Child::Event: Send + 'static,
     BehaviorMessage<Child>: Send + 'static,
@@ -356,7 +359,7 @@ where
             task,
         } = spawn_owned_execution(
             actors,
-            communication::Config::new(mailbox_capacity.get()),
+            mailbox_capacity.config(),
             address,
             child,
             move |control, terminal_reports, timers, observations| {
@@ -396,28 +399,19 @@ where
             },
         );
         let started = {
-            let binding = pending
+            let startup = pending
                 .creations
                 .get_mut(&id)
+                .and_then(CreationBinding::startup)
                 .expect("the creator owns the exact startup row");
-            let CreationBinding::Starting { startup, .. } = binding else {
-                unreachable!("the original owned kernel selects its startup row once");
-            };
             startup.await
         };
         let installed = if let Ok(PrivateCommitment { actor, acknowledge }) = started {
-            let row = pending
+            let StartupCustody { control, task } = pending
                 .creations
                 .remove(&id)
-                .expect("the creator owns this exact startup row");
-            let CreationBinding::Starting {
-                control,
-                task: Some(task),
-                ..
-            } = row
-            else {
-                unreachable!("successful startup retains original raw task custody");
-            };
+                .and_then(CreationBinding::into_startup)
+                .expect("the creator owns this exact startup row and its task");
             Ok(OwnedActor {
                 actor,
                 control,
@@ -425,42 +419,29 @@ where
                 binding: Some(acknowledge),
             })
         } else {
-            let row = pending
+            let StartupCustody { task, .. } = pending
                 .creations
                 .remove(&id)
-                .expect("the creator owns this exact startup row");
-            let CreationBinding::Starting { task, .. } = row else {
-                unreachable!("failed startup retains original raw task custody");
-            };
+                .and_then(CreationBinding::into_startup)
+                .expect("the creator owns this exact startup row and its task");
             record_child_creation(
                 pending.creations,
                 pending.creation_order,
                 id,
-                CreationBinding::RetiringStartup {
-                    custody: StartupRetirement {
-                        task,
-                        received: None,
-                        termination_notification: None,
-                    },
-                },
+                CreationBinding::retiring(Some(task)),
             );
-            let row = pending
+            let StartupRetirement {
+                task,
+                received,
+                termination_notification,
+            } = pending
                 .creations
                 .get_mut(&id)
+                .and_then(CreationBinding::startup_retirement)
                 .expect("raw startup retirement remains outside its waiter");
-            let CreationBinding::RetiringStartup {
-                custody:
-                    StartupRetirement {
-                        task,
-                        received,
-                        termination_notification,
-                    },
-            } = row
-            else {
-                unreachable!("the creator receives original raw startup retirement");
-            };
             OwnedTask::receive_finish(task, received, termination_notification).await;
             if matches!(received, Some(Err(_))) {
+                pending.ended.note_startup_failed(id, kind);
                 return ItemSettlement::Accepted(ChildCreationOutcome::Unavailable { id, kind });
             }
             let retirement_report = ActorRetirementReport::from_joined(
@@ -471,26 +452,18 @@ where
                     .as_ref()
                     .expect("raw startup retained its original notification result"),
             );
-            let row = pending
+            pending
                 .creations
                 .remove(&id)
-                .expect("the creator owns this exact startup row");
-            let CreationBinding::RetiringStartup {
-                custody:
-                    StartupRetirement {
-                        received: Some(Ok(outcome)),
-                        termination_notification: Some(termination_notification),
-                        ..
-                    },
-            } = row
-            else {
-                unreachable!("complete raw startup rejection is outside its producer");
-            };
-            Err(SpawnError::from_local(
-                outcome,
-                termination_notification,
-                retirement_report,
-            ))
+                .and_then(CreationBinding::into_startup_retirement)
+                .and_then(|retired| {
+                    Some(Err(SpawnError::from_local(
+                        retired.received?.ok()?,
+                        retired.termination_notification?,
+                        retirement_report,
+                    )))
+                })
+                .expect("the creator owns this exact startup row and its joined result")
         };
         match installed {
             Ok(mut installed) => {
@@ -501,22 +474,22 @@ where
                     .take()
                     .expect("fresh child installation awaits one binding acknowledgement");
                 let (retirement_publisher, retirement) = observe::pair();
-                let task = ReportedTask::report(
-                    installed.task,
-                    retirement_publisher,
-                    Box::new(dispose_unread),
-                );
+                let task =
+                    ReportedTask::report(installed.task, retirement_publisher, dispose_unread);
+                pending.ended.note_established(kind);
                 record_child_creation(
                     pending.creations,
                     pending.creation_order,
                     id,
                     CreationBinding::Established {
                         kind,
+                        stop_visibility: ChildStopVisibility::UnobservedByCreator,
                         endpoint: endpoint.clone(),
                         control: installed.control,
                         task: Some(task),
                         joined: None,
                         notifications: None,
+                        own: None,
                         retirement: retirement.clone(),
                     },
                 );
@@ -581,6 +554,7 @@ where
                         retirement_report,
                     },
                 );
+                pending.ended.note_startup_failed(id, kind);
                 ItemSettlement::Accepted(ChildCreationOutcome::InitializationRejected {
                     creation: routed_creation(id, kind, route, behavior),
                     error,
@@ -623,6 +597,7 @@ where
                         retirement_report,
                     },
                 );
+                pending.ended.note_startup_failed(id, kind);
                 ItemSettlement::Accepted(ChildCreationOutcome::InitializationPanicked {
                     creation: routed_creation(id, kind, route, behavior),
                 })
@@ -673,6 +648,7 @@ where
                         retirement_report,
                     },
                 );
+                pending.ended.note_startup_failed(id, kind);
                 ItemSettlement::Accepted(ChildCreationOutcome::HostRejected {
                     creation: routed_creation(id, kind, route, behavior),
                     initialization,
@@ -718,6 +694,7 @@ where
                         retirement_report,
                     },
                 );
+                pending.ended.note_startup_failed(id, kind);
                 ItemSettlement::Accepted(ChildCreationOutcome::HostRejected {
                     creation: routed_creation(id, kind, route, behavior),
                     initialization,
@@ -740,26 +717,29 @@ where
                                         descendants: (),
                                         capability_failures,
                                         terminal_report,
-                                        retirement_failures,
+                                        mut retirement_failures,
                                         unread_owner_cancellation,
                                         ..
                                     },
                                 ..
                             },
                         additional_failures,
+                        retirement_panics,
                         payload,
                     },
             }) => {
                 // This branch is reached only after the real private committed
                 // receiver closed. No ACK or initialization interpreter ran.
                 assert!(activation_tasks.is_empty());
+                assert!(ingress.high.is_empty());
                 require_unbound_child(
                     &capability_failures,
                     unread_owner_cancellation,
                     &ingress.control,
-                    &ingress.user,
+                    &ingress.normal,
                 );
                 drop(activation_tasks);
+                retirement_failures.extend(retirement_panics);
                 record_child_creation(
                     pending.creations,
                     pending.creation_order,
@@ -773,6 +753,7 @@ where
                         retirement_report,
                     },
                 );
+                pending.ended.note_startup_failed(id, kind);
                 ItemSettlement::Accepted(ChildCreationOutcome::HostRejected {
                     creation: routed_creation(id, kind, route, behavior),
                     initialization,
@@ -828,15 +809,23 @@ where
         let CreationNamespace {
             creations,
             creation_order,
+            ended,
             actors,
         } = self
             .child_bindings
             .as_mut()
             .expect("live child bindings remain installed")
             .creation_namespace();
+        if ended.contains(creation.id()) {
+            return ItemSettlement::Rejected {
+                item: creation,
+                reason: CreationRejection::CorrelationAlreadyRecorded,
+            };
+        }
         N::establish(PendingChild {
             creations,
             creation_order,
+            ended,
             actors,
             actor_spaces: self.actor_spaces.clone(),
             mailbox_capacity: self.mailbox_capacity,
@@ -889,12 +878,12 @@ where
                     .as_mut()
                     .expect("live activation tasks remain installed")
                     .spawn(async move {
-                        let event = C::Event::inject_at(request.start().await);
+                        let event = C::Event::inject_at(request.start(Instant::now).await);
                         control.send(event).map_err(|ControlClosed(event)| event)
                     });
                 ItemSettlement::Accepted(())
             };
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -953,7 +942,7 @@ where
                 });
                 ItemSettlement::Accepted(receipt)
             };
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }

@@ -29,7 +29,7 @@
           builtins.readFile ./crates/bombay/tests/compile/diagnostics/compilers.json
         );
         diagnosticCargoArgs = "-p bombay-rs -p bombay-engine -p observe-tests --features axum";
-        minimumRemoteCargoArgs = "-p bombay-rs --features remote,axum,conformance";
+        minimumRemoteCargoArgs = "-p bombay-rs --features remote,axum";
         minimumRust = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.rust-version;
         minimumPatches = pkgs.lib.optional (
           builtins.readFile ./crates/bombay/tests/compile/diagnostics/minimum.patch != ""
@@ -85,7 +85,6 @@
               ) ./.)
               ./.cargo/mutants.toml
               ./.config/nextest.toml
-              ./tests/transport-custody/certificates
               (pkgs.lib.fileset.maybeMissing ./crates/bombay-engine/tests/driver-law-evidence.sh)
               (pkgs.lib.fileset.maybeMissing ./crates/bombay/tests/actor-execution-law-evidence.sh)
               ./nix/references.sh
@@ -101,7 +100,9 @@
               (pkgs.lib.fileset.maybeMissing ./architecture)
               (pkgs.lib.fileset.maybeMissing ./.agents)
               (pkgs.lib.fileset.maybeMissing ./.claude)
+              (pkgs.lib.fileset.maybeMissing ./.github)
               (pkgs.lib.fileset.maybeMissing ./.githooks)
+              (pkgs.lib.fileset.maybeMissing ./ops)
               (pkgs.lib.fileset.maybeMissing ./justfile)
               (pkgs.lib.fileset.maybeMissing ./deny.toml)
             ];
@@ -138,12 +139,16 @@
             builtins.substring 0 16 (builtins.hashString "sha256" source)
           }"
         ) registrySources;
+        workspaceCargoVendorDir = craneLib.vendorCargoDeps {
+          src = cargoSrc;
+        };
         commonArgs = {
           src = cargoSrc;
+          cargoVendorDir = workspaceCargoVendorDir;
           pname = "bombay-workspace";
           version = "0.1.0";
           strictDeps = true;
-          # Only cache providers and the default build export Cargo targets.
+          # Only dependency cache providers export Cargo target archives.
           doInstallCargoArtifacts = false;
           # Check artifacts retain assertions and failures without debugger data.
           env.CARGO_PROFILE_DEV_DEBUG = "0";
@@ -163,7 +168,9 @@
             chmod +x "$RUSTC_WRAPPER"
           '';
         };
-        cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+        cargoArtifacts = craneLib.buildDepsOnly (
+          commonArgs // { cargoExtraArgs = "--locked --workspace --features bombay-rs/durable"; }
+        );
         # Runs a libtest command and rejects one that selects no test.
         nonemptyTests = pkgs.writeShellScript "nonempty-tests" ''
           set -euo pipefail
@@ -183,7 +190,7 @@
         # #486 live campaign legs spawn peer processes; only the dedicated
         # campaign check and the scheduled campaign run them.
         campaignLiveFilter = "remote_adapter::parity::campaign::live_";
-        campaignFeatureArgs = "--features remote,durable,conformance";
+        campaignFeatureArgs = "--features remote,durable";
         # Offline Crane-cached bombay-rs --lib test binary for scheduled campaigns.
         # Compiled from the store path of its source: tests resolve fixtures from
         # CARGO_MANIFEST_DIR, and the build folder is gone when the binary runs.
@@ -241,7 +248,7 @@
               pnameSuffix = "-test-${toString partition}";
               nativeBuildInputs = [ pkgs.cargo-nextest ];
               buildPhaseCargoCommand = ''
-                cargo nextest run --locked --workspace --all-targets --no-fail-fast --cargo-profile "$CARGO_PROFILE" \
+                cargo nextest run --locked --workspace --exclude bombay-example-durable-jobs --all-targets --no-fail-fast --cargo-profile "$CARGO_PROFILE" \
                   --partition hash:${toString partition}/3 \
                   -E 'not kind(bench) and not test(/${campaignLiveFilter}/)'
               ''
@@ -407,13 +414,25 @@
             commonArgs
             // {
               inherit cargoArtifacts;
-              doInstallCargoArtifacts = true;
-              cargoExtraArgs = "--workspace --all-targets";
+              cargoExtraArgs = "--locked --workspace --lib --bins --examples";
             }
           );
           bombay-test-1 = workspaceTests 1;
           bombay-test-2 = workspaceTests 2;
           bombay-test-3 = workspaceTests 3;
+          bombay-all-features-tests = craneLib.mkCargoDerivation (
+            commonArgs
+            // {
+              inherit src cargoArtifacts;
+              pnameSuffix = "-all-features-tests";
+              nativeBuildInputs = [ pkgs.cargo-nextest ];
+              buildPhaseCargoCommand = ''
+                cargo nextest run --locked -p bombay-rs --all-features --lib --tests --no-fail-fast \
+                  --cargo-profile "$CARGO_PROFILE" \
+                  -E 'not test(/${campaignLiveFilter}/)'
+              '';
+            }
+          );
           bombay-minimum-compiler = minimumCraneLib.cargoTest (
             commonArgs
             // {
@@ -451,10 +470,7 @@
                 RUST_LOG = "zenoh::api::session=info,zenoh::net::runtime=trace,zenoh_transport=trace,zenoh_link_tls=debug";
               };
               buildPhaseCargoCommand = ''
-                ${remoteTests} --locked -p bombay-rs --features remote --lib --test remote_app --test remote_topic --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test remote_placement --test remote_open_timeout --test u4_ipc_startup_and_signals --test actor_interface --test fixed_supervisor_recovery -- --nocapture --skip ${campaignLiveFilter}
-                ${remoteTests} --locked -p bombay-rs --features remote,durable --lib application::remote::tests -- --nocapture
-                ${remoteTests} --locked -p bombay-rs --features remote,durable --test remote_placement -- --nocapture
-                ${remoteTests} --locked -p bombay-rs --features conformance,durable --test placement_conformance -- --nocapture
+                ${remoteTests} --locked -p bombay-rs --features remote --lib --test remote_app --test remote_topic --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test remote_open_timeout --test u4_ipc_startup_and_signals --test actor_interface --test fixed_supervisor_recovery -- --nocapture --skip ${campaignLiveFilter}
                 cargo clippy --locked -p bombay-rs --features remote --all-targets -- --deny warnings
                 cargo clippy --locked -p bombay-rs --all-features --all-targets -- --deny warnings
                 cargo doc --locked -p bombay-rs --no-deps
@@ -467,10 +483,7 @@
             // {
               inherit cargoArtifacts;
               buildPhaseCargoCommand = ''
-                ${remoteTests} --locked --release -p bombay-rs --features remote --lib --test remote_app --test remote_topic --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test remote_placement --test remote_open_timeout --test u4_ipc_startup_and_signals --test actor_interface --test fixed_supervisor_recovery -- --skip ${campaignLiveFilter}
-                ${remoteTests} --locked --release -p bombay-rs --features remote,durable --lib application::remote::tests -- --nocapture
-                ${remoteTests} --locked --release -p bombay-rs --features remote,durable --test remote_placement -- --nocapture
-                ${remoteTests} --locked --release -p bombay-rs --features conformance,durable --test placement_conformance -- --nocapture
+                ${remoteTests} --locked --release -p bombay-rs --features remote --lib --test remote_app --test remote_topic --test remote_json --test remote_startup_baseline --test remote_deployment_ceiling --test remote_net1_witnesses --test remote_open_timeout --test u4_ipc_startup_and_signals --test actor_interface --test fixed_supervisor_recovery -- --skip ${campaignLiveFilter}
               '';
             }
           );
@@ -511,18 +524,25 @@
             commonArgs
             // {
               inherit src;
-              inherit cargoArtifacts;
+              cargoArtifacts = null;
               nativeBuildInputs = [
                 pkgs.cargo-llvm-cov
+                pkgs.cargo-nextest
                 pkgs.jq
               ];
               buildPhaseCargoCommand = ''
                 mkdir -p "$out"
-                # Criterion benches reject libtest's --skip, so they run separately
-                # and both runs merge into one report.
-                cargo llvm-cov --no-report --locked --workspace --lib --bins --tests --examples \
-                  -- --skip ${campaignLiveFilter}
-                cargo llvm-cov --no-report --locked --workspace --benches
+                # Run under Nextest so .config/nextest.toml serializes the
+                # trybuild group (#555) and runs each test binary isolated;
+                # cap at 2 concurrent instrumented test binaries so 4-vCPU CI
+                # runners do not oversubscribe multi-threaded Tokio suites.
+                # Criterion benches reject test-list filters, so they run
+                # separately and both runs merge into one report.
+                cargo llvm-cov nextest --no-report --locked --workspace \
+                  --exclude bombay-example-durable-jobs --features bombay-rs/durable \
+                  --all-targets --no-fail-fast --test-threads 2 \
+                  -E 'not kind(bench) and not test(/${campaignLiveFilter}/)'
+                cargo llvm-cov --no-report --locked --workspace --features bombay-rs/durable --benches
                 # Subprocesses killed mid-run by SIGKILL tests can leave an
                 # ftruncate-allocated .profraw without an LLVM raw profile magic header.
                 for profraw in target/llvm-cov-target/*.profraw; do
@@ -745,6 +765,13 @@
                 cargo test --locked -p bombay-example-supervision
                 cargo run --locked -p bombay-example-supervision
               '';
+            }
+          );
+          bombay-example-durable-jobs = craneLib.mkCargoDerivation (
+            commonArgs
+            // {
+              inherit cargoArtifacts;
+              buildPhaseCargoCommand = "cargo run --locked -p bombay-example-durable-jobs";
             }
           );
           bombay-example-worker-pool = craneLib.mkCargoDerivation (

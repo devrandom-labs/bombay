@@ -8,13 +8,12 @@ use mnesis_store::{AppendError, StreamKey};
 use crate::entity::Refusal;
 use crate::entity::durable::InterruptedBy;
 use crate::interface::ExternalActorError;
-use crate::ports::outbox::OwnedDeliveryToken;
-use crate::ports::reminder::{OwnedReminderToken, ReminderRefusal};
+use crate::ports::job::{JobId, Occurrence};
 
 use super::super::error_cause::SharedError;
+use super::super::job::receipt::JobReceiptKey;
 use super::super::{
-    Accepted, AdvanceError, Hosted, HostingEpoch, IssueError, OrdinaryCommandId, ReceiptMismatch,
-    Resolution,
+    Accepted, AdvanceError, Hosted, IssueError, OrdinaryCommandId, ReceiptMismatch, Resolution,
 };
 use super::{Recorded, SubmittedIdentity};
 
@@ -26,6 +25,8 @@ pub enum Uncertainty {
     Store(Box<AppendError<SharedError>>),
     /// The job that submitted the write panicked or was lost.
     Interrupted(InterruptedBy),
+    /// The node that serves the Entity did not answer a routed command, or could not tell.
+    Forwarded(Box<SharedError>),
 }
 
 /// Why an [`EntityRef`](super::EntityRef) call did not return a decision.
@@ -56,21 +57,11 @@ pub enum EntityError<A: Hosted> {
     ///
     /// Resolve with [`EntityRef::recover`]: pass `command` and `&[]` when the
     /// call came from [`EntityRef::handle`], or the canonical payload passed
-    /// to [`EntityRef::handle_with_id`]. When the call came from
-    /// [`EntityRef::handle_with_outbox`] or [`EntityRef::handle_with_id_and_outbox`],
-    /// resolve with [`EntityRef::recover_with_outbox`]. When the call came from
-    /// [`EntityRef::handle_with_reminders`] or [`EntityRef::handle_with_id_and_reminders`],
-    /// resolve with [`EntityRef::recover_with_reminders`].
+    /// to [`EntityRef::handle_with_id`].
     ///
     /// [`EntityRef::recover`]: super::EntityRef::recover
     /// [`EntityRef::handle`]: super::EntityRef::handle
     /// [`EntityRef::handle_with_id`]: super::EntityRef::handle_with_id
-    /// [`EntityRef::handle_with_outbox`]: super::EntityRef::handle_with_outbox
-    /// [`EntityRef::handle_with_id_and_outbox`]: super::EntityRef::handle_with_id_and_outbox
-    /// [`EntityRef::recover_with_outbox`]: super::EntityRef::recover_with_outbox
-    /// [`EntityRef::handle_with_reminders`]: super::EntityRef::handle_with_reminders
-    /// [`EntityRef::handle_with_id_and_reminders`]: super::EntityRef::handle_with_id_and_reminders
-    /// [`EntityRef::recover_with_reminders`]: super::EntityRef::recover_with_reminders
     #[error("command `{command:?}` may or may not have committed")]
     Uncertain {
         /// The identity under which the write was submitted.
@@ -78,34 +69,16 @@ pub enum EntityError<A: Hosted> {
         /// Why the outcome could not be observed.
         cause: Uncertainty,
     },
-    /// An inbound outbox delivery write was submitted and its outcome is unknown.
+    /// The write that applies a job was submitted and its outcome is unknown.
     ///
-    /// Resolve with [`EntityRef::recover_outbox_delivery`](super::EntityRef::recover_outbox_delivery).
-    #[error("outbox delivery `{token:?}` may or may not have committed")]
-    UncertainDelivery {
-        /// The delivery token under which the recipient write was submitted.
-        token: Box<OwnedDeliveryToken>,
-        /// Why the outcome could not be observed.
-        cause: Uncertainty,
-    },
-    /// A claimed reminder arrived on a cold or passivated Entity whose stream still holds `observed`.
-    ///
-    /// Call [`EntityRef::activate`](super::EntityRef::activate) to rehydrate the Entity and adopt/deliver at the active epoch.
-    #[error("entity writer is not active (stream holds epoch {observed:?})")]
-    WriterNotActive {
-        /// The hosting epoch currently held on the stream.
-        observed: HostingEpoch,
-    },
-    /// A reminder delivery or recovery was refused by Layer 2a authority, claim, or scope checks.
-    #[error("reminder delivery refused: {0:?}")]
-    ReminderRefused(ReminderRefusal),
-    /// A claimed reminder delivery write was submitted and its outcome is unknown.
-    ///
-    /// Resolve with [`EntityRef::recover_reminder_delivery`](super::EntityRef::recover_reminder_delivery).
-    #[error("reminder delivery `{token:?}` may or may not have committed")]
-    UncertainReminder {
-        /// The reminder occurrence token under which the delivery write was submitted.
-        token: Box<OwnedReminderToken>,
+    /// Resolve with [`EntityRef::recover_job`](super::EntityRef::recover_job), or
+    /// deliver the job again: a delivery that did commit is answered from its record.
+    #[error("job `{id}` at {occurrence:?} may or may not have been applied")]
+    UncertainJob {
+        /// The job whose write was submitted.
+        id: JobId,
+        /// Which run of the job it was.
+        occurrence: Occurrence,
         /// Why the outcome could not be observed.
         cause: Uncertainty,
     },
@@ -144,7 +117,10 @@ pub enum EntityError<A: Hosted> {
     Advance(AdvanceError),
     /// The guarded inbox stopped the command with typed evidence.
     #[error("the store stopped the command with typed evidence")]
-    Store(Box<Resolution<A>>),
+    Store(#[source] Box<Resolution<A>>),
+    /// The store proves the call did nothing, for a passing cause. The same call may be repeated.
+    #[error("the store did not apply the call: {0}")]
+    NotApplied(#[source] SharedError),
     /// The store family was fail-closed poisoned by a fatal durability fault (`B5`).
     #[error("the store family was fail-closed poisoned by a fatal durability fault")]
     StorePoisoned,
@@ -160,8 +136,7 @@ impl<A: Hosted> EntityError<A> {
             (Resolution::Uncertain(cause), Some(submitted)) => {
                 Self::uncertain(submitted, Uncertainty::Store(Box::new(cause)))
             }
-            (Resolution::WriterNotActive { observed }, _) => Self::WriterNotActive { observed },
-            (Resolution::ReminderRefused(refusal), _) => Self::ReminderRefused(refusal),
+            (Resolution::NotApplied(cause), _) => Self::NotApplied(cause),
             (Resolution::Advance(cause), _) => Self::Advance(cause),
             (Resolution::StorePoisoned, _) => Self::StorePoisoned,
             (other, _) => Self::Store(Box::new(other)),
@@ -182,8 +157,13 @@ impl<A: Hosted> EntityError<A> {
     fn uncertain(submitted: SubmittedIdentity, cause: Uncertainty) -> Self {
         match submitted {
             SubmittedIdentity::Ordinary(command) => Self::Uncertain { command, cause },
-            SubmittedIdentity::OutboxDelivery(token) => Self::UncertainDelivery { token, cause },
-            SubmittedIdentity::ReminderDelivery(token) => Self::UncertainReminder { token, cause },
+            SubmittedIdentity::JobDelivery(JobReceiptKey { id, occurrence, .. }) => {
+                Self::UncertainJob {
+                    id,
+                    occurrence,
+                    cause,
+                }
+            }
             SubmittedIdentity::SagaReaction {
                 origin_stream,
                 origin_version,
@@ -211,24 +191,17 @@ impl<A: Hosted> fmt::Debug for EntityError<A> {
                 .field("command", command)
                 .field("cause", cause)
                 .finish(),
-            Self::UncertainDelivery { token, cause } => formatter
-                .debug_struct("UncertainDelivery")
-                .field("token", token)
+            Self::UncertainJob {
+                id,
+                occurrence,
+                cause,
+            } => formatter
+                .debug_struct("UncertainJob")
+                .field("id", id)
+                .field("occurrence", occurrence)
                 .field("cause", cause)
                 .finish(),
-            Self::WriterNotActive { observed } => formatter
-                .debug_struct("WriterNotActive")
-                .field("observed", observed)
-                .finish(),
-            Self::ReminderRefused(refusal) => formatter
-                .debug_tuple("ReminderRefused")
-                .field(refusal)
-                .finish(),
-            Self::UncertainReminder { token, cause } => formatter
-                .debug_struct("UncertainReminder")
-                .field("token", token)
-                .field("cause", cause)
-                .finish(),
+            Self::NotApplied(cause) => formatter.debug_tuple("NotApplied").field(cause).finish(),
             Self::UncertainReaction {
                 origin_stream,
                 origin_version,
@@ -249,37 +222,10 @@ impl<A: Hosted> fmt::Debug for EntityError<A> {
             }
             Self::Issue(cause) => formatter.debug_tuple("Issue").field(cause).finish(),
             Self::Advance(cause) => formatter.debug_tuple("Advance").field(cause).finish(),
-            Self::Store(resolution) => {
-                let reason = match resolution.as_ref() {
-                    Resolution::Committed { .. } => "Committed",
-                    Resolution::Rejected(_) => "Rejected",
-                    Resolution::Current(_) => "Current",
-                    Resolution::Version(_) => "Version",
-                    Resolution::HostingEpoch(_) => "HostingEpoch",
-                    Resolution::Activated(_) => "Activated",
-                    Resolution::WriterNotActive { .. } => "WriterNotActive",
-                    Resolution::ReminderRefused(_) => "ReminderRefused",
-                    Resolution::ReminderStore(_) => "ReminderStore",
-                    Resolution::Recovered { .. } => "Recovered",
-                    Resolution::Missing => "Missing",
-                    Resolution::Advance(_) => "Advance",
-                    Resolution::Retention(_) => "Retention",
-                    Resolution::Unreadable(_) => "Unreadable",
-                    Resolution::Read(_) => "Read",
-                    Resolution::Policy { .. } => "Policy",
-                    Resolution::PolicyChanged { .. } => "PolicyChanged",
-                    Resolution::Inbox(_) => "Inbox",
-                    Resolution::Authority(_) => "Authority",
-                    Resolution::Conflict { .. } => "Conflict",
-                    Resolution::Regressed { .. } => "Regressed",
-                    Resolution::ReplayRead { .. } => "ReplayRead",
-                    Resolution::Quarantined(_) => "Quarantined",
-                    Resolution::Prepare(_) => "Prepare",
-                    Resolution::Uncertain(_) => "Uncertain",
-                    Resolution::StorePoisoned => "StorePoisoned",
-                };
-                formatter.debug_tuple("Store").field(&reason).finish()
-            }
+            Self::Store(resolution) => formatter
+                .debug_tuple("Store")
+                .field(&resolution.reason())
+                .finish(),
             Self::StorePoisoned => formatter.write_str("StorePoisoned"),
         }
     }

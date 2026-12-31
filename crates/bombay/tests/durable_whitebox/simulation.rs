@@ -13,28 +13,19 @@ use mnesis_store::{AppendError, RawEventStore, Store, StreamKey};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc;
 
-use crate::durable::placement::{
-    AdmissionRefusal, AssignmentRequest, Assignments, FenceRefusal, Holder, Ownership,
-};
-use crate::durable::{
-    Accepted, AssignedKeys, AuthorityError, DurableRequest, HostingEpoch, Resolution,
-};
+use crate::durable::{Accepted, AuthorityError, DurableRequest, HostingEpoch, Resolution};
 use crate::entity::durable::{Answer, DurableCall, DurableEntity};
 use crate::entity::{DirectoryConfig, EntityCapacity};
-use crate::ports::identity::ProtocolName;
 use crate::ports::transport::Endpoint;
 use crate::testing::sim::{
     ClusterSimulator, HostId, HostInput, HostStep, ScenarioEvent, ScenarioInput, SimHost,
 };
 
-use super::native::assignment::Authority;
 use super::native::inbox::{Cursor, Fault, Observed, Pending};
 use super::native::{
-    CHANGE, FIRST, Wallet, assigned, command, entity, execute, namespace, offer, scoped_local,
+    CHANGE, FIRST, Wallet, command, entity, execute, namespace, offer, scoped_local,
 };
 use super::{CallEntity, Gate, Live};
-
-mod planned;
 
 type Request = DurableRequest<Wallet<String>>;
 type Outcome = Resolution<Wallet<String>>;
@@ -45,12 +36,6 @@ enum Command {
     Pump,
 }
 
-#[derive(Clone)]
-struct Configuration {
-    store: Store<Observed>,
-    owner: Authority,
-}
-
 struct Host {
     runtime: Runtime,
     input: mpsc::Sender<Request>,
@@ -58,42 +43,26 @@ struct Host {
 }
 
 impl SimHost for Host {
-    type Config = Configuration;
+    type Config = Store<Observed>;
     type Input = Command;
     type Observation = Response;
     type StartupError = io::Error;
 
     fn boot(
-        config: &Configuration,
-        endpoint: &Endpoint,
+        store: &Store<Observed>,
+        _: &Endpoint,
         _: Duration,
     ) -> Result<Self, Self::StartupError> {
         let runtime = Builder::new_current_thread().build()?;
         let (input, mut requests) = mpsc::channel(1);
         let (answers, output) = mpsc::channel(1);
-        let scope = namespace()
-            .placement(&entity("wallet"))
-            .expect("simulated deployment");
-        let identity = crate::entity::HostIdentity {
-            deployment: scope.deployment,
-            holder: Holder {
-                node: endpoint.node().clone(),
-                runtime: endpoint.session().clone(),
-            },
-        };
-        let port = assigned(
-            config.store.clone(),
-            namespace(),
-            config.owner.clone(),
-            AssignedKeys::Shared,
-        );
+        let port = scoped_local(store.clone(), namespace());
         let definition = DurableEntity::new(port);
         drop(runtime.spawn(async move {
             let live = Live::start_family(
                 definition,
                 DirectoryConfig::default(),
                 EntityCapacity::standard(),
-                Some(identity),
             )
             .await;
             let wallet = live.family().entity("wallet".to_owned());
@@ -141,7 +110,6 @@ struct Scenario {
     service: mpsc::Receiver<Pending>,
     controller: Runtime,
     stream: StreamKey,
-    owner: Authority,
     endpoints: [Option<Endpoint>; 2],
 }
 
@@ -166,17 +134,7 @@ impl Scenario {
         let _revision = controller
             .block_on(administration.advance(&id, FIRST, None))
             .expect("persist policy");
-        let owner = Authority::new("wallet", "controller", Ownership::Unassigned).live();
-        let configs = vec![
-            Configuration {
-                store,
-                owner: owner.clone(),
-            },
-            Configuration {
-                store: Store::new(replacement),
-                owner: owner.clone(),
-            },
-        ];
+        let configs = vec![store, Store::new(replacement)];
         let hosts = ClusterSimulator::new(configs, NonZeroUsize::MIN).expect("two hosts");
         let mut scenario = Self {
             hosts,
@@ -185,7 +143,6 @@ impl Scenario {
             service,
             controller,
             stream,
-            owner,
             endpoints: [None, None],
         };
         scenario.start();
@@ -237,32 +194,6 @@ impl Scenario {
         usize::try_from(host.get()).expect("simulated host index")
     }
 
-    fn holder(&self, host: HostId) -> Holder {
-        let endpoint = self.endpoints[Self::slot(host)]
-            .as_ref()
-            .expect("simulated boot");
-        Holder {
-            node: endpoint.node().clone(),
-            runtime: endpoint.session().clone(),
-        }
-    }
-
-    fn assert_installed_boot(&self) {
-        self.assert_installed(HOST);
-    }
-
-    fn assert_installed(&self, host: HostId) {
-        let endpoint = self.endpoints[Self::slot(host)]
-            .as_ref()
-            .expect("simulated boot");
-        let installed = self
-            .owner
-            .installed_holder()
-            .expect("confirmed simulator writer");
-        assert_eq!(&installed.node, endpoint.node());
-        assert_eq!(&installed.runtime, endpoint.session());
-    }
-
     fn execute(&mut self, discriminator: u128) {
         let replies = self.turn(Command::Run(execute(
             offer(FIRST, discriminator, CHANGE),
@@ -274,7 +205,6 @@ impl Scenario {
     fn submit(&mut self) -> Pending {
         self.before.release.add_permits(1);
         self.execute(8);
-        self.assert_installed_boot();
         self.service
             .try_recv()
             .expect("the service owns the exact submitted write")
@@ -283,12 +213,11 @@ impl Scenario {
     fn transfer(&mut self) -> NonZeroU64 {
         self.start();
         self.execute(10);
-        self.assert_installed_boot();
         let read = self
             .controller
             .block_on(self.raw.raw().read_policy(&self.stream, None))
             .expect("native successor epoch");
-        let epoch = read.epoch.expect("assigned epoch");
+        let epoch = read.epoch.expect("the successor's epoch");
         assert_eq!(epoch.get(), 2);
         assert!(
             self.service.try_recv().is_err(),
@@ -379,38 +308,6 @@ impl Scenario {
         assert!(delivered.is_ok(), "the caller awaits the store");
         self.pump(host)
     }
-
-    fn supersede_without_transfer(&self, successor: &Holder) {
-        let scope = namespace()
-            .placement(&entity("wallet"))
-            .expect("placement scope");
-        let family = ProtocolName::try_from(Box::<str>::from("wallet")).expect("family");
-        let id = "wallet".to_owned();
-        let assignment = self
-            .controller
-            .block_on(self.owner.reserve(AssignmentRequest {
-                id: &id,
-                scope: &scope,
-                family: &family,
-                holder: successor,
-            }))
-            .expect("the authority reserves the successor");
-        let reserved = assignment.target().epoch;
-        assert_eq!(reserved, successor_epoch());
-        let claim = self
-            .controller
-            .block_on(Assignments::<String>::confirm(
-                &self.owner,
-                assignment,
-                reserved,
-            ))
-            .expect("the authority installs the successor");
-        assert_eq!(&claim.holder, successor);
-    }
-}
-
-fn successor_epoch() -> HostingEpoch {
-    HostingEpoch::new(NonZeroU64::new(2).expect("positive"))
 }
 
 fn original(recovered: &Outcome, receipt: CommandReceipt<Cursor>) {
@@ -517,16 +414,10 @@ fn a_cold_replacement_retry_recovers_the_original_before_any_claim() {
     original(&retried, receipt);
     assert_eq!(scenario.event_count(), 1);
     assert_eq!(scenario.stream_epoch(), Some(1));
-    assert!(
-        scenario.owner.pending().is_none(),
-        "the retry reserved nothing"
-    );
-    scenario.assert_installed(HOST);
     let Resolution::Committed { version, .. } = scenario.commit_fresh(REPLACEMENT) else {
         panic!("the replacement commits its first fresh command");
     };
     assert_eq!(version, Version::INITIAL.next());
-    scenario.assert_installed(REPLACEMENT);
     assert_eq!(scenario.stream_epoch(), Some(2));
     assert_eq!(scenario.event_count(), 2);
 }
@@ -541,7 +432,6 @@ fn a_warm_replacement_retry_recovers_the_original_under_its_own_epoch() {
         panic!("the replacement activates its writer");
     };
     assert_eq!(epoch.get().get(), 2);
-    scenario.assert_installed(REPLACEMENT);
     let retried = scenario.ask(
         REPLACEMENT,
         execute(offer(FIRST, 8, CHANGE), &Arc::default()),
@@ -601,34 +491,4 @@ fn a_paused_superseded_submit_is_refused_by_the_store_and_drains_its_writer() {
     };
     assert_eq!(held, None, "the stale writer drained");
     assert_eq!(scenario.event_count(), 1);
-}
-
-#[test]
-fn a_writer_superseded_before_any_stream_transfer_is_blocked_at_admission() {
-    let mut scenario = Scenario::boot();
-    let Resolution::Activated(writer) = scenario.ask(HOST, DurableRequest::Activate) else {
-        panic!("the old host activates its writer");
-    };
-    assert_eq!(writer, HostingEpoch::new(NonZeroU64::MIN));
-    scenario.start_on(REPLACEMENT);
-    let successor = scenario.holder(REPLACEMENT);
-    scenario.supersede_without_transfer(&successor);
-    assert_eq!(scenario.stream_epoch(), Some(1));
-    let refused = scenario.ask(HOST, execute(offer(FIRST, 8, CHANGE), &Arc::default()));
-    let Resolution::Authority(AuthorityError::Blocked { reason, authority }) = refused else {
-        panic!("the superseded writer is blocked at admission");
-    };
-    assert_eq!(reason, AdmissionRefusal::LeaseEnded);
-    let Err(FenceRefusal::Epoch(mismatch)) = authority else {
-        panic!("the authority fences the superseded claim by epoch");
-    };
-    assert_eq!(
-        (mismatch.offered(), mismatch.current()),
-        (writer, Some(successor_epoch()))
-    );
-    assert_eq!(scenario.before.calls(), 0, "the old host never submits");
-    let queued = scenario.service.try_recv();
-    assert!(matches!(queued, Err(mpsc::error::TryRecvError::Empty)));
-    assert_eq!(scenario.event_count(), 0);
-    assert_eq!(scenario.stream_epoch(), Some(1));
 }

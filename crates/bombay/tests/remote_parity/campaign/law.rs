@@ -3,13 +3,13 @@
 
 use core::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Error;
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64};
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::durable::CatchUpPolicy;
+use crate::ports::job::MissedTicks;
 use crate::remote::{RemoteCallError, RemoteRefusal, ResponderGrantRefusal};
+use crate::shared_error::SharedError;
 
 use super::durable_evidence::check_live_durable_evidence;
 use super::fault::{
@@ -25,8 +25,8 @@ use super::{
 pub(super) const C06_FIRST_DUE_MS: u64 = 1_000;
 pub(super) const C06_INTERVAL_MS: NonZeroU64 = NonZeroU64::new(1_000).expect("positive interval");
 pub(super) const C06_RECOVERED_AT_MS: u64 = 4_500;
-pub(super) const C06_CATCH_UP_POLICY: CatchUpPolicy = CatchUpPolicy::BoundedReplay {
-    max_ticks: NonZeroUsize::new(2).expect("positive replay bound"),
+pub(super) const C06_MISSED_TICKS: MissedTicks = MissedTicks::Replay {
+    limit: NonZeroU32::new(2).expect("positive replay bound"),
 };
 
 /// Substrate expected by the caller of [`judge`], preventing a Live runner from
@@ -117,7 +117,9 @@ impl From<&RemoteRefusal> for PreSendRefusal {
         match refusal {
             RemoteRefusal::Assurance => Self::Assurance,
             RemoteRefusal::Unreachable => Self::Unreachable,
-            RemoteRefusal::Transport(_) => Self::Transport,
+            RemoteRefusal::Transport(_)
+            | RemoteRefusal::NoIdentity
+            | RemoteRefusal::PoolStopped => Self::Transport,
             RemoteRefusal::Sequence(_)
             | RemoteRefusal::Encode(_)
             | RemoteRefusal::Envelope(_)
@@ -138,9 +140,7 @@ impl From<&RemoteRefusal> for PreSendRefusal {
 
 /// Total projection of a [`RemoteCallError`] result into [`CallerOutcome`].
 #[must_use]
-pub(super) fn classify_remote_call<ProviderError: Error + 'static>(
-    result: Result<u64, RemoteCallError<ProviderError>>,
-) -> CallerOutcome {
+pub(super) fn classify_remote_call(result: Result<u64, RemoteCallError>) -> CallerOutcome {
     match result {
         Ok(value) => CallerOutcome::Completed(value),
         Err(RemoteCallError::Protection(_)) => {
@@ -244,17 +244,17 @@ pub(super) enum WakeSubject {
     FutureSchemaQuarantined,
 }
 
-/// Lifecycle phase during which a reminder wake fired.
+/// Lifecycle phase during which a scheduled wake fired.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) enum WakePhase {
     WhileQuarantined,
     AfterRecovery,
 }
 
-/// Observed durable reminder firing event.
+/// Observed durable wake.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct WakeFired {
-    pub(super) reminder: u32,
+    pub(super) timer: u32,
     pub(super) due: u64,
     pub(super) fired_at: u64,
     pub(super) subject: WakeSubject,
@@ -330,7 +330,7 @@ pub(super) enum DurableExpectation {
     RequireCompletedDurable,
 }
 
-/// Expected reminder wake schedule after an outage.
+/// Expected wake schedule after an outage.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum WakeExpectation {
     None,
@@ -338,7 +338,7 @@ pub(super) enum WakeExpectation {
         first_due: u64,
         interval: NonZeroU64,
         recovered_at: u64,
-        policy: CatchUpPolicy,
+        policy: MissedTicks,
     },
 }
 
@@ -545,7 +545,7 @@ pub(super) fn expectation_for(case: CampaignCase, substrate: SubstrateKind) -> C
                 first_due: C06_FIRST_DUE_MS,
                 interval: C06_INTERVAL_MS,
                 recovered_at: C06_RECOVERED_AT_MS,
-                policy: C06_CATCH_UP_POLICY,
+                policy: C06_MISSED_TICKS,
             },
         },
         CampaignCase::DuplicateNodeKeyMount => CaseExpectation {
@@ -1257,9 +1257,9 @@ impl ScheduledCallEvidence {
         })
     }
 
-    /// Whether `call` commits a C-05 outbox intent, whose apply and confirmation cross the
+    /// Whether `call` commits a C-05 credit job, whose apply and confirmation cross the
     /// links at their own later schedule steps.
-    fn commits_outbox(&self, seed: CampaignSeed, call: CallId) -> Result<bool, LawViolation> {
+    fn commits_job(&self, seed: CampaignSeed, call: CallId) -> Result<bool, LawViolation> {
         let attempt = self.attempt(seed, call)?;
         Ok(seed.case == CampaignCase::CrashBetweenCommitAndRelay
             && matches!(attempt.method, CampaignMethod::DurableIncrement(_)))
@@ -1311,7 +1311,7 @@ fn link_reach(model: &LinkStateModel, target: Peer) -> CallReach {
     }
 }
 
-/// The live C-05 outbox steps replayed in schedule order. A `Call` only commits; its
+/// The live C-05 job steps replayed in schedule order. A `Call` only commits; its
 /// [`LiveStep::DurableApplied`] follows once the relay delivered it over an open
 /// `Caller -> target` link, its [`LiveStep::DurableAcknowledged`] once a caller generation relayed
 /// it over both links and received the acknowledgement, and its [`LiveStep::DurableConfirmed`] once
@@ -1326,8 +1326,8 @@ struct DurableSteps {
 }
 
 impl DurableSteps {
-    /// The target of the outbox call that `step` names, once its committing `Call` ran.
-    fn outbox_target(
+    /// The target of the job call that `step` names, once its committing `Call` ran.
+    fn job_target(
         seed: CampaignSeed,
         calls: &ScheduledCallEvidence,
         scheduled: &BTreeSet<CallId>,
@@ -1335,11 +1335,11 @@ impl DurableSteps {
         call: CallId,
     ) -> Result<Peer, LawViolation> {
         let law = CampaignLaw::FaultsExercised;
-        if !calls.commits_outbox(seed, call)? {
+        if !calls.commits_job(seed, call)? {
             return Err(violate(
                 seed,
                 law,
-                format!("{step:?} names a call that commits no C-05 outbox intent"),
+                format!("{step:?} names a call that commits no C-05 credit job"),
             ));
         }
         if !scheduled.contains(&call) {
@@ -1451,7 +1451,7 @@ impl DurableSteps {
         Ok(())
     }
 
-    /// The caller crashed: every committed outbox call it had not confirmed stays unconfirmed.
+    /// The caller crashed: every committed job call it had not confirmed stays unconfirmed.
     fn crash(
         &mut self,
         seed: CampaignSeed,
@@ -1459,14 +1459,14 @@ impl DurableSteps {
         scheduled: &BTreeSet<CallId>,
     ) -> Result<(), LawViolation> {
         for &call in scheduled {
-            if calls.commits_outbox(seed, call)? && !self.confirmed.contains(&call) {
+            if calls.commits_job(seed, call)? && !self.confirmed.contains(&call) {
                 self.crashed.insert(call);
             }
         }
         Ok(())
     }
 
-    /// Every outbox call settles `Completed` or `Uncertain` and is never refused by its target,
+    /// Every job call settles `Completed` or `Uncertain` and is never refused by its target,
     /// with exactly one apply step per applied call and one confirmation per completed one.
     fn finish(
         &self,
@@ -1477,7 +1477,7 @@ impl DurableSteps {
         let mut applied = BTreeSet::new();
         let mut completed = BTreeSet::new();
         for (&call, attempt) in &calls.attempts {
-            if !calls.commits_outbox(seed, call)? {
+            if !calls.commits_job(seed, call)? {
                 continue;
             }
             let settled = matches!(
@@ -1489,7 +1489,7 @@ impl DurableSteps {
                     seed,
                     law,
                     format!(
-                        "C-05 outbox {call:?} settled {:?} or was refused by its target; an outbox commit settles Completed or Uncertain",
+                        "C-05 job {call:?} settled {:?} or was refused by its target; a job commit settles Completed or Uncertain",
                         attempt.outcome
                     ),
                 ));
@@ -1506,7 +1506,7 @@ impl DurableSteps {
                 seed,
                 law,
                 format!(
-                    "C-05 outbox calls {applied:?} applied, but the schedule records DurableApplied for {:?}",
+                    "C-05 job calls {applied:?} applied, but the schedule records DurableApplied for {:?}",
                     self.applied
                 ),
             ));
@@ -1516,7 +1516,7 @@ impl DurableSteps {
                 seed,
                 law,
                 format!(
-                    "C-05 outbox calls {completed:?} completed, but the schedule records DurableConfirmed for {:?}",
+                    "C-05 job calls {completed:?} completed, but the schedule records DurableConfirmed for {:?}",
                     self.confirmed
                 ),
             ));
@@ -1631,23 +1631,23 @@ fn check_live_cut_isolation(
             | LiveStep::SchemaProbe(_)
             | LiveStep::DiscoveryRepublished => {}
             LiveStep::DurableApplied(call) => {
-                let target = DurableSteps::outbox_target(seed, &calls, &scheduled, *step, call)?;
+                let target = DurableSteps::job_target(seed, &calls, &scheduled, *step, call)?;
                 durable.record_applied(seed, &model, call, target)?;
             }
             LiveStep::DurableAcknowledged(call) => {
-                let target = DurableSteps::outbox_target(seed, &calls, &scheduled, *step, call)?;
+                let target = DurableSteps::job_target(seed, &calls, &scheduled, *step, call)?;
                 durable.record_acknowledged(seed, &model, call, target)?;
             }
             LiveStep::DurableConfirmed(call) => {
-                let target = DurableSteps::outbox_target(seed, &calls, &scheduled, *step, call)?;
+                let target = DurableSteps::job_target(seed, &calls, &scheduled, *step, call)?;
                 durable.record_confirmed(seed, &model, call, target)?;
             }
             LiveStep::Call(call) => {
                 if !scheduled.insert(call) {
                     return Err(violate(seed, law, format!("schedule names {call:?} twice")));
                 }
-                // An outbox commit is local; its own steps above check what crosses the links.
-                let reach = if calls.commits_outbox(seed, call)? {
+                // A job commit is local; its own steps above check what crosses the links.
+                let reach = if calls.commits_job(seed, call)? {
                     link_reach(&model, calls.attempt(seed, call)?.target)
                 } else {
                     calls.reach(seed, &model, call)?
@@ -1704,7 +1704,7 @@ fn directly_follows_call(iso: &OsIsolation, index: usize, call: CallId) -> bool 
         == Some(&LiveStep::Call(call))
 }
 
-/// Live C-05 crash evidence: an outbox call committed directly before a fault that restarts
+/// Live C-05 crash evidence: a job call committed directly before a fault that restarts
 /// the caller applies only after that fault, and settles `Uncertain`, because the process that
 /// could have confirmed it is gone.
 fn check_live_crashed_commit(
@@ -1730,7 +1730,7 @@ fn check_live_crashed_commit(
     Err(violate(
         seed,
         CampaignLaw::UncertainIsHonest,
-        "live C-05 never crashed the caller between an outbox commit and its apply",
+        "live C-05 never crashed the caller between a job commit and its apply",
     ))
 }
 
@@ -1948,10 +1948,10 @@ fn check_live_route_rewarmed(
     Ok(())
 }
 
-/// After `HealAll` the C-05 host advertises its outbox again before the recovery probe, because a
+/// After `HealAll` the C-05 host advertises its queue again before the recovery probe, because a
 /// caller that kept an older advertisement refuses every relay (#1048). Without the step, an
 /// artifact cannot show how much of the recovery needed that repeat.
-fn check_live_outbox_readvertised(
+fn check_live_queue_readvertised(
     seed: CampaignSeed,
     probe_call: CallId,
     iso: &OsIsolation,
@@ -2576,31 +2576,29 @@ fn check_case_refusals_typed(
     Ok(())
 }
 
-/// Derive exact due timestamps matching `domain/durable/reminder.rs:82-136`.
+/// Derive the exact due times that the recovery at `recovered_at` still runs.
+///
+/// The oldest missed occurrence always runs. `Skip` then resumes after `recovered_at`, and `Replay`
+/// first runs the next missed occurrences, oldest first, up to its limit.
 #[must_use]
 pub(super) fn expected_due_times(
     first_due: u64,
     interval: NonZeroU64,
     recovered_at: u64,
-    policy: CatchUpPolicy,
+    policy: MissedTicks,
 ) -> Vec<u64> {
     let Some(elapsed) = recovered_at.checked_sub(first_due) else {
         return Vec::new();
     };
     let step = interval.get();
-    let through = elapsed / step;
-    match policy {
-        CatchUpPolicy::SkipMissed => vec![first_due],
-        CatchUpPolicy::CoalesceLatest => vec![first_due + through * step],
-        CatchUpPolicy::BoundedReplay { max_ticks } => {
-            let max_u64 = u64::try_from(max_ticks.get()).expect("usize fits in u64");
-            let distance = max_u64.saturating_sub(1);
-            let start = through.saturating_sub(distance);
-            (start..=through)
-                .map(|sequence| first_due + sequence * step)
-                .collect()
-        }
-    }
+    let limit = match policy {
+        MissedTicks::Skip => NonZeroU32::MIN,
+        MissedTicks::Replay { limit } => limit,
+    };
+    (0..=elapsed / step)
+        .zip(0..limit.get())
+        .map(|(sequence, _run)| first_due + sequence * step)
+        .collect()
 }
 
 fn check_wake_follows_policy(
@@ -2625,7 +2623,7 @@ fn check_wake_follows_policy(
             return Err(violate(
                 seed,
                 law,
-                format!("reminder {} fired while quarantined", wake.reminder),
+                format!("timer {} fired while quarantined", wake.timer),
             ));
         }
         if wake.subject == WakeSubject::FutureSchemaQuarantined {
@@ -2633,8 +2631,8 @@ fn check_wake_follows_policy(
                 seed,
                 law,
                 format!(
-                    "future-schema quarantined entity fired reminder {}",
-                    wake.reminder
+                    "future-schema quarantined entity fired timer {}",
+                    wake.timer
                 ),
             ));
         }
@@ -2865,7 +2863,7 @@ pub(super) fn judge(
                         transcript.recovery_probe.call,
                         iso,
                     )?;
-                    check_live_outbox_readvertised(
+                    check_live_queue_readvertised(
                         transcript.seed,
                         transcript.recovery_probe.call,
                         iso,
@@ -2894,7 +2892,7 @@ mod tests {
     use crate::remote::{EnvelopeError, QueryRefusal, RemoteUncertainty, json, key};
 
     use super::super::durable_evidence::{
-        DrainedOutbox, DurableEvidence, QuarantineEvidence, RelayBacklog,
+        DrainedJobs, DurableEvidence, QuarantineEvidence, RelayBacklog,
     };
     use super::super::fault::{
         AclBlock, DirectedLink, DistinctPair, HEAL_ALL_STEP, RestrictedAcl, SkeletonStep,
@@ -3153,15 +3151,15 @@ mod tests {
             durable_after_recovery: Vec::new(),
             wakes: vec![
                 WakeFired {
-                    reminder: 1,
-                    due: 3_000,
+                    timer: 1,
+                    due: 1_000,
                     fired_at: C06_RECOVERED_AT_MS,
                     subject: WakeSubject::CorruptRecovered,
                     phase: WakePhase::AfterRecovery,
                 },
                 WakeFired {
-                    reminder: 1,
-                    due: 4_000,
+                    timer: 1,
+                    due: 2_000,
                     fired_at: C06_RECOVERED_AT_MS,
                     subject: WakeSubject::CorruptRecovered,
                     phase: WakePhase::AfterRecovery,
@@ -3650,13 +3648,13 @@ mod tests {
     }
 
     #[test]
-    fn law_rejects_wake_policy_violation_and_matches_all_catch_up_policies() {
+    fn law_rejects_wake_policy_violation_and_matches_all_missed_tick_policies() {
         let plan = minimal_c06_plan();
         let mut while_quarantined = valid_c06_sim_transcript(&plan);
         while_quarantined.wakes.insert(
             0,
             WakeFired {
-                reminder: 1,
+                timer: 1,
                 due: 1_000,
                 fired_at: 1_000,
                 subject: WakeSubject::CorruptRecovered,
@@ -3669,7 +3667,7 @@ mod tests {
 
         let mut future_woke = valid_c06_sim_transcript(&plan);
         future_woke.wakes.push(WakeFired {
-            reminder: 2,
+            timer: 2,
             due: 4_000,
             fired_at: C06_RECOVERED_AT_MS,
             subject: WakeSubject::FutureSchemaQuarantined,
@@ -3684,7 +3682,7 @@ mod tests {
                 C06_FIRST_DUE_MS,
                 C06_INTERVAL_MS,
                 C06_RECOVERED_AT_MS,
-                CatchUpPolicy::SkipMissed
+                MissedTicks::Skip
             ),
             vec![1_000]
         );
@@ -3693,18 +3691,21 @@ mod tests {
                 C06_FIRST_DUE_MS,
                 C06_INTERVAL_MS,
                 C06_RECOVERED_AT_MS,
-                CatchUpPolicy::CoalesceLatest
+                C06_MISSED_TICKS
             ),
-            vec![4_000]
+            vec![1_000, 2_000]
         );
+        // A limit above the missed occurrences runs each of them and none after the recovery.
         assert_eq!(
             expected_due_times(
                 C06_FIRST_DUE_MS,
                 C06_INTERVAL_MS,
                 C06_RECOVERED_AT_MS,
-                C06_CATCH_UP_POLICY
+                MissedTicks::Replay {
+                    limit: NonZeroU32::MAX
+                }
             ),
-            vec![3_000, 4_000]
+            vec![1_000, 2_000, 3_000, 4_000]
         );
     }
 
@@ -4521,11 +4522,11 @@ mod tests {
         transcript.durable_after_recovery = (1..=6).map(CallId).collect();
         live_iso_mut(&mut transcript).durable =
             Some(Box::new(DurableEvidence::Relay(RelayBacklog {
-                drains: vec![DrainedOutbox {
+                drains: vec![DrainedJobs {
                     remaining: 0,
-                    quarantined: 0,
-                    dead_lettered: 0,
-                    fenced: 0,
+                    exhausted: 0,
+                    discarded: 0,
+                    unsettled: 0,
                 }],
                 open_after_heal: Vec::new(),
             })));
@@ -4565,7 +4566,7 @@ mod tests {
     }
 
     #[test]
-    fn live_judge_rejects_c05_outbox_steps_that_cross_a_cut_or_break_their_order() {
+    fn live_judge_rejects_c05_job_steps_that_cross_a_cut_or_break_their_order() {
         let faults = C05_FAULTS;
         assert_c05_defects_rejected(&[
             InjectedDefect {
@@ -4625,14 +4626,14 @@ mod tests {
             },
             InjectedDefect {
                 inject: |tx| tx.attempts[1].method = CampaignMethod::Increment(1),
-                detail: "DurableApplied(CallId(2)) names a call that commits no C-05 outbox intent",
+                detail: "DurableApplied(CallId(2)) names a call that commits no C-05 credit job",
                 ..faults
             },
         ]);
     }
 
     #[test]
-    fn live_judge_rejects_c05_outbox_calls_that_settle_wrongly_or_outlive_their_crash() {
+    fn live_judge_rejects_c05_job_calls_that_settle_wrongly_or_outlive_their_crash() {
         // A call left open across a host-only restart may still be confirmed afterwards.
         let plan = c05_plan();
         let mut across_host_restart = live_c05_transcript(&plan);
@@ -4657,7 +4658,7 @@ mod tests {
             },
             InjectedDefect {
                 inject: |tx| tx.attempts[1].outcome = CallerOutcome::Denied,
-                detail: "C-05 outbox CallId(2) settled Denied or was refused by its target; an outbox commit settles Completed or Uncertain",
+                detail: "C-05 job CallId(2) settled Denied or was refused by its target; a job commit settles Completed or Uncertain",
                 ..faults
             },
             InjectedDefect {
@@ -4668,7 +4669,7 @@ mod tests {
                         kind: HostRefusal::StaleEpoch,
                     });
                 },
-                detail: "C-05 outbox CallId(2) settled Completed(2) or was refused by its target; an outbox commit settles Completed or Uncertain",
+                detail: "C-05 job CallId(2) settled Completed(2) or was refused by its target; a job commit settles Completed or Uncertain",
                 ..faults
             },
             InjectedDefect {
@@ -4676,12 +4677,12 @@ mod tests {
                     remove_step(tx, LiveStep::DurableApplied(CallId(1)));
                     remove_step(tx, LiveStep::DurableAcknowledged(CallId(1)));
                 },
-                detail: "C-05 outbox calls {CallId(1), CallId(2), CallId(3), CallId(4), CallId(5), CallId(6), CallId(7)} applied, but the schedule records DurableApplied for {CallId(2), CallId(3), CallId(4), CallId(5), CallId(6), CallId(7)}",
+                detail: "C-05 job calls {CallId(1), CallId(2), CallId(3), CallId(4), CallId(5), CallId(6), CallId(7)} applied, but the schedule records DurableApplied for {CallId(2), CallId(3), CallId(4), CallId(5), CallId(6), CallId(7)}",
                 ..faults
             },
             InjectedDefect {
                 inject: |tx| remove_step(tx, LiveStep::DurableConfirmed(CallId(6))),
-                detail: "C-05 outbox calls {CallId(2), CallId(3), CallId(4), CallId(5), CallId(6), CallId(7)} completed, but the schedule records DurableConfirmed for {CallId(2), CallId(3), CallId(4), CallId(5), CallId(7)}",
+                detail: "C-05 job calls {CallId(2), CallId(3), CallId(4), CallId(5), CallId(6), CallId(7)} completed, but the schedule records DurableConfirmed for {CallId(2), CallId(3), CallId(4), CallId(5), CallId(7)}",
                 ..faults
             },
             InjectedDefect {
@@ -4690,7 +4691,7 @@ mod tests {
                     move_step(tx, LiveStep::Call(CallId(1)), fault);
                 },
                 law: CampaignLaw::UncertainIsHonest,
-                detail: "live C-05 never crashed the caller between an outbox commit and its apply",
+                detail: "live C-05 never crashed the caller between a job commit and its apply",
             },
         ]);
     }
@@ -4755,7 +4756,7 @@ mod tests {
     }
 
     #[test]
-    fn live_judge_rejects_a_c05_recovery_without_a_republished_outbox() {
+    fn live_judge_rejects_a_c05_recovery_without_a_republished_queue() {
         let unrecorded = InjectedDefect {
             inject: |_| {},
             law: CampaignLaw::RecoversAfterHeal,
@@ -4799,7 +4800,7 @@ mod tests {
         assert_c05_defects_rejected(&[
             InjectedDefect {
                 inject: |tx| relay_backlog_mut(tx).drains[0].remaining = 1,
-                detail: "C-05 left an outbox backlog: Some(DrainedOutbox { remaining: 1, quarantined: 0, dead_lettered: 0, fenced: 0 })",
+                detail: "C-05 left a job backlog: Some(DrainedJobs { remaining: 1, exhausted: 0, discarded: 0, unsettled: 0 })",
                 ..survives
             },
             InjectedDefect {
@@ -4895,7 +4896,7 @@ mod tests {
             let cut_plan = FaultPlan::new(faults).expect("valid C-03 plan");
             let mut crossed = live_c03_transcript(&cut_plan);
             crossed.attempts[3].outcome = CallerOutcome::Denied;
-            // Only C-05 commits an outbox intent, so a durable call elsewhere still crosses.
+            // Only C-05 commits a job, so a durable call elsewhere still crosses.
             for method in [
                 crossed.attempts[3].method,
                 CampaignMethod::DurableIncrement(1),
@@ -5270,24 +5271,19 @@ mod tests {
         #[error("stub provider error")]
         struct StubProviderError;
 
+        assert_eq!(classify_remote_call(Ok(7)), CallerOutcome::Completed(7));
         assert_eq!(
-            classify_remote_call::<StubProviderError>(Ok(7)),
-            CallerOutcome::Completed(7)
-        );
-        assert_eq!(
-            classify_remote_call(Err(RemoteCallError::Protection(StubProviderError))),
+            classify_remote_call(Err(RemoteCallError::Protection(SharedError::new(
+                StubProviderError
+            )))),
             CallerOutcome::RefusedPreSend(PreSendRefusal::Protection)
         );
         assert_eq!(
-            classify_remote_call::<StubProviderError>(Err(RemoteCallError::Denied(
-                AuthorizationDenial::Forbidden
-            ))),
+            classify_remote_call(Err(RemoteCallError::Denied(AuthorizationDenial::Forbidden))),
             CallerOutcome::Denied
         );
         assert_eq!(
-            classify_remote_call::<StubProviderError>(Err(RemoteCallError::Uncertain(
-                RemoteUncertainty::NoReply
-            ))),
+            classify_remote_call(Err(RemoteCallError::Uncertain(RemoteUncertainty::NoReply))),
             CallerOutcome::Uncertain
         );
 
@@ -5334,6 +5330,8 @@ mod tests {
                 RemoteRefusal::Incompatible(CompatibilityRefusal::ProtocolNotAdvertised),
                 PreSendRefusal::Incompatible,
             ),
+            (RemoteRefusal::NoIdentity, PreSendRefusal::Transport),
+            (RemoteRefusal::PoolStopped, PreSendRefusal::Transport),
             (RemoteRefusal::RedirectLoop, PreSendRefusal::Redirect),
             (
                 RemoteRefusal::RedirectLimitExceeded,
@@ -5356,7 +5354,7 @@ mod tests {
         for (refusal, expected) in refusals {
             assert_eq!(PreSendRefusal::from(&refusal), expected);
             assert_eq!(
-                classify_remote_call::<StubProviderError>(Err(RemoteCallError::Refused(refusal))),
+                classify_remote_call(Err(RemoteCallError::Refused(refusal))),
                 CallerOutcome::RefusedPreSend(expected)
             );
         }

@@ -17,6 +17,7 @@ bombay/
 │   ├── layers/              # publish = false Cargo manifests enforcing Layers 2a, 2b, 3
 │   ├── observe-{tests,fuzz,perf}/
 │   ├── renamed-downstream/  # Downstream crate-renaming compatibility test
+│   ├── test-support/        # Cancellation and heap-budget harnesses for tests
 │   └── transport-custody/   # Isolated TLS & protected-transport verification suite
 ├── tools/                   # Internal CI gates (mutants-gate, Nix reference audit)
 ├── architecture/            # Patstack multi-lane harness & AST design gates
@@ -27,7 +28,7 @@ bombay/
 
 ```mermaid
 flowchart TD
-    L4["Layer 4: bombay-rs Facade (src/application, src/testing/conformance, examples/*)"]
+    L4["Layer 4: bombay-rs Facade (src/application, src/testing, examples/*)"]
     L3R["Layer 3: Zenoh Adapter (src/remote, tests/layers/remote)"]
     L3H["Layer 3: Axum Adapter (src/http, tests/layers/axum)"]
     L2B["Layer 2b: Runtime Kernel, Entity Directory, Narrow Ports & SIM (tests/layers/runtime)"]
@@ -52,4 +53,4 @@ flowchart TD
 1. **Pure Fold & `sans-IO` Domains (`src/domain/*`):** `Behavior` transitions and Layer 2a state machines take immutable/owned domain values and return `#[must_use]` typed decisions or `Actions`. Standalone Cargo manifests and Clippy configurations under `tests/layers/domain-*/` enforce the domain dependency and I/O restrictions.
 2. **Authoritative-Fact Conservation:** Typed outcomes from `Driver`, `Address`, `Communication`, `Observe`, `Timers`, and narrow `ports::*` traits are never erased (workspace `clippy::map_err_ignore`). Disconnect or timeout uncertainty is never reported as proven non-execution.
 3. **Single-Technology Adapter Containment:** `bombay-zenoh*` is confined to `src/remote/` and `axum*` is confined to `src/http/`, enforced mechanically by `deny.toml`, `ast-grep`, and `tests/layers/*`.
-4. **First-Party Reuse & Driver-Free Persistence Seam:** Bombay reuses published `cesr-rs` / `keri-events` / `keri-rs` primitives (`#626`) and integrates driver-free `mnesis` + `mnesis-store` aggregate hosting (`Entities<A>`), checkpointed read-model projections (`App::projection`, `App::table_projection`, `App::projection_sink`), process-manager sagas (`App::saga`), and optimistic-CAS operational tables (`App::state_table`) behind `feature = "durable"` (`#626` + `#479`, retiring the separate `mnesis-bombay` bridge) alongside the narrow ports `IdentityPort` and `TransportPort`, the deterministic `ClusterSimulator` (public as `bombay::testing::sim`), and `bombay::testing::conformance` — keeping physical database drivers and downstream product logic outside `bombay-rs`.
+4. **First-Party Reuse & Driver-Free Persistence Seam:** Bombay reuses published `cesr-rs` / `keri-events` / `keri-rs` primitives (`#626`) and integrates driver-free `mnesis` + `mnesis-store` aggregate hosting (`Entities<A>`), checkpointed read-model projections (`OpenApp::projection`, `OpenApp::table_projection`, `OpenApp::projection_sink`), process-manager sagas (`OpenApp::saga`), and optimistic-CAS operational tables (`OpenApp::state_table`) behind `feature = "durable"` (`#626` + `#479`, retiring the separate `mnesis-bombay` bridge) alongside the narrow ports `IdentityPort` and `TransportPort`, and the deterministic `ClusterSimulator` (public as `bombay::testing::sim`) — keeping physical database drivers and downstream product logic outside `bombay-rs`.

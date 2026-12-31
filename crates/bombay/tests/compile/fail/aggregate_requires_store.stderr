@@ -1,15 +1,62 @@
-error[E0277]: `Counter` is not an actor this `App` can register
-  --> tests/compile/fail/aggregate_requires_store.rs:39:37
+error[E0599]: no method named `entity` found for struct `OpenApp` in the current scope
+  --> tests/compile/fail/aggregate_requires_store.rs:40:25
    |
-39 |     let _without_store = App::new().actor(Counter);
-   |                                     ^^^^^ not a registrable actor
+40 |     let _counters = app.entity(Counter).await?;
+   |                         ^^^^^^ method not found in `OpenApp`
+   |
+   = note: the method was found for `OpenApp<HasStore<ConfiguredStore<Backend, Codec>>, IdentityState>`
+
+error[E0277]: `Counter` cannot be registered on this `OpenApp`
+  --> tests/compile/fail/aggregate_requires_store.rs:46:30
+   |
+46 |     let _counter = app.actor(Counter).await?;
+   |                        ----- ^^^^^^^ not an actor registration, or an exposed actor on an application without an identity
+   |                        |
+   |                        required by a bound introduced by this call
    |
 help: the trait `RegisteredActor` is not implemented for `Counter`
   --> tests/compile/fail/aggregate_requires_store.rs:27:1
    |
 27 | #[mnesis::aggregate(state = Total, error = Infallible, id = String)]
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-   = note: an `#[mnesis::aggregate]` needs a store first: `App::new().store(store).actor(Aggregate)`
+   = note: host an `#[mnesis::aggregate]` with `app.entity(Aggregate).await?`, after `App::begin().store(store)`
+   = note: an exposed remote actor requires `App::begin().identity(...)`
+help: the following other types implement trait `RegisteredActor`
+  --> src/application/actor.rs
+   |
+   | / impl<B> RegisteredActor for StopOnShutdown<B>
+   | | where
+   | |     Self: RootBehavior,
+   | |_______________________^ `StopOnShutdown<B>`
+...
+   | / impl<B: Behavior> RegisteredActor for FinalizeOnShutdown<B>
+   | | where
+   | |     Self: RootBehavior,
+   | |_______________________^ `FinalizeOnShutdown<B>`
+   = note: required for `Counter` to implement `bombay::application::registration::ActorRegistration`
+   = note: required for `Counter` to implement `Registration`
+note: required by a bound in `OpenApp::<StoreState, IdentityState>::actor`
+  --> src/application/open_app.rs
+   |
+   |     pub async fn actor<R>(&mut self, registration: R) -> Result<R::Started, StartupError>
+   |                  ----- required by a bound in this associated function
+   |     where
+   |         R: Registration<IdentityState> + StartEntry<IdentityState>,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `OpenApp::<StoreState, IdentityState>::actor`
+   = note: this error originates in the attribute macro `mnesis::aggregate` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: `Counter` is not an actor this `App` can register
+  --> tests/compile/fail/aggregate_requires_store.rs:46:20
+   |
+46 |     let _counter = app.actor(Counter).await?;
+   |                    ^^^^^^^^^^^^^^^^^^ not a registrable actor
+   |
+help: the trait `RegisteredActor` is not implemented for `Counter`
+  --> tests/compile/fail/aggregate_requires_store.rs:27:1
+   |
+27 | #[mnesis::aggregate(state = Total, error = Infallible, id = String)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: an `#[mnesis::aggregate]` is hosted with `app.entity(Aggregate)` on an application with a store: `App::begin().store(store)`
    = note: a raw behavior registers as `behavior.stop_on_shutdown()` or `behavior.finalize_on_shutdown(..)`
 help: the following other types implement trait `RegisteredActor`
   --> src/application/actor.rs
@@ -23,6 +70,51 @@ help: the following other types implement trait `RegisteredActor`
    | | where
    | |     Self: RootBehavior,
    | |_______________________^ `FinalizeOnShutdown<B>`
-   = note: required for `Counter` to implement `bombay::application::registration::StartRegistration`
-   = note: required for `Counter` to implement `Registration<(), (), ActorRegistration>`
+   = note: required for `Counter` to implement `bombay::application::registration::ActorRegistration`
+   = note: required for `Counter` to implement `Registration`
+note: required by a bound in `OpenApp::<StoreState, IdentityState>::actor`
+  --> src/application/open_app.rs
+   |
+   |     pub async fn actor<R>(&mut self, registration: R) -> Result<R::Started, StartupError>
+   |                  ----- required by a bound in this associated function
+   |     where
+   |         R: Registration<IdentityState> + StartEntry<IdentityState>,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `OpenApp::<StoreState, IdentityState>::actor`
+   = note: this error originates in the attribute macro `mnesis::aggregate` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: `Counter` is not an actor this `App` can register
+  --> tests/compile/fail/aggregate_requires_store.rs:46:39
+   |
+46 |     let _counter = app.actor(Counter).await?;
+   |                                       ^^^^^ not a registrable actor
+   |
+help: the trait `RegisteredActor` is not implemented for `Counter`
+  --> tests/compile/fail/aggregate_requires_store.rs:27:1
+   |
+27 | #[mnesis::aggregate(state = Total, error = Infallible, id = String)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: an `#[mnesis::aggregate]` is hosted with `app.entity(Aggregate)` on an application with a store: `App::begin().store(store)`
+   = note: a raw behavior registers as `behavior.stop_on_shutdown()` or `behavior.finalize_on_shutdown(..)`
+help: the following other types implement trait `RegisteredActor`
+  --> src/application/actor.rs
+   |
+   | / impl<B> RegisteredActor for StopOnShutdown<B>
+   | | where
+   | |     Self: RootBehavior,
+   | |_______________________^ `StopOnShutdown<B>`
+...
+   | / impl<B: Behavior> RegisteredActor for FinalizeOnShutdown<B>
+   | | where
+   | |     Self: RootBehavior,
+   | |_______________________^ `FinalizeOnShutdown<B>`
+   = note: required for `Counter` to implement `bombay::application::registration::ActorRegistration`
+   = note: required for `Counter` to implement `Registration`
+note: required by a bound in `OpenApp::<StoreState, IdentityState>::actor`
+  --> src/application/open_app.rs
+   |
+   |     pub async fn actor<R>(&mut self, registration: R) -> Result<R::Started, StartupError>
+   |                  ----- required by a bound in this associated function
+   |     where
+   |         R: Registration<IdentityState> + StartEntry<IdentityState>,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `OpenApp::<StoreState, IdentityState>::actor`
    = note: this error originates in the attribute macro `mnesis::aggregate` (in Nightly builds, run with -Z macro-backtrace for more info)

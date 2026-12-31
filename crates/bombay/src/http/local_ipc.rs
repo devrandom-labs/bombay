@@ -9,7 +9,7 @@
     reason = "Layer 3 bombay::http owns local IPC UnixListener/TcpListener and axum::serve"
 )]
 
-use core::future::Future;
+use core::future::{Future, pending};
 #[cfg(unix)]
 use core::mem::MaybeUninit;
 use core::num::NonZeroUsize;
@@ -33,7 +33,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
-use axum::extract::connect_info::{ConnectInfo, Connected};
+use axum::extract::connect_info::{ConnectInfo, Connected, IntoMakeServiceWithConnectInfo};
 use axum::http::{Method, StatusCode};
 use axum::middleware::{Next, from_fn};
 use axum::response::Response;
@@ -43,11 +43,15 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream, unix};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::futures::OwnedNotified;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Sleep, sleep};
 
 const STANDARD_MAX_CONCURRENT_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 const STANDARD_FIRST_FRAME_DEADLINE: Duration = Duration::from_secs(5);
+
+/// How long a request head that is still arriving when serving stops may take to complete.
+const DRAINING_HEAD_DEADLINE: Duration = Duration::from_millis(250);
 
 /// Socket paths must stay below this length, so they fit `sun_path` on every
 /// supported system (104 bytes on macOS, 108 on Linux).
@@ -401,8 +405,8 @@ impl Connected<IncomingStream<'_, GuardedUnixListener>> for ExchangeTracker {
     }
 }
 
-impl Connected<IncomingStream<'_, GuardedLoopbackListener>> for ExchangeTracker {
-    fn connect_info(stream: IncomingStream<'_, GuardedLoopbackListener>) -> Self {
+impl Connected<IncomingStream<'_, GuardedTcpListener>> for ExchangeTracker {
+    fn connect_info(stream: IncomingStream<'_, GuardedTcpListener>) -> Self {
         Self(Arc::downgrade(&stream.io().router_use))
     }
 }
@@ -468,6 +472,8 @@ struct GuardedIpcStream<Stream> {
     awaited_head: Option<RequestHeadProgress>,
     deadline: Pin<Box<Sleep>>,
     first_frame_deadline: Duration,
+    /// Resolves once serving stops; `None` after it did.
+    draining: Option<Pin<Box<OwnedNotified>>>,
     router_use: Arc<RouterUse>,
     _slot: OwnedSemaphorePermit,
 }
@@ -480,6 +486,13 @@ impl<Stream> GuardedIpcStream<Stream> {
         if self.router_use.upgraded.get().is_some() {
             self.awaited_head = None;
             return false;
+        }
+        if let Some(draining) = &mut self.draining
+            && draining.as_mut().poll(cx).is_ready()
+        {
+            self.draining = None;
+            self.first_frame_deadline = self.first_frame_deadline.min(DRAINING_HEAD_DEADLINE);
+            self.restart_deadline(cx);
         }
         if self.deadline.as_mut().poll(cx).is_pending() {
             return false;
@@ -574,8 +587,10 @@ impl<Stream: AsyncWrite + Unpin> AsyncWrite for GuardedIpcStream<Stream> {
 
 /// Connection slots and the request-head deadline of one listener.
 struct ConnectionAdmission {
+    /// Closed once serving stops, before `draining` tells the open connections.
     slots: Arc<Semaphore>,
     first_frame_deadline: Duration,
+    draining: Arc<Notify>,
 }
 
 impl ConnectionAdmission {
@@ -585,14 +600,30 @@ impl ConnectionAdmission {
         Self {
             slots: Arc::new(Semaphore::new(slots)),
             first_frame_deadline,
+            draining: Arc::default(),
+        }
+    }
+
+    /// Resolve with `shutdown`, once the open connections know that serving stops.
+    fn drain_after<Shutdown>(&self, shutdown: Shutdown) -> impl Future<Output = ()> + Send + 'static
+    where
+        Shutdown: Future<Output = ()> + Send + 'static,
+    {
+        let slots = Arc::clone(&self.slots);
+        let draining = Arc::clone(&self.draining);
+        async move {
+            shutdown.await;
+            slots.close();
+            draining.notify_waiters();
         }
     }
 
     async fn free_slot(&self) -> OwnedSemaphorePermit {
-        Arc::clone(&self.slots)
-            .acquire_owned()
-            .await
-            .expect("nothing closes the slot semaphore")
+        match Arc::clone(&self.slots).acquire_owned().await {
+            Ok(slot) => slot,
+            // Serving stopped, so the server drops this accept.
+            Err(_closed) => pending().await,
+        }
     }
 
     fn admit<Stream>(
@@ -600,11 +631,20 @@ impl ConnectionAdmission {
         slot: OwnedSemaphorePermit,
         stream: Stream,
     ) -> GuardedIpcStream<Stream> {
+        // Created before the check, so a stop that the check misses still wakes it.
+        let draining = Arc::clone(&self.draining).notified_owned();
+        let (draining, first_frame_deadline) = if self.slots.is_closed() {
+            let shortened = self.first_frame_deadline.min(DRAINING_HEAD_DEADLINE);
+            (None, shortened)
+        } else {
+            (Some(Box::pin(draining)), self.first_frame_deadline)
+        };
         GuardedIpcStream {
             stream,
             awaited_head: Some(RequestHeadProgress::BeforeRequestLine),
-            deadline: Box::pin(sleep(self.first_frame_deadline)),
-            first_frame_deadline: self.first_frame_deadline,
+            deadline: Box::pin(sleep(first_frame_deadline)),
+            first_frame_deadline,
+            draining,
             router_use: Arc::default(),
             _slot: slot,
         }
@@ -676,12 +716,12 @@ impl Listener for GuardedUnixListener {
     }
 }
 
-struct GuardedLoopbackListener {
+struct GuardedTcpListener {
     listener: TcpListener,
     admission: ConnectionAdmission,
 }
 
-impl Listener for GuardedLoopbackListener {
+impl Listener for GuardedTcpListener {
     type Io = GuardedIpcStream<TcpStream>;
     type Addr = SocketAddr;
 
@@ -699,7 +739,7 @@ impl Listener for GuardedLoopbackListener {
 enum BoundListener {
     #[cfg(unix)]
     Unix(GuardedUnixListener),
-    Loopback(GuardedLoopbackListener),
+    Loopback(GuardedTcpListener),
 }
 
 /// Bound local IPC listener ready to serve an Axum [`Router`] until shutdown (`B9`).
@@ -729,7 +769,7 @@ impl LocalIpcServer {
                     policy.first_frame_deadline,
                 );
                 Ok(Self {
-                    listener: BoundListener::Loopback(GuardedLoopbackListener {
+                    listener: BoundListener::Loopback(GuardedTcpListener {
                         listener,
                         admission,
                     }),
@@ -774,7 +814,8 @@ impl LocalIpcServer {
     }
 
     /// Serve `router` until `shutdown` resolves, then unlink any Unix Domain Socket
-    /// file and drain in-flight requests before returning.
+    /// file and drain in-flight requests before returning. A connection that has not
+    /// delivered a complete request head shortly after that is closed.
     ///
     /// # Errors
     /// Returns any I/O error reported by Axum's server.
@@ -786,21 +827,53 @@ impl LocalIpcServer {
     where
         Shutdown: Future<Output = ()> + Send + 'static,
     {
-        let service = router
-            .layer(from_fn(track_exchange))
-            .into_make_service_with_connect_info::<ExchangeTracker>();
         match self.listener {
             #[cfg(unix)]
             BoundListener::Unix(listener) => {
-                axum::serve(listener, service)
+                let shutdown = listener.admission.drain_after(shutdown);
+                axum::serve(listener, tracked(router))
                     .with_graceful_shutdown(shutdown)
                     .await
             }
-            BoundListener::Loopback(listener) => {
-                axum::serve(listener, service)
-                    .with_graceful_shutdown(shutdown)
-                    .await
-            }
+            BoundListener::Loopback(listener) => serve_guarded(listener, router, shutdown).await,
         }
     }
+}
+
+fn tracked(router: Router) -> IntoMakeServiceWithConnectInfo<Router, ExchangeTracker> {
+    router
+        .layer(from_fn(track_exchange))
+        .into_make_service_with_connect_info::<ExchangeTracker>()
+}
+
+async fn serve_guarded<Shutdown>(
+    listener: GuardedTcpListener,
+    router: Router,
+    shutdown: Shutdown,
+) -> io::Result<()>
+where
+    Shutdown: Future<Output = ()> + Send + 'static,
+{
+    let shutdown = listener.admission.drain_after(shutdown);
+    axum::serve(listener, tracked(router))
+        .with_graceful_shutdown(shutdown)
+        .await
+}
+
+/// Serve `router` to any number of connections, each of which has `head_deadline` to deliver
+/// a complete request head.
+pub(super) async fn serve_public<Shutdown>(
+    listener: TcpListener,
+    router: Router,
+    head_deadline: Duration,
+    shutdown: Shutdown,
+) -> io::Result<()>
+where
+    Shutdown: Future<Output = ()> + Send + 'static,
+{
+    let listener = GuardedTcpListener {
+        listener,
+        admission: ConnectionAdmission::new(NonZeroUsize::MAX, head_deadline),
+    };
+    serve_guarded(listener, router, shutdown).await
 }

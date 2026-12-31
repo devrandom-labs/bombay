@@ -11,6 +11,7 @@ mod network_support;
 use core::future::Future;
 use core::pin::pin;
 use core::task::{Context, Poll};
+use core::time::Duration;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "axum")]
@@ -20,7 +21,7 @@ use std::thread::{self, Thread};
 
 #[cfg(feature = "axum")]
 use application_support::STEP_LIMIT;
-use application_support::within;
+use application_support::{ATTEMPT, answered, within};
 #[cfg(feature = "axum")]
 use bombay::http::{BoundLocalIpcAddr, LocalIpcEndpoint, LoopbackIpcPolicy, Router, routing};
 use bombay::prelude::*;
@@ -29,13 +30,14 @@ use bombay::remote::{DeploymentId, Network, NetworkLayoutKind, NodeAid};
 #[cfg(all(feature = "axum", feature = "remote"))]
 use bombay::testing::SimulatedMeshIdentity;
 use bombay::{
-    OsSignal, OsSignalError, OsSignalListener, ShutdownTrigger, SignalShutdownError, blocking,
+    OsSignal, OsSignalError, OsSignalListener, ShutdownTrigger, SignalShutdown,
+    SignalShutdownError, blocking,
 };
 #[cfg(feature = "axum")]
 use bombay::{ServeError, SignalServeError};
 use futures_util::FutureExt;
 #[cfg(all(feature = "axum", feature = "remote"))]
-use network_support::certificates::{Holder, deployment_roots, endpoints};
+use network_support::network::endpoints;
 #[cfg(all(feature = "axum", feature = "remote"))]
 use network_support::network::reserve_localhost_addresses;
 #[cfg(feature = "axum")]
@@ -121,10 +123,80 @@ async fn a_listener_reports_each_signal_by_name() {
 }
 
 #[bombay::test]
+async fn pre_bound_signal_listener_retires_running_app_and_lifecycle() {
+    let mut signals = ProcessSignals::take().await;
+
+    let completed = within(signals.listener.run_until_signal(async { 42_u8 })).await;
+    assert_eq!(completed, Ok(42_u8));
+    raise(libc::SIGTERM);
+    let interrupted = within(
+        signals
+            .listener
+            .run_until_signal(core::future::pending::<u8>()),
+    )
+    .await;
+    assert_eq!(interrupted, Err(OsSignal::Terminate));
+
+    let (witness, retired) = counted_witness();
+    let mut app = App::begin().open().await.expect("start");
+    app.actor(witness).await.expect("start");
+    let app = app.ready().await.expect("start");
+    raise(libc::SIGINT);
+    let trigger = within(app.run_until_signal(&mut signals.listener))
+        .await
+        .expect("app retires cleanly on pre-bound signal listener");
+    assert_eq!(trigger, ShutdownTrigger::Signal(OsSignal::Interrupt));
+    assert_eq!(retired.load(Ordering::SeqCst), 1);
+
+    let (reported, reported_retired) = counted_witness();
+    let mut app = App::begin().open().await.expect("start");
+    app.actor(reported).await.expect("start");
+    let app = app.ready().await.expect("start");
+    raise(libc::SIGTERM);
+    let app_settled = within(app.run_until_signal_with_report(&mut signals.listener))
+        .await
+        .expect("app retires cleanly with report");
+    assert_eq!(
+        app_settled.trigger,
+        ShutdownTrigger::Signal(OsSignal::Terminate)
+    );
+    assert_eq!(app_settled.report.actors().len(), 1);
+    assert_eq!(reported_retired.load(Ordering::SeqCst), 1);
+
+    let (erased, erased_retired) = counted_witness();
+    let mut app = App::begin().open().await.expect("start");
+    app.actor(erased).await.expect("start");
+    let app = app.ready().await.expect("start");
+    raise(libc::SIGINT);
+    let erased_trigger = within(app.run_until_signal(&mut signals.listener))
+        .await
+        .expect("lifecycle retires cleanly");
+    assert_eq!(erased_trigger, ShutdownTrigger::Signal(OsSignal::Interrupt));
+    assert_eq!(erased_retired.load(Ordering::SeqCst), 1);
+
+    let (second, second_retired) = counted_witness();
+    let mut app = App::begin().open().await.expect("start");
+    app.actor(second).await.expect("start");
+    let app = app.ready().await.expect("start");
+    raise(libc::SIGTERM);
+    let settled = within(app.run_until_signal_with_report(&mut signals.listener))
+        .await
+        .expect("lifecycle retires cleanly with report");
+    assert_eq!(
+        settled.trigger,
+        ShutdownTrigger::Signal(OsSignal::Terminate)
+    );
+    assert_eq!(settled.report.actors().len(), 1);
+    assert_eq!(second_retired.load(Ordering::SeqCst), 1);
+}
+
+#[bombay::test]
 async fn a_signal_retires_a_running_application() {
     let _signals = ProcessSignals::take().await;
     let (witness, retired) = counted_witness();
-    let app = App::new().actor(witness).start().await.expect("start");
+    let mut app = App::begin().open().await.expect("start");
+    app.actor(witness).await.expect("start");
+    let app = app.ready().await.expect("start");
     let mut running = pin!(app.run_until_shutdown_signal());
     let first_poll = running.as_mut().now_or_never();
     assert!(first_poll.is_none());
@@ -142,8 +214,10 @@ async fn a_signal_retires_a_running_application() {
 async fn a_signal_retires_an_erased_lifecycle_with_its_report() {
     let _signals = ProcessSignals::take().await;
     let (witness, retired) = counted_witness();
-    let app = App::new().actor(witness).start().await.expect("start");
-    let mut running = pin!(app.into_lifecycle().run_until_shutdown_signal_with_report());
+    let mut app = App::begin().open().await.expect("start");
+    app.actor(witness).await.expect("start");
+    let app = app.ready().await.expect("start");
+    let mut running = pin!(app.run_until_shutdown_signal_with_report());
     let first_poll = running.as_mut().now_or_never();
     assert!(first_poll.is_none());
 
@@ -158,7 +232,9 @@ async fn a_signal_retires_an_erased_lifecycle_with_its_report() {
 async fn a_requested_stop_is_not_reported_as_a_signal() {
     let mut signals = ProcessSignals::take().await;
     let (witness, retired) = counted_witness();
-    let app = App::new().actor(witness).start().await.expect("start");
+    let mut app = App::begin().open().await.expect("start");
+    app.actor(witness).await.expect("start");
+    let app = app.ready().await.expect("start");
     let stop = app.stop_handle();
     let mut running = pin!(app.run_until_shutdown_signal());
     let first_poll = running.as_mut().now_or_never();
@@ -180,10 +256,11 @@ async fn a_requested_stop_is_not_reported_as_a_signal() {
 async fn an_actor_fault_ends_the_wait_and_keeps_its_evidence() {
     let _signals = ProcessSignals::take().await;
     let (faulting, _) = counted_witness();
-    let app = App::new().actor(faulting).start().await.expect("start");
-    let witness: ActorRef<Witness> = app.actor();
-    let faulted = within(witness.fault()).await;
-    assert!(faulted.is_err());
+    let mut app = App::begin().open().await.expect("start");
+    let faulting = app.actor(faulting).await.expect("start");
+    let app = app.ready().await.expect("start");
+    let faulted = within(faulting.fault()).await;
+    assert!(matches!(faulted, Err(LocalCallError::Unanswered)));
     let ended = within(app.run_until_shutdown_signal()).await;
     let Err(SignalShutdownError::Shutdown { trigger, error }) = ended else {
         panic!("a faulted actor does not retire clean, got {ended:?}");
@@ -193,6 +270,220 @@ async fn an_actor_fault_ends_the_wait_and_keeps_its_evidence() {
         panic!("the fault is retirement evidence, got {error:?}");
     };
     assert_eq!(report.actors().len(), 1);
+}
+
+/// An actor that panics on request and is restarted from a clone.
+#[derive(Clone)]
+struct Fragile {
+    value: u64,
+}
+
+#[bombay::actor]
+impl Fragile {
+    const fn value(&self) -> u64 {
+        self.value
+    }
+
+    fn fail(&mut self) -> u64 {
+        panic!("the fragile actor fails on request");
+    }
+}
+
+/// A running application whose supervisor restarted its one actor once.
+async fn recovered_application() -> RunningApp {
+    let mut app = App::begin().open().await.expect("start");
+    let fragile = app
+        .actor(Fragile { value: 5 }.supervise())
+        .await
+        .expect("start");
+    let app = app.ready().await.expect("start");
+    let failed = within(fragile.fail()).await;
+    assert!(matches!(failed, Err(LocalCallError::Unanswered)));
+    assert_eq!(answered(|| fragile.value()).await, 5);
+    app
+}
+
+#[bombay::test]
+async fn a_signal_after_a_recovered_supervised_panic_is_no_error() {
+    let _signals = ProcessSignals::take().await;
+    let app = recovered_application().await;
+    let mut running = pin!(app.run_until_shutdown_signal());
+    let first_poll = running.as_mut().now_or_never();
+    assert!(first_poll.is_none());
+
+    raise(libc::SIGTERM);
+    let trigger = within(running)
+        .await
+        .expect("a recovered failure does not fail an operator's stop");
+    assert_eq!(trigger, ShutdownTrigger::Signal(OsSignal::Terminate));
+}
+
+#[bombay::test]
+async fn a_signal_report_names_the_recovered_supervised_panic() {
+    let _signals = ProcessSignals::take().await;
+    let app = recovered_application().await;
+    let mut running = pin!(app.run_until_shutdown_signal_with_report());
+    let first_poll = running.as_mut().now_or_never();
+    assert!(first_poll.is_none());
+
+    raise(libc::SIGINT);
+    let SignalShutdown { trigger, report } = within(running).await.expect("the application joins");
+    assert_eq!(trigger, ShutdownTrigger::Signal(OsSignal::Interrupt));
+    assert_eq!(
+        report.standing(),
+        ShutdownStanding::RecoveredSupervisionFailuresOnly
+    );
+    assert_eq!(report.actors().len(), 1);
+    assert_eq!(
+        report.actors()[0].standing(),
+        ShutdownStanding::RecoveredSupervisionFailuresOnly
+    );
+}
+
+#[bombay::test]
+async fn a_recovered_supervised_panic_still_fails_a_stop_from_inside_the_application() {
+    let _signals = ProcessSignals::take().await;
+    let app = recovered_application().await;
+    app.stop_handle().stop();
+    let ended = within(app.run_until_shutdown_signal()).await;
+    let Err(SignalShutdownError::Shutdown { trigger, error }) = ended else {
+        panic!("only an operator's signal accepts a recovered failure, got {ended:?}");
+    };
+    assert_eq!(trigger, ShutdownTrigger::ApplicationStopped);
+    let ShutdownError::Unclean { report } = error else {
+        panic!("the recovered failure is retirement evidence, got {error:?}");
+    };
+    assert_eq!(
+        report.standing(),
+        ShutdownStanding::RecoveredSupervisionFailuresOnly
+    );
+
+    let strict = within(recovered_application().await.shutdown()).await;
+    let Err(ShutdownError::Unclean { report }) = strict else {
+        panic!("a plain shutdown accepts a clean retirement only, got {strict:?}");
+    };
+    assert_eq!(
+        report.standing(),
+        ShutdownStanding::RecoveredSupervisionFailuresOnly
+    );
+}
+
+#[bombay::test]
+async fn a_supervisor_that_spent_its_restarts_is_unclean() {
+    let _signals = ProcessSignals::take().await;
+    let mut app = App::begin().open().await.expect("start");
+    let fragile = app
+        .actor(
+            Fragile { value: 1 }
+                .supervise()
+                .restart_limit(1, Duration::from_secs(60)),
+        )
+        .await
+        .expect("start");
+    let app = app.ready().await.expect("start");
+    let stopped = app.stopped();
+    within(async {
+        let mut stopped = pin!(stopped);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut stopped => break,
+                attempt = tokio::time::timeout(ATTEMPT, fragile.fail()) => {
+                    assert!(!matches!(attempt, Ok(Ok(_))), "no run answers");
+                }
+            }
+        }
+    })
+    .await;
+
+    let ended = within(app.run_until_shutdown_signal()).await;
+    let Err(SignalShutdownError::Shutdown { trigger, error }) = ended else {
+        panic!("a supervisor that gave up does not retire clean, got {ended:?}");
+    };
+    assert_eq!(trigger, ShutdownTrigger::ApplicationStopped);
+    let ShutdownError::Unclean { report } = error else {
+        panic!("the spent supervisor is retirement evidence, got {error:?}");
+    };
+    assert_eq!(report.standing(), ShutdownStanding::Unclean);
+}
+
+#[bombay::test]
+async fn a_worker_pool_that_spent_its_restarts_is_unclean() {
+    let _signals = ProcessSignals::take().await;
+    let mut app = App::begin().open().await.expect("start");
+    let pool = app
+        .actor(
+            Fragile { value: 1 }
+                .workers(2)
+                .restart_limit(1, Duration::from_secs(60)),
+        )
+        .await
+        .expect("start");
+    let app = app.ready().await.expect("start");
+    let stopped = app.stopped();
+    within(async {
+        let mut stopped = pin!(stopped);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut stopped => break,
+                attempt = tokio::time::timeout(ATTEMPT, pool.fail()) => {
+                    assert!(!matches!(attempt, Ok(Ok(_))), "no run answers");
+                }
+            }
+        }
+    })
+    .await;
+
+    let ended = within(app.run_until_shutdown_signal_with_report()).await;
+    let SignalShutdown { trigger, report } = ended.expect("the application joins");
+    assert_eq!(trigger, ShutdownTrigger::ApplicationStopped);
+    assert_eq!(report.standing(), ShutdownStanding::Unclean);
+}
+
+#[bombay::test]
+async fn a_worker_pool_that_replaced_a_failed_worker_recovered() {
+    let _signals = ProcessSignals::take().await;
+    let mut app = App::begin().open().await.expect("start");
+    let pool = app
+        .actor(Fragile { value: 5 }.workers(2).supervise())
+        .await
+        .expect("start");
+    let app = app.ready().await.expect("start");
+    let failed = within(pool.fail()).await;
+    assert!(
+        failed.is_err(),
+        "the failed worker answers nothing: {failed:?}"
+    );
+    assert_eq!(answered(|| pool.value()).await, 5);
+    let mut running = pin!(app.run_until_shutdown_signal_with_report());
+    let first_poll = running.as_mut().now_or_never();
+    assert!(first_poll.is_none());
+
+    raise(libc::SIGTERM);
+    let SignalShutdown { trigger, report } = within(running).await.expect("the application joins");
+    assert_eq!(trigger, ShutdownTrigger::Signal(OsSignal::Terminate));
+    assert_eq!(
+        report.standing(),
+        ShutdownStanding::RecoveredSupervisionFailuresOnly
+    );
+}
+
+#[bombay::test]
+async fn an_unsupervised_panic_is_unclean() {
+    let _signals = ProcessSignals::take().await;
+    let (faulting, _) = counted_witness();
+    let mut app = App::begin().open().await.expect("start");
+    let faulting = app.actor(faulting).await.expect("start");
+    let app = app.ready().await.expect("start");
+    let faulted = within(faulting.fault()).await;
+    assert!(matches!(faulted, Err(LocalCallError::Unanswered)));
+
+    let ended = within(app.run_until_shutdown_signal_with_report()).await;
+    let SignalShutdown { trigger, report } = ended.expect("the application joins");
+    assert_eq!(trigger, ShutdownTrigger::ApplicationStopped);
+    assert_eq!(report.standing(), ShutdownStanding::Unclean);
+    assert_eq!(report.actors()[0].standing(), ShutdownStanding::Unclean);
 }
 
 /// Polls a future on a thread that runs in no async runtime.
@@ -225,7 +516,9 @@ fn outside_any_runtime<Outcome: Send + 'static>(
 #[bombay::test(worker_threads = 2)]
 async fn a_failed_listener_still_retires_the_application_and_hides_neither_outcome() {
     let (clean, retired) = counted_witness();
-    let app = App::new().actor(clean).start().await.expect("start");
+    let mut app = App::begin().open().await.expect("start");
+    app.actor(clean).await.expect("start");
+    let app = app.ready().await.expect("start");
     let ended = within(blocking::run(|| {
         outside_any_runtime(app.run_until_shutdown_signal())
     }))
@@ -241,12 +534,13 @@ async fn a_failed_listener_still_retires_the_application_and_hides_neither_outco
     assert_eq!(retired.load(Ordering::SeqCst), 1);
 
     let (faulting, _) = counted_witness();
-    let app = App::new().actor(faulting).start().await.expect("start");
-    let witness: ActorRef<Witness> = app.actor();
-    let faulted = within(witness.fault()).await;
-    assert!(faulted.is_err());
+    let mut app = App::begin().open().await.expect("start");
+    let faulting = app.actor(faulting).await.expect("start");
+    let app = app.ready().await.expect("start");
+    let faulted = within(faulting.fault()).await;
+    assert!(matches!(faulted, Err(LocalCallError::Unanswered)));
     let ended = within(blocking::run(|| {
-        outside_any_runtime(app.into_lifecycle().run_until_shutdown_signal())
+        outside_any_runtime(app.run_until_shutdown_signal())
     }))
     .await
     .expect("the blocking work returns");
@@ -260,7 +554,9 @@ async fn a_failed_listener_still_retires_the_application_and_hides_neither_outco
     assert_eq!(report.actors().len(), 1);
 
     let (clean, _) = counted_witness();
-    let app = App::new().actor(clean).start().await.expect("start");
+    let mut app = App::begin().open().await.expect("start");
+    app.actor(clean).await.expect("start");
+    let app = app.ready().await.expect("start");
     let ended = within(blocking::run(|| {
         outside_any_runtime(app.run_until_shutdown_signal_with_report())
     }))
@@ -292,7 +588,9 @@ fn a_runtime_without_its_io_driver_still_retires_the_application() {
         assert!(matches!(refused, Err(OsSignalError::NoIoDriver)));
 
         let (clean, retired) = counted_witness();
-        let app = App::new().actor(clean).start().await.expect("start");
+        let mut app = App::begin().open().await.expect("start");
+        app.actor(clean).await.expect("start");
+        let app = app.ready().await.expect("start");
         let ended = within(app.run_until_shutdown_signal()).await;
         let Err(SignalShutdownError::Signal {
             error: OsSignalError::NoIoDriver,
@@ -304,8 +602,10 @@ fn a_runtime_without_its_io_driver_still_retires_the_application() {
         assert_eq!(retired.load(Ordering::SeqCst), 1);
 
         let (clean, retired) = counted_witness();
-        let app = App::new().actor(clean).start().await.expect("start");
-        let ended = within(app.into_lifecycle().run_until_shutdown_signal_with_report()).await;
+        let mut app = App::begin().open().await.expect("start");
+        app.actor(clean).await.expect("start");
+        let app = app.ready().await.expect("start");
+        let ended = within(app.run_until_shutdown_signal_with_report()).await;
         let Err(SignalShutdownError::Signal {
             error: OsSignalError::NoIoDriver,
             shutdown: Ok(report),
@@ -332,9 +632,16 @@ async fn a_signal_delivered_during_startup_is_not_lost() {
         delivered.send(signal).expect("the router still waits");
         signals
     });
-    let served = within(App::new().actor(witness).serve_until_shutdown_signal(
-        ANY_LOOPBACK,
-        move |_app| {
+    let mut app = App::begin().open().await.expect("the application opens");
+    app.actor(witness).await.expect("the witness starts");
+    let app = app.ready().await.expect("the application is ready");
+    // The router is built before serving begins, after the signal listener is bound.
+    let served = within(app.serve_local_ipc_until_shutdown_signal(
+        LocalIpcEndpoint::LoopbackV4Only {
+            port: 0,
+            policy: LoopbackIpcPolicy::default(),
+        },
+        move |_bound| {
             raise(libc::SIGTERM);
             // Every listener bound so far has the signal once this one does.
             let signal = delivery.recv_timeout(STEP_LIMIT);
@@ -351,18 +658,44 @@ async fn a_signal_delivered_during_startup_is_not_lost() {
 
 #[cfg(feature = "axum")]
 #[bombay::test]
+async fn signal_aware_serving_accepts_and_reports_a_recovered_supervised_panic() {
+    let _signals = ProcessSignals::take().await;
+    let app = recovered_application().await;
+    let mut serving = pin!(app.serve_until_shutdown_signal(ANY_LOOPBACK, Router::new()));
+    let first_poll = serving.as_mut().now_or_never();
+    assert!(first_poll.is_none());
+    raise(libc::SIGTERM);
+    let served = within(serving)
+        .await
+        .expect("a recovered failure does not fail an operator's stop");
+    assert_eq!(served, ShutdownTrigger::Signal(OsSignal::Terminate));
+
+    let app = recovered_application().await;
+    let mut serving =
+        pin!(app.serve_until_shutdown_signal_with_report(ANY_LOOPBACK, Router::new()));
+    let first_poll = serving.as_mut().now_or_never();
+    assert!(first_poll.is_none());
+    raise(libc::SIGINT);
+    let SignalShutdown { trigger, report } = within(serving).await.expect("the application joins");
+    assert_eq!(trigger, ShutdownTrigger::Signal(OsSignal::Interrupt));
+    assert_eq!(
+        report.standing(),
+        ShutdownStanding::RecoveredSupervisionFailuresOnly
+    );
+}
+
+#[cfg(feature = "axum")]
+#[bombay::test]
 async fn a_requested_stop_ends_signal_aware_serving() {
     let _signals = ProcessSignals::take().await;
     let (witness, retired) = counted_witness();
-    let served = within(App::new().actor(witness).serve_until_shutdown_signal(
-        ANY_LOOPBACK,
-        |app| {
-            app.stop_handle().stop();
-            Router::new()
-        },
-    ))
-    .await
-    .expect("the application retires clean");
+    let mut app = App::begin().open().await.expect("the application opens");
+    app.actor(witness).await.expect("the witness starts");
+    let app = app.ready().await.expect("the application is ready");
+    app.stop_handle().stop();
+    let served = within(app.serve_until_shutdown_signal(ANY_LOOPBACK, Router::new()))
+        .await
+        .expect("the application retires clean");
     assert_eq!(served, ShutdownTrigger::ApplicationStopped);
     assert_eq!(retired.load(Ordering::SeqCst), 1);
 }
@@ -376,33 +709,33 @@ async fn a_signal_drains_the_request_in_flight() {
     let release = Arc::new(Notify::new());
     let (handler_entered, handler_release) = (Arc::clone(&entered), Arc::clone(&release));
     let (address_known, address) = tokio::sync::oneshot::channel();
-    let serving = App::new()
-        .actor(witness)
-        .serve_local_ipc_until_shutdown_signal(
-            LocalIpcEndpoint::LoopbackV4Only {
-                port: 0,
-                policy: LoopbackIpcPolicy::default(),
-            },
-            move |app, bound| {
-                let BoundLocalIpcAddr::LoopbackV4(bound) = bound.clone() else {
-                    panic!("a loopback endpoint binds a loopback address");
-                };
-                address_known.send(bound).expect("the client still waits");
-                let witness: ActorRef<Witness> = app.actor();
-                Router::new().route(
-                    "/retired",
-                    routing::get(move || async move {
-                        handler_entered.notify_one();
-                        handler_release.notified().await;
-                        witness
-                            .retired()
-                            .await
-                            .expect("the actor still runs")
-                            .to_string()
-                    }),
-                )
-            },
-        );
+    let mut app = App::begin().open().await.expect("the application opens");
+    let witness = app.actor(witness).await.expect("the witness starts");
+    let app = app.ready().await.expect("the application is ready");
+    let serving = app.serve_local_ipc_until_shutdown_signal(
+        LocalIpcEndpoint::LoopbackV4Only {
+            port: 0,
+            policy: LoopbackIpcPolicy::default(),
+        },
+        move |bound| {
+            let BoundLocalIpcAddr::LoopbackV4(bound) = bound.clone() else {
+                panic!("a loopback endpoint binds a loopback address");
+            };
+            address_known.send(bound).expect("the client still waits");
+            Router::new().route(
+                "/retired",
+                routing::get(move || async move {
+                    handler_entered.notify_one();
+                    handler_release.notified().await;
+                    witness
+                        .retired()
+                        .await
+                        .expect("the actor still runs")
+                        .to_string()
+                }),
+            )
+        },
+    );
     let client = async {
         let mut stream = TcpStream::connect(address.await.expect("the server binds"))
             .await
@@ -444,29 +777,29 @@ async fn an_unclean_shutdown_after_a_signal_keeps_the_signal() {
     let release = Arc::new(Notify::new());
     let (handler_entered, handler_release) = (Arc::clone(&entered), Arc::clone(&release));
     let (address_known, address) = tokio::sync::oneshot::channel();
-    let serving = App::new()
-        .actor(witness)
-        .serve_local_ipc_until_shutdown_signal(
-            LocalIpcEndpoint::LoopbackV4Only {
-                port: 0,
-                policy: LoopbackIpcPolicy::default(),
-            },
-            move |app, bound| {
-                let BoundLocalIpcAddr::LoopbackV4(bound) = bound.clone() else {
-                    panic!("a loopback endpoint binds a loopback address");
-                };
-                address_known.send(bound).expect("the client still waits");
-                let witness: ActorRef<Witness> = app.actor();
-                Router::new().route(
-                    "/fault",
-                    routing::get(move || async move {
-                        handler_entered.notify_one();
-                        handler_release.notified().await;
-                        witness.fault().await.map_or("faulted", |_| "answered")
-                    }),
-                )
-            },
-        );
+    let mut app = App::begin().open().await.expect("the application opens");
+    let witness = app.actor(witness).await.expect("the witness starts");
+    let app = app.ready().await.expect("the application is ready");
+    let serving = app.serve_local_ipc_until_shutdown_signal(
+        LocalIpcEndpoint::LoopbackV4Only {
+            port: 0,
+            policy: LoopbackIpcPolicy::default(),
+        },
+        move |bound| {
+            let BoundLocalIpcAddr::LoopbackV4(bound) = bound.clone() else {
+                panic!("a loopback endpoint binds a loopback address");
+            };
+            address_known.send(bound).expect("the client still waits");
+            Router::new().route(
+                "/fault",
+                routing::get(move || async move {
+                    handler_entered.notify_one();
+                    handler_release.notified().await;
+                    witness.fault().await.map_or("faulted", |_| "answered")
+                }),
+            )
+        },
+    );
     let client = async {
         let mut stream = TcpStream::connect(address.await.expect("the server binds"))
             .await
@@ -514,52 +847,67 @@ async fn client_ingress_retires_on_a_signal_and_refuses_a_peer_layout() {
         SimulatedMeshIdentity::new(node(aid), deployment.clone(), network, 0x5eed)
     };
     let upstream = within(
-        App::new()
+        App::begin()
             .test_identity(identity(
                 "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-                Network::router(
-                    endpoints(&Holder::Recipient, vec![mesh.clone()]),
-                    None,
-                    deployment_roots(),
-                ),
+                Network::router(endpoints(vec![mesh.clone()])),
             ))
-            .start(),
+            .open(),
     )
     .await
     .expect("the upstream router starts");
+    let upstream = within(upstream.ready())
+        .await
+        .expect("the upstream router starts");
     let caller = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
     let (witness, retired) = counted_witness();
-    let served = Box::pin(within(
-        App::new()
+    let mut edge = within(
+        App::begin()
             .test_identity(identity(
                 caller,
-                Network::client(
-                    endpoints(&Holder::Caller, vec![mesh.clone()]),
-                    deployment_roots(),
-                ),
+                Network::client(endpoints(vec![mesh.clone()])),
             ))
-            .actor(witness)
-            .serve_client_ingress_until_shutdown_signal(ANY_LOOPBACK, |_app| {
-                raise(libc::SIGTERM);
-                Router::new()
-            }),
-    ))
+            .open(),
+    )
     .await
-    .expect("the edge gateway retires clean");
+    .expect("the edge gateway opens");
+    within(edge.actor(witness))
+        .await
+        .expect("the witness starts");
+    let edge = within(edge.ready())
+        .await
+        .expect("the edge gateway is ready");
+    let [ingress] = reserve_localhost_addresses::<1>();
+    let ingress: SocketAddr = ingress
+        .replace("localhost", "127.0.0.1")
+        .parse()
+        .expect("a reserved loopback address");
+    let serving = edge.serve_client_ingress_until_shutdown_signal(ingress, Router::new());
+    let signalling = async {
+        while TcpStream::connect(ingress).await.is_err() {
+            tokio::task::yield_now().await;
+        }
+        raise(libc::SIGTERM);
+    };
+    let (served, ()) = Box::pin(within(async { tokio::join!(serving, signalling) })).await;
+    let served = served.expect("the edge gateway retires clean");
     assert_eq!(served, ShutdownTrigger::Signal(OsSignal::Terminate));
     assert_eq!(retired.load(Ordering::SeqCst), 1);
 
-    let refused = App::new()
+    let peer = App::begin()
         .test_identity(identity(
             caller,
-            Network::peer(
-                None,
-                Some(endpoints(&Holder::Caller, vec![mesh])),
-                deployment_roots(),
-            ),
+            Network::peer(None, Some(endpoints(vec![mesh]))),
         ))
-        .serve_client_ingress_until_shutdown_signal(ANY_LOOPBACK, |_app| Router::new())
+        .open()
+        .await
+        .expect("the peer opens");
+    let refused = peer
+        .ready()
+        .await
+        .expect("the peer is ready")
+        .serve_client_ingress_until_shutdown_signal(ANY_LOOPBACK, Router::new())
         .await;
     assert!(matches!(
         refused,

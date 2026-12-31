@@ -22,7 +22,7 @@ error: unknown operation permission; expected `"send"`, `"stop"`, or `"administe
 30 |     #[bombay(permission = "delete")]
    |                           ^^^^^^^^
 
-error: unknown `#[bombay(...)]` attribute; expected `permission = "send" | "stop" | "administer"`, `read_only`, or `mutating`
+error: unknown `#[bombay(...)]` attribute; expected `permission = "send" | "stop" | "administer"`, `read_only`, `mutating`, `priority = "high" | "normal"`, `batch`, `flow_key = path`, `unstash_all`, or `bypass_stash`
   --> tests/compile/fail/remote_permission_misuse.rs:39:14
    |
 39 |     #[bombay(role = "admin")]
@@ -40,19 +40,19 @@ error: `#[bombay(permission = ...)]` requires `#[bombay::actor(remote)]`
 58 |     #[bombay(permission = "stop")]
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: `#[bombay(...)]` applies only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl
+error: `#[bombay(...)]` applies only to `&self` or `&mut self` methods of a method actor
   --> tests/compile/fail/remote_permission_misuse.rs:67:5
    |
 67 |     #[bombay(permission = "stop")]
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: `#[bombay(...)]` applies only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl
+error: `#[bombay(...)]` applies only to `&self` or `&mut self` methods of a method actor
   --> tests/compile/fail/remote_permission_misuse.rs:80:5
    |
 80 |     #[bombay(permission = "stop")]
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: `#[bombay(...)]` attributes apply only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl
+error: `#[bombay(...)]` attributes apply only to `&self` or `&mut self` methods of a method actor
   --> tests/compile/fail/remote_permission_misuse.rs:93:5
    |
 93 |     #[bombay(permission = "stop")]

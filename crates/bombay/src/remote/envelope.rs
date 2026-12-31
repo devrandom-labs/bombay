@@ -14,7 +14,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use super::binary_envelope::{
-    self, BinaryWireError, DecodedBinaryRequest, WireEncoding, is_binary_frame,
+    self, BinaryWireError, DecodedBinaryRequest, WireEncoding, decode_cbor_value,
+    encode_binary_request_preencoded, encode_cbor_value, is_binary_frame,
 };
 
 use crate::domain::wire::json;
@@ -404,20 +405,6 @@ pub(crate) fn encode_request_with_directive(
     })?)
 }
 
-pub(crate) fn encode_request_with_encoding(
-    binding: &RequestBinding,
-    directive: QueryWireDirective,
-    arguments: &impl Serialize,
-    encoding: WireEncoding,
-) -> Result<Vec<u8>, EnvelopeError> {
-    match encoding {
-        WireEncoding::Json => encode_request_with_directive(binding, directive, arguments),
-        WireEncoding::Binary => {
-            binary_envelope::encode_binary_request(binding, directive, arguments)
-        }
-    }
-}
-
 /// Encode one call's binding and arguments with the default command directive.
 pub(crate) fn encode_request(
     binding: &RequestBinding,
@@ -530,7 +517,7 @@ pub(crate) fn encode_committed_reply(
     Ok(serde_json::to_vec(&frame)?)
 }
 
-/// Encode one method or outbox reply output as an unframed legacy reply.
+/// Encode one method or job reply output as an unframed legacy reply.
 pub(crate) fn encode_reply<Output: Serialize + ?Sized>(
     binding: &RequestBinding,
     output: &Output,
@@ -578,6 +565,79 @@ pub(crate) fn decode_reply_frame<Output: DeserializeOwned>(
                 epoch: None,
             });
             Ok(DecodedReply::Committed { responder, output })
+        }
+    }
+}
+
+/// One verified method output still in its wire encoding.
+///
+/// The task that verified the reply does not know the output type; the caller decodes it.
+#[derive(Debug)]
+pub(crate) enum EncodedReply {
+    Json(Value),
+    Binary(Bytes),
+}
+
+impl EncodedReply {
+    pub(crate) fn decode<Output: DeserializeOwned>(self) -> Result<Output, EnvelopeError> {
+        match self {
+            Self::Json(output) => Ok(serde_json::from_value(output)?),
+            Self::Binary(output) => decode_cbor_value(&output).map_err(EnvelopeError::Binary),
+        }
+    }
+}
+
+/// Decode a verified reply frame bound to `expected`, leaving its output encoded.
+pub(crate) fn decode_reply_encoded(
+    protected: &[u8],
+    expected: &RequestBinding,
+) -> Result<DecodedReply<EncodedReply>, EnvelopeError> {
+    if is_binary_frame(protected) {
+        return binary_envelope::decode_binary_reply_encoded(protected, expected);
+    }
+    Ok(match decode_reply_frame::<Value>(protected, expected)? {
+        DecodedReply::Accepted { responder } => DecodedReply::Accepted { responder },
+        DecodedReply::Overloaded { responder } => DecodedReply::Overloaded { responder },
+        DecodedReply::Committed { responder, output } => DecodedReply::Committed {
+            responder,
+            output: EncodedReply::Json(output),
+        },
+    })
+}
+
+/// The arguments of one call in their wire encoding.
+///
+/// The caller encodes them, so that the task that sends the call needs no argument type.
+#[derive(Debug)]
+pub(crate) enum EncodedArguments {
+    Json(Value),
+    Binary(Bytes),
+}
+
+impl EncodedArguments {
+    pub(crate) fn encode(
+        arguments: &impl Serialize,
+        encoding: WireEncoding,
+    ) -> Result<Self, EnvelopeError> {
+        match encoding {
+            WireEncoding::Json => Ok(Self::Json(serde_json::to_value(arguments)?)),
+            WireEncoding::Binary => encode_cbor_value(arguments)
+                .map(Self::Binary)
+                .map_err(EnvelopeError::Binary),
+        }
+    }
+
+    /// The bytes a provider protects for this call.
+    pub(crate) fn request(
+        &self,
+        binding: &RequestBinding,
+        directive: QueryWireDirective,
+    ) -> Result<Vec<u8>, EnvelopeError> {
+        match self {
+            Self::Json(arguments) => encode_request_with_directive(binding, directive, arguments),
+            Self::Binary(arguments) => {
+                encode_binary_request_preencoded(binding, directive, arguments)
+            }
         }
     }
 }

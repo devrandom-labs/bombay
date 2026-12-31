@@ -15,7 +15,6 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "durable")]
 use std::path::PathBuf;
 
-use super::super::network_support::certificates::directory as certs_directory;
 use super::super::zenoh_runner::{ChildGuard, allocate_unique_localhost_addr};
 use super::artifact::DEFAULT_CAMPAIGN_SEED;
 use super::durable_evidence::DurableEvidence;
@@ -35,8 +34,8 @@ use super::law::{
     RouterRerender, TimelineEvent, TimelineEventKind,
 };
 use super::live_peer::{
-    CallBudget, CampaignLine, CampaignPeerReady, CampaignRole, ENV_ADDR, ENV_CERTS, ENV_ROLE,
-    HostLaunch, HostObservedRefusal, LINE_PREFIX, LiveCall, LiveCallerCommand, LiveHostCommand,
+    CallBudget, CampaignLine, CampaignPeerReady, CampaignRole, ENV_ADDR, ENV_ROLE, HostLaunch,
+    HostObservedRefusal, LINE_PREFIX, LiveCall, LiveCallerCommand, LiveHostCommand,
     LiveRouterCommand, RouterAwait, SaturateMode, host_routes,
 };
 #[cfg(feature = "durable")]
@@ -144,7 +143,6 @@ fn spawn_child(role: &CampaignRole, addr: &str, label: String) -> ChildGuard {
             serde_json::to_string(role).expect("serialize CampaignRole"),
         ),
         (ENV_ADDR, addr.to_owned()),
-        (ENV_CERTS, certs_directory().display().to_string()),
     ]);
     ChildGuard::spawn_test(label, CHILD_TEST_NAME, &envs)
 }

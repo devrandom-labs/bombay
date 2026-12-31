@@ -7,18 +7,21 @@ use mnesis::Version;
 use mnesis_store::StreamKey;
 
 use crate::entity::EntityId;
-use crate::ports::outbox::OwnedDeliveryToken;
-use crate::ports::reminder::OwnedReminderToken;
 
 use super::family_port::FamilyHandle;
+use super::job::receipt::JobReceiptKey;
 use super::mnesis_port::IdOf;
 use super::{DurableRequest, Hosted, HostingEpoch, OrdinaryCommandId, Resolution, VersionedState};
 
-pub use commands::{Handled, OutboxDelivery, Recorded};
+pub use commands::{Handled, Recorded};
 pub use error::{EntityError, Uncertainty};
+pub use forward::{RoutedAggregate, RoutedCommand};
+
+pub(crate) use forward::{list_aggregate_command, wire_family};
 
 mod commands;
 mod error;
+mod forward;
 
 /// [`EntityRef`] and [`Entities`](super::Entities) access that runs commands and
 /// controls the Entity's lifecycle. The default.
@@ -34,7 +37,8 @@ pub struct ReadOnly;
 ///
 /// Every call runs inside the Entity's single-writer actor: commands to one
 /// ID are serialized, commands to different IDs run concurrently. Obtain it
-/// from [`RunningApp::entity`](crate::RunningApp::entity).
+/// from [`Entities::get`](super::Entities::get) after registering the family on
+/// [`OpenApp::entity`](crate::OpenApp::entity).
 ///
 /// `Access` is [`ReadWrite`] or [`ReadOnly`]. [`read_only`](Self::read_only)
 /// gives up command and lifecycle authority; nothing gives it back.
@@ -53,8 +57,7 @@ pub type ReadOnlyEntityRef<A> = EntityRef<A, ReadOnly>;
 /// The identity under which a call submits its write.
 pub(crate) enum SubmittedIdentity {
     Ordinary(OrdinaryCommandId),
-    OutboxDelivery(Box<OwnedDeliveryToken>),
-    ReminderDelivery(Box<OwnedReminderToken>),
+    JobDelivery(JobReceiptKey),
     SagaReaction {
         origin_stream: StreamKey,
         origin_version: Version,

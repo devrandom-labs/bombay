@@ -7,6 +7,7 @@
 
 mod network_support;
 
+use core::fmt;
 use core::future::{Future, ready};
 use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -37,7 +38,7 @@ use bombay::{
     MailboxCapacity, RegisteredActor, RetirementAssessment, RunningApp, StartupError, StopHandle,
     TrySendError,
 };
-use network_support::certificates::{Holder, deployment_roots, endpoints};
+use network_support::network::endpoints;
 use network_support::network::reserve_listener;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
@@ -73,27 +74,21 @@ fn reserve_address() -> String {
     format!("localhost:{port}")
 }
 
-async fn start_router_with_retry(
-    address: &str,
-) -> RunningApp<(), (), bombay::remote::ConfiguredIdentity<SimulatedMeshIdentity>> {
+async fn start_router_with_retry(address: &str) -> RunningApp {
     let mut attempt = 0_u8;
     loop {
-        let network = Network::router(
-            endpoints(&Holder::Router, vec![address.to_owned()]),
-            None,
-            deployment_roots(),
-        );
-        match App::new()
+        let network = Network::router(endpoints(vec![address.to_owned()]));
+        match App::begin()
             .test_identity(SimulatedMeshIdentity::new(
                 aid(ROUTER),
                 deployment(),
                 network,
                 SECRET,
             ))
-            .start()
+            .open()
             .await
         {
-            Ok(app) => return app,
+            Ok(app) => return app.ready().await.expect("an open router is ready"),
             Err(error) => {
                 attempt = attempt.saturating_add(1);
                 assert!(
@@ -139,10 +134,7 @@ impl TwinCounter {
     }
 }
 
-async fn await_counter_ready(
-    counter: &bombay::remote::RemoteRef<Counter, SimulatedMeshIdentity>,
-    expected: u64,
-) {
+async fn await_counter_ready(counter: &bombay::remote::RemoteRef<Counter>, expected: u64) {
     timeout(BOUND, async {
         loop {
             match counter.value().await {
@@ -170,47 +162,35 @@ async fn await_counter_ready(
 //      stale-cached RemoteRef and resetting state to 0.
 // ---------------------------------------------------------------------------
 
-async fn start_counter_client_host(
-    node: &str,
-    router_addr: &str,
-) -> RunningApp<
-    (bombay::remote::Exposed<Counter>, ()),
-    (),
-    bombay::remote::ConfiguredIdentity<SimulatedMeshIdentity>,
-> {
-    App::new()
+async fn start_counter_client_host(node: &str, router_addr: &str) -> RunningApp {
+    let mut app = App::begin()
         .test_identity(SimulatedMeshIdentity::new(
             aid(node),
             deployment(),
-            Network::client(
-                endpoints(&Holder::Recipient, vec![router_addr.to_owned()]),
-                deployment_roots(),
-            ),
+            Network::client(endpoints(vec![router_addr.to_owned()])),
             SECRET,
         ))
-        .actor(Counter::default().expose())
-        .start()
+        .open()
         .await
-        .expect("counter host starts")
+        .expect("counter host starts");
+    app.actor(Counter::default().expose())
+        .await
+        .expect("counter host starts");
+    app.ready().await.expect("counter host starts")
 }
 
-async fn start_caller_client(
-    node: &str,
-    router_addr: &str,
-) -> RunningApp<(), (), bombay::remote::ConfiguredIdentity<SimulatedMeshIdentity>> {
-    App::new()
+async fn start_caller_client(node: &str, router_addr: &str) -> RunningApp {
+    let app = App::begin()
         .test_identity(SimulatedMeshIdentity::new(
             aid(node),
             deployment(),
-            Network::client(
-                endpoints(&Holder::Caller, vec![router_addr.to_owned()]),
-                deployment_roots(),
-            ),
+            Network::client(endpoints(vec![router_addr.to_owned()])),
             SECRET,
         ))
-        .start()
+        .open()
         .await
-        .expect("caller starts")
+        .expect("caller starts");
+    app.ready().await.expect("caller starts")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -383,9 +363,7 @@ impl MeshIdentity for PrincipalStopIdentity {
     }
 }
 
-async fn await_sibling_ready(
-    sibling: &bombay::remote::RemoteRef<SiblingCounter, SimulatedMeshIdentity>,
-) {
+async fn await_sibling_ready(sibling: &bombay::remote::RemoteRef<SiblingCounter>) {
     timeout(BOUND, async {
         loop {
             match sibling.value().await {
@@ -407,9 +385,7 @@ async fn await_sibling_ready(
     .expect("sibling route ready");
 }
 
-async fn await_managed_ready(
-    managed: &bombay::remote::RemoteRef<ManagedCounter, SimulatedMeshIdentity>,
-) {
+async fn await_managed_ready(managed: &bombay::remote::RemoteRef<ManagedCounter>) {
     timeout(BOUND, async {
         loop {
             match managed.value().await {
@@ -439,30 +415,32 @@ async fn r11_public_macro_stop_permission_gate_and_sibling_isolation() {
 
         let stop_slot = Arc::new(OnceLock::new());
         let admin_principal: PrincipalAid = ADMIN_CALLER.parse().expect("valid admin AID");
-        let host = App::new()
+        let mut host = App::begin()
             .test_identity(PrincipalStopIdentity {
                 inner: SimulatedMeshIdentity::new(
                     aid(HOST_A),
                     deployment(),
-                    Network::client(
-                        endpoints(&Holder::Recipient, vec![router_addr.clone()]),
-                        deployment_roots(),
-                    ),
+                    Network::client(endpoints(vec![router_addr.clone()])),
                     SECRET,
                 ),
                 stop_principals: BTreeSet::from([admin_principal]),
             })
-            .actor(
-                ManagedCounter {
-                    value: 0,
-                    stop_slot: Arc::clone(&stop_slot),
-                }
-                .expose(),
-            )
-            .actor(SiblingCounter::default().expose())
-            .start()
+            .open()
             .await
             .expect("host starts");
+        host.actor(
+            ManagedCounter {
+                value: 0,
+                stop_slot: Arc::clone(&stop_slot),
+            }
+            .expose(),
+        )
+        .await
+        .expect("host starts");
+        host.actor(SiblingCounter::default().expose())
+            .await
+            .expect("host starts");
+        let host = host.ready().await.expect("host starts");
         stop_slot
             .set(host.stop_handle())
             .expect("stop handle set once");
@@ -586,11 +564,11 @@ impl RegisteredActor for HostedInitTracked {
     }
 }
 
-struct InitTrackedClient<Id: MeshIdentity> {
-    caller: RemoteCaller<Id>,
+struct InitTrackedClient {
+    caller: RemoteCaller,
 }
 
-impl<Id: MeshIdentity> Clone for InitTrackedClient<Id> {
+impl Clone for InitTrackedClient {
     fn clone(&self) -> Self {
         Self {
             caller: self.caller.clone(),
@@ -598,25 +576,40 @@ impl<Id: MeshIdentity> Clone for InitTrackedClient<Id> {
     }
 }
 
-impl<Id: MeshIdentity> From<RemoteCaller<Id>> for InitTrackedClient<Id> {
-    fn from(caller: RemoteCaller<Id>) -> Self {
+impl From<RemoteCaller> for InitTrackedClient {
+    fn from(caller: RemoteCaller) -> Self {
         Self { caller }
     }
 }
 
-impl<Id: MeshIdentity> InitTrackedClient<Id> {
-    async fn increment(&self, by: u64) -> Result<u64, RemoteCallError<Id::Error>> {
+impl AsRef<RemoteCaller> for InitTrackedClient {
+    fn as_ref(&self) -> &RemoteCaller {
+        &self.caller
+    }
+}
+
+impl fmt::Debug for InitTrackedClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InitTrackedClient")
+            .field("caller", &self.caller)
+            .finish()
+    }
+}
+
+impl InitTrackedClient {
+    async fn increment(&self, by: u64) -> Result<u64, RemoteCallError> {
         self.caller.call("increment", (by,)).await
     }
 
-    async fn value(&self) -> Result<u64, RemoteCallError<Id::Error>> {
+    async fn value(&self) -> Result<u64, RemoteCallError> {
         self.caller.call("value", ()).await
     }
 }
 
 impl RemoteProtocol for HostedInitTracked {
     const PROTOCOL: &'static str = "InitTracked";
-    type RemoteClient<Id: MeshIdentity> = InitTrackedClient<Id>;
+    type RemoteClient = InitTrackedClient;
 
     fn operation_permission(method: &str) -> Option<OperationPermission> {
         match method {
@@ -635,7 +628,7 @@ impl RemoteActor for HostedInitTracked {
             "increment" => {
                 let (by,): (u64,) = call.arguments().map_err(DispatchError::Arguments)?;
                 let (reply_tx, reply_rx) = oneshot::channel();
-                ActorRef::local(actor)
+                calls::local(actor)
                     .send(TrackedCall::Increment {
                         by,
                         reply: reply_tx,
@@ -648,7 +641,7 @@ impl RemoteActor for HostedInitTracked {
             }
             "value" => {
                 let (reply_tx, reply_rx) = oneshot::channel();
-                ActorRef::local(actor)
+                calls::local(actor)
                     .send(TrackedCall::Value { reply: reply_tx })
                     .await?;
                 let out = reply_rx
@@ -668,39 +661,37 @@ async fn r18_router_reconnect_preserves_single_actor_initialization() {
         let router_one = start_router_with_retry(&router_addr).await;
 
         let init_count = Arc::new(AtomicUsize::new(0));
-        let host = App::new()
+        let mut host = App::begin()
             .test_identity(SimulatedMeshIdentity::new(
                 aid(HOST_B),
                 deployment(),
-                Network::client(
-                    endpoints(&Holder::Recipient, vec![router_addr.clone()]),
-                    deployment_roots(),
-                ),
+                Network::client(endpoints(vec![router_addr.clone()])),
                 SECRET,
             ))
-            .actor(
-                HostedInitTracked(InitTrackedBehavior {
-                    value: 0,
-                    init_count: Arc::clone(&init_count),
-                })
-                .expose(),
-            )
-            .start()
+            .open()
             .await
             .expect("host starts");
-        let caller = App::new()
+        host.actor(
+            HostedInitTracked(InitTrackedBehavior {
+                value: 0,
+                init_count: Arc::clone(&init_count),
+            })
+            .expose(),
+        )
+        .await
+        .expect("host starts");
+        let host = host.ready().await.expect("host starts");
+        let caller = App::begin()
             .test_identity(SimulatedMeshIdentity::new(
                 aid(CALLER),
                 deployment(),
-                Network::client(
-                    endpoints(&Holder::Caller, vec![router_addr.clone()]),
-                    deployment_roots(),
-                ),
+                Network::client(endpoints(vec![router_addr.clone()])),
                 SECRET,
             ))
-            .start()
+            .open()
             .await
             .expect("caller starts");
+        let caller = caller.ready().await.expect("caller starts");
 
         let tracked = caller.remote::<HostedInitTracked>(aid(HOST_B));
         timeout(BOUND, async {
@@ -950,34 +941,30 @@ impl MeshIdentity for ForgingSpooferIdentity {
     }
 }
 
-async fn r16_assert_gated_init_rollback(
-    router_addr: &str,
-    caller: &RunningApp<(), (), bombay::remote::ConfiguredIdentity<SimulatedMeshIdentity>>,
-) {
+async fn r16_assert_gated_init_rollback(router_addr: &str, caller: &RunningApp) {
     let (entered_tx, entered_rx) = std_mpsc::sync_channel(1);
     let (release_tx, release_rx) = std_mpsc::sync_channel(1);
-    let host_net = Network::client(
-        endpoints(&Holder::Recipient, vec![router_addr.to_owned()]),
-        deployment_roots(),
-    );
+    let host_net = Network::client(endpoints(vec![router_addr.to_owned()]));
     let start_task = tokio::spawn(async move {
-        App::new()
+        let mut app = App::begin()
             .test_identity(SimulatedMeshIdentity::new(
                 aid(HOST_A),
                 deployment(),
                 host_net,
                 SECRET,
             ))
-            .actor(Counter::default().expose())
-            .actor(
-                GatedFailingInitActor {
-                    entered: Some(entered_tx),
-                    release: Some(release_rx),
-                }
-                .stop_on_shutdown(),
-            )
-            .start()
-            .await
+            .open()
+            .await?;
+        app.actor(Counter::default().expose()).await?;
+        app.actor(
+            GatedFailingInitActor {
+                entered: Some(entered_tx),
+                release: Some(release_rx),
+            }
+            .stop_on_shutdown(),
+        )
+        .await?;
+        app.ready().await
     });
 
     tokio::task::spawn_blocking(move || {
@@ -991,7 +978,7 @@ async fn r16_assert_gated_init_rollback(
     let gated_ref = caller
         .remote::<Counter>(aid(HOST_A))
         .with_timeout(SHORT_TIMEOUT);
-    // DISC-02: discovery must NOT be advertised until local actors.start() commits.
+    // DISC-02: discovery must NOT be advertised until OpenApp::ready commits.
     for _ in 0..3 {
         let outcome = gated_ref.value().await;
         assert!(
@@ -1030,27 +1017,24 @@ async fn r16_assert_gated_init_rollback(
     );
 }
 
-async fn r16_assert_duplicate_protocol_and_spoofer(
-    router_addr: &str,
-    caller: &RunningApp<(), (), bombay::remote::ConfiguredIdentity<SimulatedMeshIdentity>>,
-) {
+async fn r16_assert_duplicate_protocol_and_spoofer(router_addr: &str, caller: &RunningApp) {
     let dup_addr = reserve_address();
-    let dup_net = Network::peer(
-        Some(endpoints(&Holder::Recipient, vec![dup_addr])),
-        None,
-        deployment_roots(),
-    );
-    let dup_err = App::new()
+    let dup_net = Network::peer(Some(endpoints(vec![dup_addr])), None);
+    let mut duplicated = App::begin()
         .test_identity(SimulatedMeshIdentity::new(
             aid(HOST_A),
             deployment(),
             dup_net,
             SECRET,
         ))
+        .open()
+        .await
+        .expect("the session opens");
+    duplicated
         .actor(Counter::default().expose())
-        .actor(TwinCounter::default().expose())
-        .start()
-        .await;
+        .await
+        .expect("the first exposure starts");
+    let dup_err = duplicated.actor(TwinCounter::default().expose()).await;
     let Err(StartupError::DuplicateProtocol {
         protocol, started, ..
     }) = dup_err
@@ -1058,30 +1042,34 @@ async fn r16_assert_duplicate_protocol_and_spoofer(
         panic!("expected DuplicateProtocol, got {dup_err:?}");
     };
     assert_eq!(protocol, "Counter");
-    assert!(started.actors().is_empty());
+    let [first_retired] = started.actors() else {
+        panic!("only the first exposure had started, got {started:?}");
+    };
+    assert_eq!(first_retired.actor(), core::any::type_name::<Counter>());
 
-    let spoofer = App::new()
+    let mut spoofer = App::begin()
         .test_identity(ForgingSpooferIdentity {
             honest_discovery: SimulatedMeshIdentity::new(
                 aid(HOST_B),
                 deployment(),
-                Network::peer(None, None, deployment_roots()),
+                Network::peer(None, None),
                 SECRET,
             ),
             forged_signer: SimulatedMeshIdentity::new(
                 aid(HOST_B),
                 deployment(),
-                Network::client(
-                    endpoints(&Holder::Recipient, vec![router_addr.to_owned()]),
-                    deployment_roots(),
-                ),
+                Network::client(endpoints(vec![router_addr.to_owned()])),
                 SECRET ^ 1,
             ),
         })
-        .actor(Counter::default().expose())
-        .start()
+        .open()
         .await
         .expect("spoofer app starts");
+    spoofer
+        .actor(Counter::default().expose())
+        .await
+        .expect("spoofer app starts");
+    let spoofer = spoofer.ready().await.expect("spoofer app starts");
 
     let spoofed_ref = caller
         .remote::<Counter>(aid(HOST_B))
@@ -1312,11 +1300,11 @@ impl Drop for C04RoundGuard {
     }
 }
 
-struct C04Client<Id: MeshIdentity> {
-    caller: RemoteCaller<Id>,
+struct C04Client {
+    caller: RemoteCaller,
 }
 
-impl<Id: MeshIdentity> Clone for C04Client<Id> {
+impl Clone for C04Client {
     fn clone(&self) -> Self {
         Self {
             caller: self.caller.clone(),
@@ -1324,30 +1312,40 @@ impl<Id: MeshIdentity> Clone for C04Client<Id> {
     }
 }
 
-impl<Id: MeshIdentity> From<RemoteCaller<Id>> for C04Client<Id> {
-    fn from(caller: RemoteCaller<Id>) -> Self {
+impl From<RemoteCaller> for C04Client {
+    fn from(caller: RemoteCaller) -> Self {
         Self { caller }
     }
 }
 
-impl<Id: MeshIdentity> C04Client<Id> {
-    async fn hold(
-        &self,
-        round_id: u64,
-        call_id: u64,
-        amount: u64,
-    ) -> Result<u64, RemoteCallError<Id::Error>> {
+impl AsRef<RemoteCaller> for C04Client {
+    fn as_ref(&self) -> &RemoteCaller {
+        &self.caller
+    }
+}
+
+impl fmt::Debug for C04Client {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("C04Client")
+            .field("caller", &self.caller)
+            .finish()
+    }
+}
+
+impl C04Client {
+    async fn hold(&self, round_id: u64, call_id: u64, amount: u64) -> Result<u64, RemoteCallError> {
         self.caller.call("hold", (round_id, call_id, amount)).await
     }
 
-    async fn value(&self) -> Result<u64, RemoteCallError<Id::Error>> {
+    async fn value(&self) -> Result<u64, RemoteCallError> {
         self.caller.call("value", ()).await
     }
 }
 
 impl RemoteProtocol for C04HostedGated {
     const PROTOCOL: &'static str = "C04HostedGated";
-    type RemoteClient<Id: MeshIdentity> = C04Client<Id>;
+    type RemoteClient = C04Client;
 
     fn operation_permission(method: &str) -> Option<OperationPermission> {
         match method {
@@ -1373,7 +1371,7 @@ impl RemoteActor for C04HostedGated {
                 let mut reply_rx = progress.register_reply(call_id);
                 let (unread_tx, unread_rx) = oneshot::channel();
                 progress.record_dispatched();
-                if let Err(local_err) = ActorRef::local(actor)
+                if let Err(local_err) = calls::local(actor)
                     .send(C04Call::Hold {
                         call_id,
                         amount,
@@ -1412,7 +1410,7 @@ impl RemoteActor for C04HostedGated {
             }
             "value" => {
                 let (reply_tx, reply_rx) = oneshot::channel();
-                ActorRef::local(actor)
+                calls::local(actor)
                     .send(C04Call::Value { reply: reply_tx })
                     .await?;
                 let value = reply_rx
@@ -1425,9 +1423,7 @@ impl RemoteActor for C04HostedGated {
     }
 }
 
-async fn await_c04_ready(
-    client: &bombay::remote::RemoteRef<C04HostedGated, SimulatedMeshIdentity>,
-) {
+async fn await_c04_ready(client: &bombay::remote::RemoteRef<C04HostedGated>) {
     timeout(BOUND, async {
         loop {
             match client.value().await {
@@ -1451,16 +1447,13 @@ async fn await_c04_ready(
 
 async fn c04_verify_gen2_isolation(
     router_addr: &str,
-    caller: &RunningApp<(), (), bombay::remote::ConfiguredIdentity<SimulatedMeshIdentity>>,
-    stale_gen1_cached: &bombay::remote::RemoteRef<C04HostedGated, SimulatedMeshIdentity>,
+    caller: &RunningApp,
+    stale_gen1_cached: &bombay::remote::RemoteRef<C04HostedGated>,
 ) {
-    let gen2_builder = App::new().test_identity(SimulatedMeshIdentity::new(
+    let gen2_builder = App::begin().test_identity(SimulatedMeshIdentity::new(
         aid(HOST_A),
         deployment(),
-        Network::client(
-            endpoints(&Holder::Recipient, vec![router_addr.to_owned()]),
-            deployment_roots(),
-        ),
+        Network::client(endpoints(vec![router_addr.to_owned()])),
         SECRET,
     ));
     let gen2_gate = gen2_builder
@@ -1469,7 +1462,8 @@ async fn c04_verify_gen2_isolation(
     let gen2_replies = gen2_builder
         .external::<C04ReplyProtocol>()
         .expect("gen-2 replies");
-    let host_gen2 = gen2_builder
+    let mut host_gen2 = gen2_builder.open().await.expect("gen-2 host starts");
+    host_gen2
         .actor(
             C04HostedGated(C04GatedCounter {
                 value: 0,
@@ -1479,9 +1473,9 @@ async fn c04_verify_gen2_isolation(
             })
             .expose(),
         )
-        .start()
         .await
         .expect("gen-2 host starts");
+    let host_gen2 = host_gen2.ready().await.expect("gen-2 host starts");
 
     let fresh_gen2 = caller.remote::<C04HostedGated>(aid(HOST_A));
     await_c04_ready(&fresh_gen2).await;
@@ -1503,26 +1497,19 @@ async fn c04_verify_gen2_isolation(
 }
 
 struct C04Gen1Fixture {
-    host: RunningApp<
-        (bombay::remote::Exposed<C04HostedGated>, ()),
-        (),
-        bombay::remote::ConfiguredIdentity<SimulatedMeshIdentity>,
-    >,
+    host: RunningApp,
     gate: bombay::ExternalActor<C04GateProtocol>,
     prefilled: usize,
     reply_router: tokio::task::JoinHandle<()>,
 }
 
 async fn c04_start_gen1_fixture(router_addr: &str, progress: &Arc<C04Progress>) -> C04Gen1Fixture {
-    let host_builder = App::new()
+    let host_builder = App::begin()
         .mailbox_capacity(MailboxCapacity::new(1).expect("positive capacity"))
         .test_identity(SimulatedMeshIdentity::new(
             aid(HOST_A),
             deployment(),
-            Network::client(
-                endpoints(&Holder::Recipient, vec![router_addr.to_owned()]),
-                deployment_roots(),
-            ),
+            Network::client(endpoints(vec![router_addr.to_owned()])),
             SECRET,
         ));
     let gate = host_builder
@@ -1547,19 +1534,19 @@ async fn c04_start_gen1_fixture(router_addr: &str, progress: &Arc<C04Progress>) 
             reply_progress.deliver_reply(envelope.message);
         }
     });
-    let host = host_builder
-        .actor(
-            C04HostedGated(C04GatedCounter {
-                value: 0,
-                gate: gate_recipient,
-                replies: reply_recipient,
-                mode: HoldStopMode::StopAfterFirst,
-            })
-            .expose(),
-        )
-        .start()
-        .await
-        .expect("gen-1 host starts");
+    let mut host = host_builder.open().await.expect("gen-1 host starts");
+    host.actor(
+        C04HostedGated(C04GatedCounter {
+            value: 0,
+            gate: gate_recipient,
+            replies: reply_recipient,
+            mode: HoldStopMode::StopAfterFirst,
+        })
+        .expose(),
+    )
+    .await
+    .expect("gen-1 host starts");
+    let host = host.ready().await.expect("gen-1 host starts");
     C04Gen1Fixture {
         host,
         gate,

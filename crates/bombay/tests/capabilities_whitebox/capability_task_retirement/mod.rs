@@ -370,7 +370,7 @@ async fn activate_worker<W, P, Event, Path>(
         // Selected StartupPlan outputs are already Send. No output static
         // bound or additional Send bound is imposed by this disposal boundary.
         // Original grant is borrowed; conversion may consume only its input.
-        let input = original.grant.resolve(reply);
+        let input = original.grant.resolve(reply, Instant::now());
         match catch_unwind(AssertUnwindSafe(|| Event::inject_at(input))) {
             Ok(event) => original.event = Some(event),
             Err(payload) => original.failures.push(WorkerCapabilityFailure {
@@ -1159,25 +1159,42 @@ async fn actual_parent_retirement_keeps_both_capability_lanes_and_joined_child()
         Ok(outcome) => outcome,
         Err(error) => panic!("unexpected raw root fault {error:?}"),
     };
-    let (mut behavior, residual, additional_failures, disposition) = match outcome {
-        ActorExecutionOutcome::Completed {
-            behavior,
-            residual,
-            additional_failures,
-            completion:
-                Completion::RetirementRequested(LocalRetirementRequest::CapabilityFailed(error)),
-        } => (behavior, residual, additional_failures, Err(error)),
-        ActorExecutionOutcome::Completed {
-            behavior,
-            residual,
-            additional_failures,
-            completion,
-        } => (behavior, residual, additional_failures, Ok(completion)),
-        other => {
-            drop(other);
-            panic!("actual source arbitration returns Stop or the original capability task failure")
-        }
-    };
+    let (mut behavior, residual, additional_failures, retirement_panics, disposition) =
+        match outcome {
+            ActorExecutionOutcome::Completed {
+                behavior,
+                residual,
+                additional_failures,
+                retirement_panics,
+                completion:
+                    Completion::RetirementRequested(LocalRetirementRequest::CapabilityFailed(error)),
+            } => (
+                behavior,
+                residual,
+                additional_failures,
+                retirement_panics,
+                Err(error),
+            ),
+            ActorExecutionOutcome::Completed {
+                behavior,
+                residual,
+                additional_failures,
+                retirement_panics,
+                completion,
+            } => (
+                behavior,
+                residual,
+                additional_failures,
+                retirement_panics,
+                Ok(completion),
+            ),
+            other => {
+                drop(other);
+                panic!(
+                    "actual source arbitration returns Stop or the original capability task failure"
+                )
+            }
+        };
     let LocalResidual::Retired {
         interpretation,
         source,
@@ -1188,7 +1205,12 @@ async fn actual_parent_retirement_keeps_both_capability_lanes_and_joined_child()
         acquired_ingress,
         resources:
             RetirementResources {
-                ingress: Drained { control, user },
+                ingress:
+                    Drained {
+                        control,
+                        high,
+                        normal,
+                    },
                 descendants: ((), (returned_activation, returned_preparation)),
                 descendant_report,
                 mut capability_failures,
@@ -1213,6 +1235,7 @@ async fn actual_parent_retirement_keeps_both_capability_lanes_and_joined_child()
     assert!(terminal_report.is_none());
     assert!(retirement_failures.is_empty());
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     // The source port deliberately arbitrates control and task completion
     // without priority. Preserve its actual primary cause, never predict it.
     match disposition {
@@ -1240,7 +1263,7 @@ async fn actual_parent_retirement_keeps_both_capability_lanes_and_joined_child()
     assert!(behavior.preparation.is_none());
     assert_eq!(behavior.creation, creation);
     assert!(publication.is_err());
-    assert_eq!(user.len(), 0);
+    assert_eq!((high.len(), normal.len()), (0, 0));
     assert!(unread.is_none());
     let mut observed_inputs = mem::take(&mut behavior.received).into_iter().chain(control);
     let activation_input = observed_inputs

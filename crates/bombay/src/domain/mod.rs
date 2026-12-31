@@ -12,6 +12,13 @@ pub(crate) mod auth;
     reason = "the standalone durable layer verifies the command algebra before port wiring in #479"
 )]
 pub(crate) mod durable;
+#[cfg_attr(
+    bombay_layer_check,
+    allow(
+        unused_imports,
+        reason = "the layer checks compile the shard domain without the durable sharding that consumes it"
+    )
+)]
 pub(crate) mod placement;
 #[cfg(all(feature = "remote", not(bombay_runtime_layer_check)))]
 pub(crate) mod wire;

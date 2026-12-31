@@ -23,70 +23,10 @@ use super::{
     SlotEffect, SlotEvent, TransitionEvidence,
 };
 
-/// Validated fixed sizing and admission limits for a local directory.
-///
-/// The shard count is a power of two with a mask representable by the
-/// directory's 64-bit hash. Both limits are positive and immutable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DirectoryConfig {
-    shards: NonZeroUsize,
-    activation_waiters: NonZeroUsize,
-}
-
-impl DirectoryConfig {
-    /// Validate sizing before transferring an application or runtime port.
-    ///
-    /// # Errors
-    /// Returns both original limits when the shard count cannot index the
-    /// directory's hash space with a power-of-two mask.
-    pub fn new(
-        shards: NonZeroUsize,
-        activation_waiters: NonZeroUsize,
-    ) -> Result<Self, DirectoryConfigError> {
-        if !shards.get().is_power_of_two() || u64::try_from(shards.get() - 1).is_err() {
-            return Err(DirectoryConfigError::InvalidShardCount {
-                shards,
-                activation_waiters,
-            });
-        }
-        Ok(Self {
-            shards,
-            activation_waiters,
-        })
-    }
-
-    /// Number of independently locked map shards.
-    #[must_use]
-    pub const fn shards(&self) -> NonZeroUsize {
-        self.shards
-    }
-
-    /// Maximum commands retained by one in-flight activation.
-    #[must_use]
-    pub const fn activation_waiters(&self) -> NonZeroUsize {
-        self.activation_waiters
-    }
-}
-
-/// Rejected directory sizing, retaining both original limits.
-#[derive(Debug, thiserror::Error)]
-pub enum DirectoryConfigError {
-    /// The original shard count does not fit a power-of-two directory hash mask.
-    #[error("shard count must be a power of two with a u64-representable mask")]
-    InvalidShardCount {
-        shards: NonZeroUsize,
-        activation_waiters: NonZeroUsize,
-    },
-}
-
-impl Default for DirectoryConfig {
-    fn default() -> Self {
-        Self {
-            shards: NonZeroUsize::new(64).expect("64 is non-zero"),
-            activation_waiters: NonZeroUsize::new(64).expect("64 is non-zero"),
-        }
-    }
-}
+mod config;
+mod residency;
+pub use config::{DirectoryConfig, DirectoryConfigError};
+pub(super) use residency::SlotResidency;
 
 /// Failure before a command can be submitted to a lifecycle machine.
 #[derive(Debug, thiserror::Error)]
@@ -225,13 +165,7 @@ pub(super) enum SlotSettlement<Endpoint> {
     Delivering(Endpoint),
     /// Admission is closed and retirement is in progress. A forced retirement may leave a
     /// detached durable job, whose write the lower-bound rule covers (Decision 3).
-    Retirement(
-        #[cfg_attr(
-            not(any(feature = "durable", test, bombay_layer_check)),
-            expect(dead_code, reason = "only the durable barrier awaits a retirement")
-        )]
-        Observation<RetirementMode>,
-    ),
+    Retirement(Observation<RetirementMode>),
 }
 
 pub(super) struct RetirementStart<Id, Command, HydrationErr, Joined> {
@@ -288,6 +222,30 @@ impl<C, E: Clone, L> Slot<C, E, L> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         execution.submit(event)
+    }
+
+    /// Whether this slot's incarnation ended and only its removal is still queued.
+    fn is_spent(&self) -> bool {
+        let execution = self
+            .execution
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        matches!(execution.state, SlotState::Ready(EntitySlot::Inactive))
+    }
+
+    /// Dispatch `command`, or return it when this slot is spent.
+    fn dispatch(&self, dispatch_id: DispatchId, command: C) -> Result<InstalledSlotEvidence, C> {
+        let mut execution = self
+            .execution
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if matches!(execution.state, SlotState::Ready(EntitySlot::Inactive)) {
+            return Err(command);
+        }
+        Ok(execution.submit(SlotEvent::Dispatch {
+            dispatch_id,
+            command,
+        }))
     }
 
     #[cfg_attr(
@@ -557,14 +515,49 @@ where
         };
         let dispatch_id = DispatchId::new(dispatch_sequence);
         let shard = &self.shards[self.shard_index(&entity_id)];
-        let mut entries = shard.lock().expect("directory shard lock poisoned");
-        if let Some(slot) = entries.get(&entity_id) {
-            let slot = Arc::clone(slot);
-            drop(entries);
-            let installed = slot.submit(SlotEvent::Dispatch {
+        let mut command = command;
+        loop {
+            let mut entries = shard.lock().expect("directory shard lock poisoned");
+            if let Some(slot) = entries.get(&entity_id).filter(|slot| !slot.is_spent()) {
+                let slot = Arc::clone(slot);
+                drop(entries);
+                match slot.dispatch(dispatch_id, command) {
+                    Ok(installed) => {
+                        return Ok(InstalledDispatch {
+                            dispatch_id,
+                            decision: installed_slot_decision(
+                                entity_id,
+                                installed,
+                                InstalledEffectSource::Mapped(slot),
+                            ),
+                        });
+                    }
+                    // It ended since the check above, so the next pass replaces it.
+                    Err(returned) => {
+                        command = returned;
+                        continue;
+                    }
+                }
+            }
+            let Some(activation_sequence) = allocate(&self.next_activation) else {
+                return Err(DirectoryError::ActivationIdsExhausted(command));
+            };
+            let activation_id = ActivationId::new(activation_sequence);
+            let slot = Arc::new(Slot::new());
+            let installed = slot.submit(SlotEvent::ClaimActivation {
+                activation_id,
                 dispatch_id,
                 command,
+                waiter_limit: self.waiter_limit,
             });
+            // The queued removal of a spent slot matches that slot only, so it
+            // leaves this one in place.
+            if let Some(spent) = entries.get_mut(&entity_id) {
+                *spent = Arc::clone(&slot);
+            } else {
+                entries.insert(entity_id.clone(), Arc::clone(&slot));
+            }
+            drop(entries);
             return Ok(InstalledDispatch {
                 dispatch_id,
                 decision: installed_slot_decision(
@@ -574,27 +567,6 @@ where
                 ),
             });
         }
-        let Some(activation_sequence) = allocate(&self.next_activation) else {
-            return Err(DirectoryError::ActivationIdsExhausted(command));
-        };
-        let activation_id = ActivationId::new(activation_sequence);
-        let slot = Arc::new(Slot::new());
-        let installed = slot.submit(SlotEvent::ClaimActivation {
-            activation_id,
-            dispatch_id,
-            command,
-            waiter_limit: self.waiter_limit,
-        });
-        entries.insert(entity_id.clone(), Arc::clone(&slot));
-        drop(entries);
-        Ok(InstalledDispatch {
-            dispatch_id,
-            decision: installed_slot_decision(
-                entity_id,
-                installed,
-                InstalledEffectSource::Mapped(slot),
-            ),
-        })
     }
 
     /// Submit successful exact-incarnation activation to the represented slot.

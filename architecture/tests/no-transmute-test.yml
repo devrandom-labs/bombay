@@ -1,0 +1,15 @@
+id: no-transmute
+valid:
+  - |
+    fn safe_check(opt: &Option<u64>) -> bool {
+        opt.is_some()
+    }
+invalid:
+  - |
+    unsafe fn bad_cast(x: u64) -> [u8; 8] {
+        std::mem::transmute(x)
+    }
+  - |
+    unsafe fn bad_core_cast(x: u32) -> i32 {
+        core::mem::transmute::<u32, i32>(x)
+    }

@@ -8,11 +8,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use behavior::{
-    ActionSettlement, Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, Creations,
-    Delivery, EstablishedDelivery, EstablishedRecipient, EventIngress, EventLayer, Here,
-    InjectEvent, Inside, InterpretItem, Interpretation, InterpretationProgress, ItemSettlement,
-    LogicalDeliveryReason, MessageProtocol, Never, NoBirths, NoSends, Recipient, SendLayer,
-    SettledItem, SourceAdmission, Step, User, UserEvent,
+    ActionSettlement, Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, ComposedEvent,
+    Creations, Delivery, EstablishedDelivery, EstablishedRecipient, EventIngress, EventLayer, Here,
+    InitializationTurn, InjectEvent, Inside, InterpretItem, Interpretation, InterpretationProgress,
+    ItemSettlement, LogicalDeliveryReason, MessageProtocol, Never, NoBirths, NoSends, Recipient,
+    SendLayer, SettledItem, SourceAdmission, Step, User, UserEvent,
 };
 use behavior_actors::diagnostic::DiagnosticAction;
 use behavior_actors::pool::{AssignWorker, Assignment, CustomerDelivery};
@@ -25,7 +25,7 @@ use behavior_actors::{
     TimerGeneration, TimerId,
 };
 use bombay_engine::{Completion, Driver};
-use communication::{Config, Drained, Received, mailbox_channel};
+use communication::{Config, Drained, Mailbox, Received, mailbox_channel};
 use tokio::sync::oneshot;
 
 use crate::actor;
@@ -85,9 +85,17 @@ impl Behavior for RetirementDeliverySource {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep the three commits and the assessment that must survive them together"
+)]
 async fn retirement_keeps_refusal_assessment_after_exact_settlement_is_discharged() {
-    let (control, owner, mailbox, receiver) =
-        mailbox_channel::<User<MailAddr, Never>, User<MailAddr, Never>>(Config::new(1));
+    let Mailbox {
+        control,
+        owner,
+        actor_ref: mailbox,
+        consumer: receiver,
+    } = mailbox_channel::<User<MailAddr, Never>, User<MailAddr, Never>>(Config::new(1));
     let (terminal_sender, terminal_receiver) = oneshot::channel();
     let capabilities = ApplicationCapabilities::<RetirementDeliverySource, _>::new_with_bindings(
         ApplicationCapabilityInputs {
@@ -197,8 +205,12 @@ async fn application_delivery_and_direct_hosts_preserve_exact_claim_generations(
     let origin = MailAddr(709);
     let hosts = ActorSpace::<LedgerProtocol>::new();
     let application_hosts = Arc::new(hosts.clone());
-    let (control, source_owner, source_mailbox, source_receiver) =
-        mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(1));
+    let Mailbox {
+        control,
+        owner: source_owner,
+        actor_ref: source_mailbox,
+        consumer: source_receiver,
+    } = mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(1));
     let (terminal_sender, terminal_receiver) = oneshot::channel();
     let mut capabilities = ApplicationCapabilities::<SourceActor, _>::new_with_bindings(
         ApplicationCapabilityInputs {
@@ -234,8 +246,12 @@ async fn application_delivery_and_direct_hosts_preserve_exact_claim_generations(
     let direct_absent = hosts.space().resolve(&address);
     assert!(direct_absent.is_none());
 
-    let (old_control, old_owner, old_mailbox, mut old_receiver) =
-        mailbox_channel::<Never, User<MailAddr, Vec<u64>>>(Config::new(1));
+    let Mailbox {
+        control: old_control,
+        owner: old_owner,
+        actor_ref: old_mailbox,
+        consumer: mut old_receiver,
+    } = mailbox_channel::<Never, User<MailAddr, Vec<u64>>>(Config::new(1));
     let old_admission = Arc::new(Admission::new(old_owner));
     let (old_publisher, old_observation) = pair();
     let old_actor = ActorRef::<LedgerProtocol>::external(
@@ -263,8 +279,12 @@ async fn application_delivery_and_direct_hosts_preserve_exact_claim_generations(
     assert!(second_fill.is_ok());
     let pending_values = vec![19, 23];
     let pending_allocation = pending_values.as_ptr();
-    let (new_control, new_owner, new_mailbox, mut new_receiver) =
-        mailbox_channel::<Never, User<MailAddr, Vec<u64>>>(Config::new(1));
+    let Mailbox {
+        control: new_control,
+        owner: new_owner,
+        actor_ref: new_mailbox,
+        consumer: mut new_receiver,
+    } = mailbox_channel::<Never, User<MailAddr, Vec<u64>>>(Config::new(1));
     let new_admission = Arc::new(Admission::new(new_owner));
     let (new_publisher, new_observation) = pair();
     let new_actor = ActorRef::<LedgerProtocol>::external(
@@ -298,12 +318,12 @@ async fn application_delivery_and_direct_hosts_preserve_exact_claim_generations(
                 .expect("fresh same-address claim");
             assert_ne!(old_generation, new_claim.registration_id());
             let first = old_receiver.recv().await;
-            let Some(Received::User(first)) = first else {
+            let Some(Received::User { item: first, .. }) = first else {
                 panic!("old first delivery")
             };
             assert_eq!(first, User::new(origin, vec![17]));
             let second = old_receiver.recv().await;
-            let Some(Received::User(second)) = second else {
+            let Some(Received::User { item: second, .. }) = second else {
                 panic!("old second delivery")
             };
             assert_eq!(second, User::new(origin, vec![18]));
@@ -312,7 +332,7 @@ async fn application_delivery_and_direct_hosts_preserve_exact_claim_generations(
         let settled = received_delivery.expect("the original admitted delivery receipt");
         assert!(matches!(settled, ItemSettlement::Accepted(())));
         let admitted = old_receiver.recv().await;
-        let Some(Received::User(admitted)) = admitted else {
+        let Some(Received::User { item: admitted, .. }) = admitted else {
             panic!("preclose admitted delivery")
         };
         assert_eq!(admitted.from, origin);
@@ -340,7 +360,7 @@ async fn application_delivery_and_direct_hosts_preserve_exact_claim_generations(
     let delivered = fresh_direct.send_from(origin, values).await;
     assert!(delivered.is_ok());
     let fresh = new_receiver.recv().await;
-    let Some(Received::User(fresh)) = fresh else {
+    let Some(Received::User { item: fresh, .. }) = fresh else {
         panic!("fresh direct delivery")
     };
     assert_eq!(fresh.from, origin);
@@ -427,14 +447,20 @@ static COMPLETION_CONVERSION: Mutex<Option<(oneshot::Sender<Instant>, mpsc::Rece
     Mutex::new(None);
 
 // Runtime test synchronization only, outside every Behavior fold.
-// The same owner gates generic EventLayer and concrete report conversion.
-pub(super) fn hold_acquired_completion(id: ObservationId, at: Instant) {
-    if id != ObservationId(71) {
+// The event of each held actor calls this from its own conversion.
+fn hold_stopped(report: &EstablishedObservation<ObservationProtocol>) {
+    let EstablishedObservation::Stopped {
+        relationship, at, ..
+    } = report
+    else {
+        return;
+    };
+    if relationship.id() != ObservationId(71) {
         return;
     }
     let permission = COMPLETION_CONVERSION.lock().unwrap().take();
     if let Some((entered, continue_conversion)) = permission {
-        match entered.send(at) {
+        match entered.send(*at) {
             Ok(()) | Err(_) => {}
         }
         match continue_conversion.recv() {
@@ -445,7 +471,61 @@ pub(super) fn hold_acquired_completion(id: ObservationId, at: Instant) {
 
 impl InjectEvent<EstablishedObservation<ObservationProtocol>, Here> for SourceControlEvent {
     fn inject_at(report: EstablishedObservation<ObservationProtocol>) -> Self {
+        hold_stopped(&report);
         Self::Observation(report)
+    }
+}
+
+type SourceMonitor = EstablishedTerminationMonitor<SourceActor, ObservationProtocol>;
+
+/// The monitor's own event, converted where the test can hold it.
+struct HeldMonitorEvent(<SourceMonitor as Behavior>::Event);
+
+impl UserEvent for HeldMonitorEvent {
+    type Addr = MailAddr;
+    type Message = Never;
+
+    fn user(_: MailAddr, message: Never) -> Self {
+        match message {}
+    }
+
+    fn into_user(self) -> Result<User<MailAddr, Never>, Self> {
+        Err(self)
+    }
+}
+
+impl ComposedEvent for HeldMonitorEvent {
+    type Inner = SourceControlEvent;
+
+    fn from_inner(event: SourceControlEvent) -> Self {
+        Self(ComposedEvent::from_inner(event))
+    }
+}
+
+impl InjectEvent<EstablishedObservation<ObservationProtocol>, Here> for HeldMonitorEvent {
+    fn inject_at(report: EstablishedObservation<ObservationProtocol>) -> Self {
+        hold_stopped(&report);
+        Self(InjectEvent::<_, Here>::inject_at(report))
+    }
+}
+
+/// Runs the monitor unchanged behind [`HeldMonitorEvent`].
+struct HeldMonitor(SourceMonitor);
+
+impl Behavior for HeldMonitor {
+    type Protocol = <SourceMonitor as Behavior>::Protocol;
+    type Event = HeldMonitorEvent;
+    type Sends = <SourceMonitor as Behavior>::Sends;
+    type Ph = <SourceMonitor as Behavior>::Ph;
+    type Error = <SourceMonitor as Behavior>::Error;
+    type Birth = <SourceMonitor as Behavior>::Birth;
+
+    fn init(&mut self, turn: InitializationTurn) -> BehaviorActed<Self> {
+        self.0.init(turn)
+    }
+
+    fn transition(&mut self, turn: ActiveTurn, event: HeldMonitorEvent) -> BehaviorActed<Self> {
+        self.0.transition(turn, event.0)
     }
 }
 
@@ -483,8 +563,12 @@ impl Behavior for SourceActor {
 
 #[tokio::test]
 async fn source_admission_places_the_exact_input_on_the_actor_control_lane() {
-    let (control, mailbox_owner, mailbox_ref, mut receiver) =
-        mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(1));
+    let Mailbox {
+        control,
+        owner: mailbox_owner,
+        actor_ref: mailbox_ref,
+        consumer: mut receiver,
+    } = mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(1));
     let (terminal_sender, terminal_receiver) = oneshot::channel();
     let inputs = ApplicationCapabilityInputs::<SourceActor, ()> {
         address: MailAddr::APPLICATION_ROOT,
@@ -523,8 +607,12 @@ async fn source_admission_places_the_exact_input_on_the_actor_control_lane() {
 
 #[tokio::test]
 async fn exact_observation_start_and_cancel_publish_distinct_control_events() {
-    let (control, mailbox_owner, mailbox_ref, mut receiver) =
-        mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(2));
+    let Mailbox {
+        control,
+        owner: mailbox_owner,
+        actor_ref: mailbox_ref,
+        consumer: mut receiver,
+    } = mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(2));
     let (terminal_sender, terminal_receiver) = oneshot::channel();
     let inputs = ApplicationCapabilityInputs::<SourceActor, ()> {
         address: MailAddr::APPLICATION_ROOT,
@@ -613,8 +701,12 @@ async fn exact_observation_start_and_cancel_publish_distinct_control_events() {
     reason = "Keep the complete deterministic controller, joined cleanup, and whole typed custody oracles together."
 )]
 async fn exact_observation_cancel_wins_before_completion_and_rejects_stale_reused_id() {
-    let (control, mailbox_owner, mailbox_ref, mut receiver) =
-        mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(2));
+    let Mailbox {
+        control,
+        owner: mailbox_owner,
+        actor_ref: mailbox_ref,
+        consumer: mut receiver,
+    } = mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(2));
     let (terminal_sender, terminal_receiver) = oneshot::channel();
     let inputs = ApplicationCapabilityInputs::<SourceActor, ()> {
         address: MailAddr::APPLICATION_ROOT,
@@ -762,8 +854,12 @@ async fn exact_observation_cancel_wins_before_completion_and_rejects_stale_reuse
     reason = "Keep the complete deterministic controller, joined cleanup, and whole typed custody oracles together."
 )]
 async fn exact_observation_duplicate_rejects_whole_original_and_consumers_remain_independent() {
-    let (control, mailbox_owner, mailbox_ref, mut receiver) =
-        mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(2));
+    let Mailbox {
+        control,
+        owner: mailbox_owner,
+        actor_ref: mailbox_ref,
+        consumer: mut receiver,
+    } = mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(2));
     let (terminal_sender, terminal_receiver) = oneshot::channel();
     let inputs = ApplicationCapabilityInputs::<SourceActor, ()> {
         address: MailAddr::APPLICATION_ROOT,
@@ -900,8 +996,12 @@ async fn exact_observation_duplicate_rejects_whole_original_and_consumers_remain
 
 #[tokio::test]
 async fn two_protocols_share_one_membership_owner_and_keep_distinct_static_acknowledgements() {
-    let (control, mailbox_owner, mailbox_ref, mut receiver) =
-        mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(2));
+    let Mailbox {
+        control,
+        owner: mailbox_owner,
+        actor_ref: mailbox_ref,
+        consumer: mut receiver,
+    } = mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(2));
     let (terminal_sender, terminal_receiver) = oneshot::channel();
     let inputs = ApplicationCapabilityInputs::<SourceActor, ()> {
         address: MailAddr::APPLICATION_ROOT,
@@ -1014,14 +1114,18 @@ enum CompletionAdmission {
     reason = "Keep the complete deterministic controller, joined cleanup, and whole typed custody oracles together."
 )]
 async fn exact_completion_decision_preserves_both_control_orders_and_retired_admission() {
-    type Root = StopOnShutdown<EstablishedTerminationMonitor<SourceActor, ObservationProtocol>>;
+    type Root = StopOnShutdown<HeldMonitor>;
     for admission in [
         CompletionAdmission::BeforeCancellation,
         CompletionAdmission::AfterCancellation,
         CompletionAdmission::AfterRetirement,
     ] {
-        let (control, mailbox_owner, mailbox_ref, mut receiver) =
-            mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(2));
+        let Mailbox {
+            control,
+            owner: mailbox_owner,
+            actor_ref: mailbox_ref,
+            consumer: mut receiver,
+        } = mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(2));
         let (terminal_sender, terminal_receiver) = oneshot::channel();
         let inputs = ApplicationCapabilityInputs::<SourceActor, ()> {
             address: MailAddr::APPLICATION_ROOT,
@@ -1178,8 +1282,12 @@ async fn exact_completion_decision_preserves_both_control_orders_and_retired_adm
 
     // Advanced host only: this Consumer is deliberately independent of
     // LocalEnvironment's same-actor lifetime. Preserve genuine acquired E.
-    let (control, mailbox_owner, mailbox_ref, mut receiver) =
-        mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(2));
+    let Mailbox {
+        control,
+        owner: mailbox_owner,
+        actor_ref: mailbox_ref,
+        consumer: mut receiver,
+    } = mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(2));
     let (terminal_sender, terminal_receiver) = oneshot::channel();
     let inputs = ApplicationCapabilityInputs::<SourceActor, ()> {
         address: MailAddr::APPLICATION_ROOT,
@@ -1272,11 +1380,11 @@ async fn exact_completion_decision_preserves_both_control_orders_and_retired_adm
         .external::<ObservationProtocol>()
         .expect("actual standard target");
     let request = ObserveEstablished::new(ObservationId(71), target.recipient());
-    let root = StopOnShutdown::new(EstablishedTerminationMonitor::established(
+    let root = StopOnShutdown::new(HeldMonitor(EstablishedTerminationMonitor::established(
         SourceActor,
         request,
         stop_source_after_terminal,
-    ));
+    )));
     let (_publisher, termination) = observe::pair();
     let (_cancel, cancellation) = oneshot::channel();
     let (reports, report_received) = oneshot::channel();
@@ -1333,6 +1441,7 @@ async fn exact_completion_decision_preserves_both_control_orders_and_retired_adm
         behavior,
         residual,
         additional_failures: retirement_additional_failures,
+        retirement_panics,
         completion,
     } = outcome
     else {
@@ -1352,7 +1461,12 @@ async fn exact_completion_decision_preserves_both_control_orders_and_retired_adm
         acquired_ingress: retirement_acquired_ingress,
         resources:
             RetirementResources {
-                ingress: Drained { control, user },
+                ingress:
+                    Drained {
+                        control,
+                        high,
+                        normal,
+                    },
                 terminal_report: retirement_terminal_report,
                 retirement_failures: retirement_native_failures,
                 capability_failures,
@@ -1372,6 +1486,7 @@ async fn exact_completion_decision_preserves_both_control_orders_and_retired_adm
     assert!(retirement_terminal_report.is_none());
     assert!(retirement_native_failures.is_empty());
     assert!(retirement_additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
 
     assert!(matches!(completion, Completion::Stopped));
     assert_eq!(settlements.len(), 1);
@@ -1382,22 +1497,25 @@ async fn exact_completion_decision_preserves_both_control_orders_and_retired_adm
         assert_eq!(settlement.creations.len(), 0);
         assert!(matches!(settlement.become_, Step::Stop(_)));
     }
-    assert_eq!(user.len(), 0);
+    assert_eq!(high.len(), 0);
+    assert_eq!(normal.len(), 0);
     assert_eq!(capability_failures.len(), 0);
     assert!(unread_owner_cancellation.is_none());
     assert_eq!(control.len(), 1);
     let mut control = control.into_iter();
     let retained = control.next();
     let extra = control.next();
-    let Some(EventLayer::Inner(EventLayer::Owned(EstablishedObservation::Stopped {
-        relationship,
-        outcome,
-        at,
-    }))) = retained
+    let Some(EventLayer::Inner(HeldMonitorEvent(EventLayer::Owned(
+        EstablishedObservation::Stopped {
+            relationship,
+            outcome,
+            at,
+        },
+    )))) = retained
     else {
         panic!("the completed product preserves whole original Stopped");
     };
-    let mut monitor = behavior.into_inner();
+    let HeldMonitor(mut monitor) = behavior.into_inner();
     let cancellation = monitor
         .take_cancellation()
         .expect("genuine Started grant reached the actor before shutdown");
@@ -1420,8 +1538,12 @@ async fn exact_completion_decision_preserves_both_control_orders_and_retired_adm
 
 #[test]
 fn application_timer_deadlines_and_elapsed_events_cross_both_ports() {
-    let (control, mailbox_owner, mailbox_ref, receiver) =
-        mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(1));
+    let Mailbox {
+        control,
+        owner: mailbox_owner,
+        actor_ref: mailbox_ref,
+        consumer: receiver,
+    } = mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(1));
     let (terminal_sender, terminal_receiver) = oneshot::channel();
     let inputs = ApplicationCapabilityInputs::<SourceActor, ()> {
         address: MailAddr::APPLICATION_ROOT,
@@ -1603,8 +1725,12 @@ async fn foreign_observer_grant_cannot_cancel_same_id_and_shared_target_consumer
         .expect("one exact shared target");
     let mut observers = Vec::new();
     for address in [MailAddr(171), MailAddr(173)] {
-        let (control, owner, mailbox, receiver) =
-            mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(2));
+        let Mailbox {
+            control,
+            owner,
+            actor_ref: mailbox,
+            consumer: receiver,
+        } = mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(2));
         let (reports, report_received) = oneshot::channel();
         let mut capabilities = ApplicationCapabilities::<SourceActor, ()>::new_with_bindings(
             ApplicationCapabilityInputs {
@@ -1862,8 +1988,12 @@ async fn outer_shutdown_driver_retirement_returns_whole_rejected_cancel_in_both_
         let extra = requests.next();
         assert!(extra.is_none());
         let endpoint = target.recipient().interpret(&mut ExtractLocalEndpoint);
-        let (control, owner, mailbox, mut receiver) =
-            mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(2));
+        let Mailbox {
+            control,
+            owner,
+            actor_ref: mailbox,
+            consumer: mut receiver,
+        } = mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(2));
         let (reports, report_received) = oneshot::channel();
         let mut source = ApplicationCapabilities::<SourceActor, ()>::new_with_bindings(
             ApplicationCapabilityInputs {
@@ -2094,7 +2224,8 @@ async fn outer_shutdown_driver_retirement_returns_whole_rejected_cancel_in_both_
             assert!(matches!(settlement.become_, Step::Stop(_)));
         }
         assert_eq!(ingress.control.len(), 0);
-        assert_eq!(ingress.user.len(), 0);
+        assert_eq!(ingress.high.len(), 0);
+        assert_eq!(ingress.normal.len(), 0);
         assert_eq!(remaining_controls.len(), 0);
         assert_eq!(remaining_failures.len(), 0);
         assert_eq!(capability_failures.len(), 0);
@@ -2181,8 +2312,12 @@ async fn inner_shutdown_driver_retirement_returns_whole_rejected_cancel_in_both_
         let extra = requests.next();
         assert!(extra.is_none());
         let endpoint = target.recipient().interpret(&mut ExtractLocalEndpoint);
-        let (control, owner, mailbox, mut receiver) =
-            mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(2));
+        let Mailbox {
+            control,
+            owner,
+            actor_ref: mailbox,
+            consumer: mut receiver,
+        } = mailbox_channel::<SourceControlEvent, User<MailAddr, Never>>(Config::new(2));
         let (reports, report_received) = oneshot::channel();
         let mut source = ApplicationCapabilities::<SourceActor, ()>::new_with_bindings(
             ApplicationCapabilityInputs {
@@ -2414,7 +2549,8 @@ async fn inner_shutdown_driver_retirement_returns_whole_rejected_cancel_in_both_
             assert!(matches!(settlement.become_, Step::Stop(_)));
         }
         assert_eq!(ingress.control.len(), 0);
-        assert_eq!(ingress.user.len(), 0);
+        assert_eq!(ingress.high.len(), 0);
+        assert_eq!(ingress.normal.len(), 0);
         assert_eq!(remaining_controls.len(), 0);
         assert_eq!(remaining_failures.len(), 0);
         assert_eq!(capability_failures.len(), 0);

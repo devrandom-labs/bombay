@@ -56,6 +56,13 @@ impl EndpointAddress for ProxyAddress {
     {
         installed.0
     }
+
+    fn address<P>(_: &Self::Established<P>) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        Self
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -199,7 +206,7 @@ fn entity_first_demand_is_not_stable_proxy_worker_start() {
     let started = proxy
         .on(ProxyControl::start(ProxyWorker(1)))
         .unwrap_or_else(|_| panic!("the first worker start is accepted"));
-    assert_eq!(proxy.phase(), ProxyPhase::Creating);
+    assert_eq!(proxy.definition().phase(), ProxyPhase::Creating);
     assert_eq!(started.creates.len(), 1);
 
     let overlap = proxy

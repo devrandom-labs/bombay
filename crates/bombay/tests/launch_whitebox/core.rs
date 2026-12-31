@@ -307,7 +307,8 @@ async fn owned_outcome_preserves_activation_panic_and_cancellation() {
                     ),
                     ingress: Drained {
                         control: vec![EventLayer::Owned(ShutdownRequested)],
-                        user: Vec::new(),
+                        high: Vec::new(),
+                        normal: Vec::new(),
                     },
                     activation_tasks: ActivationTasks::new(),
                     descendants: descendant_values,
@@ -320,6 +321,7 @@ async fn owned_outcome_preserves_activation_panic_and_cancellation() {
             additional_failures: vec![DriverError::Activation(
                 LocalActivationRejection::BindingAbandoned,
             )],
+            retirement_panics: Vec::new(),
         };
         let producer = tokio::spawn(async move { outcome });
         let (cancellation, _request) = oneshot::channel();
@@ -375,6 +377,7 @@ async fn owned_outcome_preserves_activation_panic_and_cancellation() {
                         },
                 },
             additional_failures,
+            retirement_panics,
         } = returned
         else {
             drop(returned);
@@ -407,7 +410,8 @@ async fn owned_outcome_preserves_activation_panic_and_cancellation() {
             ingress.control.as_slice(),
             [EventLayer::Owned(ShutdownRequested)]
         ));
-        assert_eq!(ingress.user, []);
+        assert_eq!(ingress.high, []);
+        assert_eq!(ingress.normal, []);
         assert!(activation_tasks.is_empty());
         assert_eq!(descendants.as_slice(), [31, 37]);
         assert_eq!(descendants.as_ptr(), descendant_allocation);
@@ -420,6 +424,7 @@ async fn owned_outcome_preserves_activation_panic_and_cancellation() {
                 LocalActivationRejection::BindingAbandoned
             )]
         ));
+        assert!(retirement_panics.is_empty());
         assert_eq!(capability_failures.len(), 1);
         let later_failure = capability_failures
             .pop()
@@ -495,6 +500,7 @@ async fn owned_root_task_returns_final_behavior_and_complete_residual() {
             },
         completion,
         additional_failures,
+        retirement_panics,
     } = outcome
     else {
         panic!("the root task lost its complete terminal outcome")
@@ -516,6 +522,7 @@ async fn owned_root_task_returns_final_behavior_and_complete_residual() {
     assert!(terminal_report.is_none());
     assert!(retirement_failures.is_empty());
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     assert!(capability_failures.is_empty());
     assert!(unread_owner_cancellation.is_none());
 
@@ -523,7 +530,8 @@ async fn owned_root_task_returns_final_behavior_and_complete_residual() {
     let settlement_status = settlements.settlement_status();
     assert_eq!(settlement_status, SettlementStatus::Accepted);
     assert_eq!(ingress.control.len(), 0);
-    assert_eq!(ingress.user.len(), 0);
+    assert_eq!(ingress.high.len(), 0);
+    assert_eq!(ingress.normal.len(), 0);
     assert!(activation_tasks.is_empty());
     assert_eq!(descendants, ());
     assert!(matches!(completion, Completion::Stopped));
@@ -650,6 +658,7 @@ async fn owned_child_task_returns_final_behavior_and_complete_residual() {
             },
         completion,
         additional_failures,
+        retirement_panics,
     } = outcome
     else {
         panic!("the child task lost its complete terminal outcome")
@@ -671,6 +680,7 @@ async fn owned_child_task_returns_final_behavior_and_complete_residual() {
     assert!(terminal_report.is_none());
     assert!(retirement_failures.is_empty());
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     assert!(capability_failures.is_empty());
     assert!(unread_owner_cancellation.is_none());
 
@@ -678,7 +688,8 @@ async fn owned_child_task_returns_final_behavior_and_complete_residual() {
     let settlement_status = settlements.settlement_status();
     assert_eq!(settlement_status, SettlementStatus::Accepted);
     assert_eq!(ingress.control.len(), 0);
-    assert_eq!(ingress.user.len(), 0);
+    assert_eq!(ingress.high.len(), 0);
+    assert_eq!(ingress.normal.len(), 0);
     assert!(activation_tasks.is_empty());
     assert_eq!(descendants, ());
     assert!(matches!(completion, Completion::Stopped));
@@ -721,6 +732,7 @@ async fn interrupted_conflicting_startup_preserves_rejection_and_cleanup_panic()
         .await
         .unwrap_or_else(|_| panic!("the prepared retirement must complete"));
     assert!(retirement.additional_failures.is_empty());
+    assert!(retirement.retirement_panics.is_empty());
     assert!(
         matches!(
             &retirement.residual,
@@ -754,6 +766,7 @@ async fn interrupted_conflicting_startup_preserves_rejection_and_cleanup_panic()
                 ..
             },
         additional_failures,
+        retirement_panics,
         ..
     } = outcome
     else {
@@ -771,6 +784,7 @@ async fn interrupted_conflicting_startup_preserves_rejection_and_cleanup_panic()
         ),
         "the exact startup rejection must survive cleanup exactly once"
     );
+    assert!(retirement_panics.is_empty());
 }
 
 #[tokio::test]
@@ -821,6 +835,7 @@ async fn abandoned_private_binding_returns_untouched_initialization() {
             },
         error: LocalActivationRejection::BindingAbandoned,
         additional_failures,
+        retirement_panics,
     } = outcome
     else {
         panic!("abandonment must return the exact uncommitted child and actions")
@@ -836,6 +851,7 @@ async fn abandoned_private_binding_returns_untouched_initialization() {
     assert!(terminal_report.is_none());
     assert!(retirement_failures.is_empty());
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     assert!(capability_failures.is_empty());
     assert!(unread_owner_cancellation.is_none());
 
@@ -847,7 +863,8 @@ async fn abandoned_private_binding_returns_untouched_initialization() {
     assert!(initialization.creates.is_empty());
     assert!(matches!(initialization.become_, behavior::Step::Stop(_)));
     assert_eq!(ingress.control.len(), 0);
-    assert_eq!(ingress.user.len(), 0);
+    assert_eq!(ingress.high.len(), 0);
+    assert_eq!(ingress.normal.len(), 0);
     assert!(activation_tasks.is_empty());
     assert_eq!(descendants, ());
     assert!(addresses.resolve(&MailAddr(1)).is_none());

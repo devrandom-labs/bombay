@@ -2,24 +2,27 @@ mod application_support;
 #[path = "application_support/templates.rs"]
 mod templates;
 
-use application_support::{retired, retired_clean, within};
+use application_support::{retired_clean, within};
 use behavior_actors::TimerGeneration;
-use bombay::behavior::{Recipient, User, delegate_transition};
+use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition};
+use bombay::behavior::{Recipient, ReplyRoute, User, delegate_transition};
 use bombay::discovery::{
     Presence, PresenceEntry, PresenceError, PresenceMessage, PresenceOutcome, PresencePhase,
-    PresenceReply, PresenceReport, PresenceVersion, PubSub, PubSubMessage, Registry, RegistryError,
-    RegistryMessage, RegistryResult, Resolution, Resolver, ResolverMessage, Topic, TopicMessage,
+    PresenceReply, PresenceReport, PresenceVersion, PubSub, PubSubLimits, PubSubMessage,
+    PubSubOutcome, Publication, Registry, RegistryError, RegistryMessage, RegistryResult,
+    Resolution, Resolver, ResolverMessage, Topic, TopicMessage,
 };
-use bombay::prelude::{
-    ActorEndpoint, ActorExt as _, App, Crash, MailAddr, Protocol, RunningApp, TimerId,
-};
-use bombay::{ActorFailureAssessment, RetirementAssessment};
+use bombay::prelude::{ActorEndpoint, ActorExt as _, App, MailAddr, Protocol, RunningApp, TimerId};
+use core::num::NonZeroU64;
 use core::time::Duration;
-use templates::{Inbox, Route, admit, assert_drained, reply};
+use templates::{Inbox, Route, admit, assert_drained, exchange, reply};
 
 async fn started() -> RunningApp {
-    App::new()
-        .start()
+    let app = App::begin()
+        .open()
+        .await
+        .expect("an application without registrations starts");
+    app.ready()
         .await
         .expect("an application without registrations starts")
 }
@@ -31,25 +34,6 @@ async fn retired_template<P: Protocol<Addr = MailAddr>>(app: RunningApp, root: &
         panic!("the launched template is the application's only actor");
     };
     assert_eq!(template.address(), root.address());
-}
-
-/// Require the single launched template to have failed its own transition and
-/// retire the application with that failure reported.
-async fn retired_failed<P: Protocol<Addr = MailAddr>>(app: RunningApp, root: &ActorEndpoint<P>) {
-    assert_eq!(within(root.termination()).await, Err(Crash::Failed));
-    let report = retired(app).await;
-    let [template] = report.actors() else {
-        panic!("the launched template is the application's only actor");
-    };
-    assert_eq!(template.address(), root.address());
-    assert_eq!(
-        template.retirement().retirement(),
-        RetirementAssessment::Established
-    );
-    assert_eq!(
-        template.retirement().failures(),
-        ActorFailureAssessment::FailuresFound
-    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -137,81 +121,86 @@ async fn presence_expires_live_and_rejects_older_advertisements_after_expiry() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn pub_sub_removes_a_closed_subscriber_without_disturbing_other_subscriptions() {
-    let root = PubSub::<MailAddr, &str, u8, Route<u8>>::new().stop_on_shutdown();
+    type Feed = Publication<&'static str, u8>;
+    type Outcome = PubSubOutcome<&'static str, u8>;
+    let root = PubSub::<&'static str, Inbox<Feed>, Route<Outcome>>::new(PubSubLimits::standard())
+        .stop_on_shutdown();
     let mut app = started().await;
     let root = app.launch(root).await.expect("the template starts");
     within(async move {
         let target = root.established_recipient();
-        let mut live = app.external::<Inbox<u8>>().expect("live subscriber");
-        let mut closed = app.external::<Inbox<u8>>().expect("departing subscriber");
-        let mut other = app.external::<Inbox<u8>>().expect("other topic subscriber");
+        let mut caller = app.external::<Inbox<Outcome>>().expect("hub client");
+        let reply_to = caller.recipient();
+        let mut live = app.external::<Inbox<Feed>>().expect("live subscriber");
+        let mut closed = app.external::<Inbox<Feed>>().expect("departing subscriber");
+        let mut other = app
+            .external::<Inbox<Feed>>()
+            .expect("other topic subscriber");
         let closed_route = closed.recipient();
         for (topic, subscriber) in [
             ("news", live.recipient()),
             ("news", closed_route.clone()),
             ("weather", other.recipient()),
         ] {
-            admit(
-                &live,
-                &target,
-                PubSubMessage::Subscribe { topic, subscriber },
-            )
-            .await;
+            let subscribe = PubSubMessage::Subscribe {
+                topic,
+                subscriber: ReplyRoute::Established(subscriber),
+                reply_to: reply_to.clone(),
+            };
+            let subscribed = exchange(&mut caller, &target, subscribe).await;
+            assert_eq!(subscribed, PubSubOutcome::Subscribed { topic });
         }
-        let news = |value| PubSubMessage::Publish {
-            topic: "news",
+        let publish = |topic, value| PubSubMessage::Publish {
+            topic,
+            value,
+            reply_to: reply_to.clone(),
+        };
+        let received = |topic, ordinal, value| Publication {
+            topic,
+            ordinal: NonZeroU64::new(ordinal).expect("ordinals start at one"),
             value,
         };
-        admit(&live, &target, news(10)).await;
+        let first = exchange(&mut caller, &target, publish("news", 10)).await;
+        assert_eq!(offered(&first), ("news", 2));
         let initial = [reply(&mut live).await, reply(&mut closed).await];
-        assert_eq!(initial, [10, 10]);
+        assert_eq!(initial, [received("news", 1, 10), received("news", 1, 10)]);
         closed.close_admission();
 
-        admit(&live, &target, news(20)).await;
-        let during = reply(&mut live).await;
-        assert_eq!(during, 20);
-        admit(
-            &live,
-            &target,
-            PubSubMessage::Unsubscribe {
-                topic: "news",
-                subscriber: closed_route,
-            },
-        )
-        .await;
-        admit(&live, &target, news(30)).await;
-        let after = reply(&mut live).await;
-        assert_eq!(after, 30);
-        admit(
-            &live,
-            &target,
-            PubSubMessage::Publish {
-                topic: "weather",
-                value: 40,
-            },
-        )
-        .await;
-        let weather = reply(&mut other).await;
-        assert_eq!(weather, 40);
-        // The publication the closed subscriber refused before its removal is
-        // the template's reported failure; ordinary retirement still completes.
-        let report = retired(app).await;
-        let [template] = report.actors() else {
-            panic!("the launched template is the application's only actor");
+        let during = exchange(&mut caller, &target, publish("news", 20)).await;
+        assert_eq!(offered(&during), ("news", 2));
+        assert_eq!(reply(&mut live).await, received("news", 2, 20));
+        // The refused offer already removed the closed subscriber.
+        let leave = PubSubMessage::Unsubscribe {
+            topic: "news",
+            subscriber: closed_route.address(),
+            reply_to: reply_to.clone(),
         };
-        assert_eq!(template.address(), root.address());
-        assert_eq!(
-            template.retirement().retirement(),
-            RetirementAssessment::Established
-        );
-        assert_eq!(
-            template.retirement().failures(),
-            ActorFailureAssessment::FailuresFound
-        );
+        let left = exchange(&mut caller, &target, leave).await;
+        assert_eq!(left, PubSubOutcome::NotSubscribed { topic: "news" });
+        let after = exchange(&mut caller, &target, publish("news", 30)).await;
+        assert_eq!(offered(&after), ("news", 1));
+        assert_eq!(reply(&mut live).await, received("news", 3, 30));
+        let weather = exchange(&mut caller, &target, publish("weather", 40)).await;
+        assert_eq!(offered(&weather), ("weather", 1));
+        assert_eq!(reply(&mut other).await, received("weather", 1, 40));
+        // A refused offer is a typed removal, not a failure of the hub.
+        retired_template(app, &root).await;
+        assert_drained(&mut caller).await;
         assert_drained(&mut live).await;
+        assert_drained(&mut closed).await;
         assert_drained(&mut other).await;
     })
     .await;
+}
+
+/// The topic of an accepted publication, and how many subscribers it was offered to.
+fn offered(outcome: &PubSubOutcome<&'static str, u8>) -> (&'static str, usize) {
+    match outcome {
+        PubSubOutcome::Offered {
+            topic, subscribers, ..
+        } => (*topic, subscribers.get()),
+        other => panic!("the hub offers the value, got {other:?}"),
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -251,7 +240,10 @@ async fn topic_fans_out_once_per_subscriber_and_unsubscribe_leaves_the_survivor(
 fn registry_rejects_a_stale_unbind_and_retains_the_live_binding() {
     type Service = Inbox<u8>;
     type Lookup = RegistryResult<&'static str, Service>;
-    let mut registry = Registry::<MailAddr, _, Service, Recipient<Inbox<Lookup>>>::new();
+    type Rejection = RegistryError<&'static str, Service>;
+    let diagnostics = Recipient::<Inbox<Rejection>>::global(MailAddr(49));
+    let mut registry = Registry::<MailAddr, _, Service, Recipient<Inbox<Lookup>>>::new()
+        .with_diagnostics(DiagnosticDisposition::deliver_to(diagnostics));
     let recipient = Recipient::global(MailAddr(43));
     let stale = Recipient::global(MailAddr(47));
     let bound = delegate_transition(
@@ -265,7 +257,7 @@ fn registry_rejects_a_stale_unbind_and_retains_the_live_binding() {
         ),
     );
     assert!(bound.is_ok());
-    let Err(error) = delegate_transition(
+    let actions = delegate_transition(
         &mut registry,
         User::new(
             MailAddr(41),
@@ -274,16 +266,20 @@ fn registry_rejects_a_stale_unbind_and_retains_the_live_binding() {
                 recipient: stale,
             },
         ),
-    ) else {
-        panic!("the obsolete recipient must not be allowed to unbind the current service");
-    };
-    let RegistryError::StaleBinding {
-        key,
-        recipient: rejected,
-        current,
-    } = error
+    )
+    .expect("a stale unbind must not terminate the shared registry");
+    assert_eq!(actions.sends.diagnostics.len(), 1);
+    let DiagnosticAction::Deliver {
+        route: _,
+        diagnostic:
+            RegistryError::StaleBinding {
+                key,
+                recipient: rejected,
+                current,
+            },
+    } = actions.sends.diagnostics[0]
     else {
-        panic!("the registry must return the exact stale registry rejection");
+        panic!("the registry must report the exact stale registry rejection");
     };
     assert_eq!(key, "catalog");
     assert_eq!(rejected, stale);
@@ -292,7 +288,7 @@ fn registry_rejects_a_stale_unbind_and_retains_the_live_binding() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn stale_unbind_fails_the_live_registry_after_its_committed_lookup() {
+async fn stale_unbind_preserves_the_live_registry_after_its_committed_lookup() {
     type Service = Inbox<u8>;
     type Lookup = RegistryResult<&'static str, Service>;
     let root = Registry::<MailAddr, _, Service, Route<Lookup>>::new().stop_on_shutdown();
@@ -341,7 +337,25 @@ async fn stale_unbind_fails_the_live_registry_after_its_committed_lookup() {
             },
         )
         .await;
-        retired_failed(app, &root).await;
+        admit(
+            &caller,
+            &target,
+            RegistryMessage::Lookup {
+                key: "catalog",
+                reply_to: caller.recipient(),
+            },
+        )
+        .await;
+        let RegistryResult::Found {
+            key: retained_key,
+            recipient: retained,
+        } = reply(&mut caller).await
+        else {
+            panic!("the live registry must survive a stale unbind and retain its binding");
+        };
+        assert_eq!(retained_key, "catalog");
+        assert_eq!(retained, recipient);
+        retired_template(app, &root).await;
     })
     .await;
 }

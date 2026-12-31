@@ -5,14 +5,67 @@
     reason = "test fixtures assert successful setup and acquired results"
 )]
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::Mutex;
 
-use allocation_counter::measure;
 use bombay::entity::{
     ActivationId, DirectoryConfig, DispatchId, EffectInterpreter, EntityId, LocalDirectory,
     Refusal, RetirementMode,
 };
+
+/// Counts what the calling thread allocates while [`measure`] runs on it.
+struct CountingAllocator;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Allocated {
+    blocks: usize,
+    bytes: usize,
+}
+
+thread_local! {
+    static ALLOCATED: Cell<Option<Allocated>> = const { Cell::new(None) };
+}
+
+fn record(size: usize) {
+    ALLOCATED.set(ALLOCATED.get().map(|allocated| Allocated {
+        blocks: allocated.blocks + 1,
+        bytes: allocated.bytes + size,
+    }));
+}
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record(layout.size());
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(pointer, layout) };
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        record(layout.size());
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        record(size);
+        unsafe { System.realloc(pointer, layout, size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+/// Every allocation `operation` makes on this thread. The global allocator is
+/// this binary's own, so no other test target links a second one.
+fn measure(operation: impl FnOnce()) -> Allocated {
+    ALLOCATED.set(Some(Allocated::default()));
+    operation();
+    ALLOCATED.take().unwrap()
+}
 
 type Directory = LocalDirectory<usize, usize, usize, usize>;
 
@@ -101,12 +154,26 @@ fn active_dispatch_stays_under_allocation_ceiling() {
         }
     });
 
-    let (blocks, bytes) = (allocations.count_total, allocations.bytes_total);
     // Measured 2026-08-11: the representative active dispatch path is
     // allocation-free; any introduced allocation fails this test.
     assert_eq!(
-        (blocks, bytes),
-        (0, 0),
+        allocations,
+        Allocated::default(),
         "allocations over {ITERATIONS} dispatches"
+    );
+}
+
+#[test]
+fn the_counting_allocator_sees_each_block_and_its_size() {
+    let mut held = Vec::new();
+    let allocated = measure(|| held = Vec::<u64>::with_capacity(4));
+
+    assert_eq!(held.capacity(), 4);
+    assert_eq!(
+        allocated,
+        Allocated {
+            blocks: 1,
+            bytes: 32
+        }
     );
 }

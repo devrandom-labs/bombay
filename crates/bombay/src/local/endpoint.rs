@@ -2,7 +2,7 @@ use crate::address::MailAddr;
 use crate::local::ingress::{
     Admission, AdmissionClosure, EndpointMailbox, FenceFailure, LocalIngress, ResidentActivity,
 };
-use crate::local::reply::{CallError, Reply, correlate};
+use crate::local::reply::{CallError, Reply, correlate_call};
 use crate::observe::{Observation, affine_pair};
 use crate::termination::ActorRetirementReport;
 use crate::termination::Termination;
@@ -13,7 +13,7 @@ use behavior::{
 use behavior_actors::{ShutdownRejection, ShutdownRequested};
 use bombay_address::AddressSpace;
 use communication::{
-    ControlClosed, ControlSender, MailboxRef, TrySendError, UserClosed, UserOccupancy,
+    ControlClosed, ControlSender, MailboxRef, TrySendError, UserClosed, UserOccupancy, UserPriority,
 };
 use core::fmt;
 use core::future::Future;
@@ -40,6 +40,13 @@ impl EndpointAddress for MailAddr {
         B: Behavior<Protocol: Protocol<Addr = Self>>,
     {
         installed.recipient()
+    }
+
+    fn address<P>(endpoint: &Self::Established<P>) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        endpoint.address()
     }
 }
 
@@ -176,8 +183,26 @@ impl<P: Protocol> PartialEq for ActorRef<P> {
                     admission: right, ..
                 },
             ) => Weak::ptr_eq(left, right),
-            (EndpointMailbox::Standard { .. }, EndpointMailbox::Entity { .. })
-            | (EndpointMailbox::Entity { .. }, EndpointMailbox::Standard { .. }) => false,
+            (
+                EndpointMailbox::Owned {
+                    admission: left, ..
+                },
+                EndpointMailbox::Owned {
+                    admission: right, ..
+                },
+            ) => Arc::ptr_eq(left, right),
+            (
+                EndpointMailbox::Standard { .. },
+                EndpointMailbox::Entity { .. } | EndpointMailbox::Owned { .. },
+            )
+            | (
+                EndpointMailbox::Entity { .. },
+                EndpointMailbox::Standard { .. } | EndpointMailbox::Owned { .. },
+            )
+            | (
+                EndpointMailbox::Owned { .. },
+                EndpointMailbox::Standard { .. } | EndpointMailbox::Entity { .. },
+            ) => false,
         }
     }
 }
@@ -207,6 +232,24 @@ impl<P: Protocol> ActorRef<P> {
         Self {
             address,
             endpoint: EndpointMailbox::Standard { mailbox, admission },
+            termination,
+            protocol: PhantomData,
+        }
+    }
+
+    /// An external endpoint whose clones keep its own admission open.
+    ///
+    /// For a mailbox whose reader wants the end of stream when the last sender
+    /// lets go. An ordinary actor's admission never travels in its references.
+    pub(crate) fn owned_external(
+        address: P::Addr,
+        mailbox: MailboxRef<User<P::Addr, P::Msg>>,
+        admission: Arc<Admission<User<P::Addr, P::Msg>>>,
+        termination: Observation<Termination<P::Addr>>,
+    ) -> Self {
+        Self {
+            address,
+            endpoint: EndpointMailbox::Owned { mailbox, admission },
             termination,
             protocol: PhantomData,
         }
@@ -244,11 +287,13 @@ impl<P: Protocol> ActorRef<P> {
         self.address
     }
 
-    /// Point-in-time occupancy of this endpoint's mailbox, read from the
-    /// mailbox's own ticket counters. `None` once it stopped admitting.
+    /// Point-in-time occupancy of this endpoint's normal lane, read from the
+    /// lane's own ticket counters. `None` once the mailbox stopped admitting.
     pub(crate) fn occupancy(&self) -> Option<UserOccupancy> {
         match &self.endpoint {
-            EndpointMailbox::Standard { mailbox, .. } => mailbox.occupancy(),
+            EndpointMailbox::Standard { mailbox, .. } | EndpointMailbox::Owned { mailbox, .. } => {
+                mailbox.occupancy()
+            }
             EndpointMailbox::Entity { mailbox, .. } => mailbox.occupancy(),
         }
     }
@@ -275,21 +320,40 @@ impl<P: Protocol> ActorRef<P> {
     /// Returns [`SendError`] with the original message when this incarnation's
     /// user lane is no longer live.
     pub async fn send_from(&self, from: P::Addr, message: P::Msg) -> Result<(), SendError<P::Msg>> {
+        self.send_at(UserPriority::Normal, from, message).await
+    }
+
+    /// Admit one user message on the lane `priority`.
+    ///
+    /// A mailbox without a high lane carries every message on its normal lane.
+    /// First-in, first-out order per sender holds within one lane only.
+    pub(crate) async fn send_at(
+        &self,
+        priority: UserPriority,
+        from: P::Addr,
+        message: P::Msg,
+    ) -> Result<(), SendError<P::Msg>> {
         match &self.endpoint {
-            EndpointMailbox::Standard { mailbox, .. } => mailbox
-                .send(User::new(from, message))
-                .await
-                .map_err(SendError::from_standard_rejection),
+            EndpointMailbox::Standard { mailbox, .. } | EndpointMailbox::Owned { mailbox, .. } => {
+                let user = User::new(from, message);
+                match high_lane(mailbox, priority) {
+                    Some(high) => high.send(user).await,
+                    None => mailbox.send(user).await,
+                }
+                .map_err(SendError::from_standard_rejection)
+            }
             EndpointMailbox::Entity {
                 mailbox, activity, ..
             } => {
-                if let Some(tracker) = activity {
-                    tracker.touch();
+                let ingress = LocalIngress::Message {
+                    user: User::new(from, message),
+                    work: ResidentActivity::begin_work(activity.as_ref()),
+                };
+                match high_lane(mailbox, priority) {
+                    Some(high) => high.send(ingress).await,
+                    None => mailbox.send(ingress).await,
                 }
-                mailbox
-                    .send(LocalIngress::Message(User::new(from, message)))
-                    .await
-                    .map_err(SendError::from_entity_rejection)
+                .map_err(SendError::from_entity_rejection)
             }
         }
     }
@@ -318,7 +382,7 @@ impl<P: Protocol> ActorRef<P> {
         from: P::Addr,
         build: impl FnOnce(Reply<Value>) -> P::Msg,
     ) -> Result<Value, CallError<SendError<P::Msg>>> {
-        let (reply, awaited) = correlate();
+        let (reply, awaited) = correlate_call();
         self.send_from(from, build(reply))
             .await
             .map_err(CallError::Refused)?;
@@ -330,46 +394,57 @@ impl<P: Protocol> ActorRef<P> {
         from: P::Addr,
         message: P::Msg,
     ) -> Result<(), TrySendError<P::Msg>> {
+        self.try_send_at(UserPriority::Normal, from, message)
+    }
+
+    /// Attempt one user message on the lane `priority` without waiting. The
+    /// lane is chosen as in [`Self::send_at`].
+    pub(crate) fn try_send_at(
+        &self,
+        priority: UserPriority,
+        from: P::Addr,
+        message: P::Msg,
+    ) -> Result<(), TrySendError<P::Msg>> {
         match &self.endpoint {
-            EndpointMailbox::Standard { mailbox, .. } => mailbox
-                .try_send(User::new(from, message))
+            EndpointMailbox::Standard { mailbox, .. } | EndpointMailbox::Owned { mailbox, .. } => {
+                let user = User::new(from, message);
+                match high_lane(mailbox, priority) {
+                    Some(high) => high.try_send(user),
+                    None => mailbox.try_send(user),
+                }
                 .map_err(|rejected| match rejected {
                     TrySendError::Full(user) => TrySendError::Full(user.message),
                     TrySendError::Closed(user) => TrySendError::Closed(user.message),
-                }),
+                })
+            }
             EndpointMailbox::Entity {
                 mailbox, activity, ..
             } => {
-                if let Some(tracker) = activity {
-                    tracker.touch();
+                let ingress = LocalIngress::Message {
+                    user: User::new(from, message),
+                    work: ResidentActivity::begin_work(activity.as_ref()),
+                };
+                match high_lane(mailbox, priority) {
+                    Some(high) => high.try_send(ingress),
+                    None => mailbox.try_send(ingress),
                 }
-                mailbox
-                    .try_send(LocalIngress::Message(User::new(from, message)))
-                    .map_err(|rejected| match rejected {
-                        TrySendError::Full(LocalIngress::Message(user)) => {
-                            TrySendError::Full(user.message)
-                        }
-                        TrySendError::Closed(LocalIngress::Message(user)) => {
-                            TrySendError::Closed(user.message)
-                        }
-                        TrySendError::Full(LocalIngress::Fence(_))
-                        | TrySendError::Closed(LocalIngress::Fence(_)) => {
-                            unreachable!("ordinary ActorRef delivery creates only message ingress")
-                        }
-                    })
+                .map_err(|rejected| match rejected {
+                    TrySendError::Full(ingress) => TrySendError::Full(refused_message(ingress)),
+                    TrySendError::Closed(ingress) => TrySendError::Closed(refused_message(ingress)),
+                })
             }
         }
     }
 
     pub(crate) async fn fence(&self) -> Result<(), FenceFailure> {
-        let (publisher, observation) = affine_pair();
         let EndpointMailbox::Entity { mailbox, .. } = &self.endpoint else {
             return Err(FenceFailure::Enqueue);
         };
-        if mailbox.send(LocalIngress::Fence(publisher)).await.is_err() {
-            return Err(FenceFailure::Enqueue);
+        // Order holds within one lane only, so each lane is fenced on its own.
+        if let Some(high) = high_lane(mailbox, UserPriority::High) {
+            fence_lane(&high).await?;
         }
-        observation.await
+        fence_lane(mailbox).await
     }
 
     #[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
@@ -401,6 +476,22 @@ where
     }
 }
 
+/// Wait until the actor has taken everything already queued on one lane.
+async fn fence_lane<A, M>(lane: &MailboxRef<LocalIngress<A, M>>) -> Result<(), FenceFailure> {
+    let (publisher, observation) = affine_pair();
+    if lane.send(LocalIngress::Fence(publisher)).await.is_err() {
+        return Err(FenceFailure::Enqueue);
+    }
+    observation.await
+}
+
+/// The message a mailbox gave back to the reference that sent it.
+fn refused_message<A, M>(refused: LocalIngress<A, M>) -> M {
+    refused
+        .into_message()
+        .expect("a mailbox returns the message ingress it was given")
+}
+
 impl<M> fmt::Debug for SendError<M> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("SendError").finish_non_exhaustive()
@@ -420,10 +511,8 @@ impl<M> SendError<M> {
     }
 
     fn from_entity_rejection<A>(rejected: UserClosed<LocalIngress<A, M>>) -> Self {
-        let UserClosed(LocalIngress::Message(user)) = rejected else {
-            unreachable!("ordinary ActorRef delivery creates only message ingress");
-        };
-        Self(user.message)
+        let UserClosed(ingress) = rejected;
+        Self(refused_message(ingress))
     }
 }
 
@@ -466,6 +555,14 @@ where
     behavior: PhantomData<fn() -> B>,
 }
 
+/// The high lane of `mailbox` when `priority` asks for it and it exists.
+fn high_lane<Item>(mailbox: &MailboxRef<Item>, priority: UserPriority) -> Option<MailboxRef<Item>> {
+    match priority {
+        UserPriority::High => mailbox.high(),
+        UserPriority::Normal => None,
+    }
+}
+
 pub(crate) fn request_actor_shutdown<P: Protocol, E, TargetPath>(
     recipient: &ActorRef<P>,
     control: &ControlSender<E>,
@@ -496,18 +593,27 @@ pub(crate) struct ExtractLocalEndpoint;
 #[cfg(test)]
 mod delivery_rejection {
     use crate::address::MailAddr;
-    use crate::local::ingress::{Admission, AdmissionClosure, EndpointMailbox, LocalIngress};
+    use crate::local::ingress::{
+        Admission, AdmissionClosure, EndpointMailbox, LocalIngress, ResidentActivity,
+    };
+    use crate::local::mailbox::MailboxCapacity;
     use crate::observe;
     use behavior::{MessageProtocol, Never, User};
-    use communication::{Config, Received, TrySendError, UserClosed, mailbox_channel};
+    use communication::{
+        Config, Mailbox, Received, TrySendError, UserClosed, UserPriority, mailbox_channel,
+    };
     use std::sync::Arc;
 
     use super::{ActorRef, SendError};
 
     #[tokio::test]
     async fn exact_entity_endpoint_keeps_full_and_closed_originals_and_ordered_prefix() {
-        let (control, owner, mailbox, mut receiver) =
-            mailbox_channel::<Never, LocalIngress<MailAddr, Box<[u8]>>>(Config::new(2));
+        let Mailbox {
+            control,
+            owner,
+            actor_ref: mailbox,
+            consumer: mut receiver,
+        } = mailbox_channel::<Never, LocalIngress<MailAddr, Box<[u8]>>>(Config::new(2));
         let admission = Arc::new(Admission::new(owner));
         let (termination_publication, termination) = observe::pair();
         let endpoint = ActorRef::<MessageProtocol<MailAddr, Box<[u8]>>>::new(
@@ -559,7 +665,11 @@ mod delivery_rejection {
         drop(original);
         for (allocation, bytes) in [(first_allocation, [11, 13]), (second_allocation, [17, 19])] {
             let accepted_ingress = receiver.recv().await;
-            let Some(Received::User(LocalIngress::Message(user))) = accepted_ingress else {
+            let Some(Received::User {
+                item: LocalIngress::Message { user, .. },
+                ..
+            }) = accepted_ingress
+            else {
                 panic!("each original Entity prefix message survives before closure");
             };
             assert_eq!(user.from, origin);
@@ -578,12 +688,103 @@ mod delivery_rejection {
     #[test]
     fn rejected_user_delivery_recovers_the_exact_owned_payload() {
         let payload = String::from("application-owned-payload");
-        let rejected = UserClosed(LocalIngress::Message(User::new(MailAddr(7), payload)));
+        let rejected = UserClosed(LocalIngress::Message {
+            user: User::new(MailAddr(7), payload),
+            work: ResidentActivity::begin_work(None),
+        });
 
         let error = SendError::from_entity_rejection(rejected);
         assert_eq!(format!("{error:?}"), "SendError { .. }");
 
         let rejected_message = error.into_message();
         assert_eq!(rejected_message, "application-owned-payload");
+    }
+
+    #[tokio::test]
+    async fn a_queued_message_keeps_its_resident_busy_until_it_is_dropped() {
+        let Mailbox {
+            control: _control,
+            owner,
+            actor_ref,
+            mut consumer,
+        } = mailbox_channel::<Never, LocalIngress<MailAddr, u64>>(Config::new(2));
+        let admission = Arc::new(Admission::new(owner));
+        let activity = Arc::new(ResidentActivity::new());
+        let (_termination, observation) = observe::pair();
+        let endpoint = ActorRef::<MessageProtocol<MailAddr, u64>>::new(
+            MailAddr(1),
+            EndpointMailbox::Entity {
+                mailbox: actor_ref,
+                admission: Arc::downgrade(&admission),
+                activity: Some(Arc::clone(&activity)),
+            },
+            observation,
+        );
+        assert!(!activity.has_in_flight_work());
+
+        assert!(endpoint.try_send_from(MailAddr(2), 1).is_ok());
+        assert!(activity.has_in_flight_work());
+        let served = consumer.recv().await;
+        assert!(activity.has_in_flight_work());
+        drop(served);
+        assert!(!activity.has_in_flight_work());
+
+        assert!(endpoint.try_send_from(MailAddr(2), 2).is_ok());
+        assert!(endpoint.try_send_from(MailAddr(2), 3).is_ok());
+        assert!(endpoint.try_send_from(MailAddr(2), 4).is_err());
+        drop(consumer.recv().await);
+        drop(consumer.recv().await);
+        assert!(!activity.has_in_flight_work());
+    }
+
+    #[tokio::test]
+    async fn a_fence_waits_for_the_messages_queued_on_both_lanes() {
+        let capacity = MailboxCapacity::new(4)
+            .expect("four slots are in range")
+            .prioritized();
+        let Mailbox {
+            control: _control,
+            owner,
+            actor_ref,
+            mut consumer,
+        } = mailbox_channel::<Never, LocalIngress<MailAddr, u64>>(capacity.config());
+        let admission = Arc::new(Admission::new(owner));
+        let (_termination, observation) = observe::pair();
+        let endpoint = ActorRef::<MessageProtocol<MailAddr, u64>>::new(
+            MailAddr(1),
+            EndpointMailbox::Entity {
+                mailbox: actor_ref,
+                admission: Arc::downgrade(&admission),
+                activity: None,
+            },
+            observation,
+        );
+        let sender = MailAddr(2);
+        assert!(
+            endpoint
+                .try_send_at(UserPriority::Normal, sender, 10)
+                .is_ok()
+        );
+        assert!(endpoint.try_send_at(UserPriority::High, sender, 20).is_ok());
+
+        let fenced = endpoint.clone();
+        let fence = tokio::spawn(async move { fenced.fence().await });
+        let mut served = Vec::new();
+        let mut passed = 0;
+        while passed < 2 {
+            let Some(Received::User { item, .. }) = consumer.recv().await else {
+                panic!("the open mailbox carries both messages and both fences");
+            };
+            match item {
+                LocalIngress::Message { user, .. } => served.push(user.message),
+                LocalIngress::Fence(publisher) => {
+                    passed += 1;
+                    assert!(!fence.is_finished());
+                    publisher.complete(Ok(()));
+                }
+            }
+        }
+        assert_eq!(served, [20, 10]);
+        assert_eq!(fence.await.expect("the fence task ends"), Ok(()));
     }
 }

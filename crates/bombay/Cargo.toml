@@ -1,7 +1,7 @@
 [package]
 name = "bombay-rs"
 description = "A pluggable process runtime over Bombay Behavior."
-version = "0.27.1"
+version = "0.28.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -20,24 +20,32 @@ workspace = true
 
 [features]
 default = []
-conformance = []
-durable = ["dep:mnesis", "dep:mnesis-store", "dep:serde", "dep:serde_json", "dep:sha2", "dep:getrandom", "behavior-actors/serde", "bombay-durable-drivers/durable"]
-remote = ["bytes/serde", "dep:ciborium", "dep:serde", "dep:serde_json", "dep:sha2", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol", "dep:json-event-parser", "behavior-actors/serde", "tokio/net"]
+durable = ["dep:mnesis", "dep:mnesis-store", "dep:backon", "dep:ciborium", "dep:serde", "dep:serde_json", "dep:sha2", "dep:getrandom", "dep:jumphash", "behavior-actors/serde"]
+remote = ["bytes/serde", "dep:ciborium", "dep:serde", "dep:serde_json", "dep:sha2", "dep:zenoh", "dep:zenoh_config", "dep:zenoh_protocol", "dep:json-event-parser", "dep:keri-rs", "dep:keri-codec", "dep:cesr-stream", "dep:rustls", "dep:rustls-pki-types", "dep:rcgen", "dep:x509-parser", "dep:zeroize", "dep:time", "behavior-actors/serde", "tokio/net"]
 axum = ["dep:axum", "dep:http-body", "tokio/net"]
 
 [dependencies]
 behavior = { workspace = true }
 behavior-actors = { workspace = true }
 bombay-engine = { workspace = true }
-bombay-macros = { version = "0.10.0", path = "../bombay-macros" }
+bombay-macros = { version = "0.11.0", path = "../bombay-macros" }
 arc-swap = { workspace = true }
+backon = { workspace = true, optional = true }
+blake3 = { workspace = true }
 bombay-address = { workspace = true }
 bytes = { workspace = true }
 cesr = { workspace = true }
+cesr-stream = { workspace = true, optional = true }
 ciborium = { workspace = true, optional = true }
 communication = { workspace = true }
+foldhash = { workspace = true }
+hashlink = { workspace = true }
+jumphash = { workspace = true, optional = true }
+keri-codec = { workspace = true, optional = true }
 keri-events = { workspace = true }
+keri-rs = { workspace = true, optional = true }
 parking_lot = { workspace = true }
+subtle = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time", "io-util"] }
 tokio-util = { workspace = true }
@@ -56,20 +64,30 @@ json-event-parser = { workspace = true, optional = true }
 zenoh = { workspace = true, optional = true }
 zenoh_config = { workspace = true, optional = true }
 zenoh_protocol = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
+rcgen = { workspace = true, optional = true }
+x509-parser = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+time = { workspace = true, optional = true }
 
 [dev-dependencies]
 behavior-macros = { workspace = true }
+getrandom = { workspace = true }
 http-body-util = "0.1.5"
-hyper = "1.11.1"
+hyper = "1.13.1"
 tower = { version = "0.5.3", features = ["util"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-trybuild = "1"
-dhat = "0.3"
-loom = { version = "0.7.2", features = ["futures"] }
+trybuild = "1.0.128"
+# Raw peers in link tests; `tls12` lets one of them offer the version Bombay refuses.
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+dhat = "0.3.3"
+loom = { version = "0.7.3", features = ["futures"] }
 proptest = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 bombay-durable-drivers = { path = "../../tests/durable-drivers" }
-allocation-counter = "0.8.1"
+bombay-test-support = { path = "../../tests/test-support" }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
@@ -78,10 +96,10 @@ libc = { workspace = true }
 tokio = { workspace = true, features = ["process", "signal"] }
 
 [target.'cfg(bombay_entity_loom)'.dependencies]
-loom = "0.7.2"
+loom = "0.7.3"
 
 [target.'cfg(loom)'.dependencies]
-loom = { version = "0.7.2", features = ["futures"] }
+loom = { version = "0.7.3", features = ["futures"] }
 
 [[bench]]
 name = "entity_directory"

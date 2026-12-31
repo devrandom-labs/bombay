@@ -227,9 +227,10 @@ struct Running {
 }
 
 async fn started() -> Running {
-    let mut app = within(App::new().start())
+    let app = within(App::begin().open())
         .await
         .expect("the application starts");
+    let mut app = within(app.ready()).await.expect("the application starts");
     let counter = within(app.launch(Counter::default().stop_on_shutdown()))
         .await
         .expect("the counter starts");

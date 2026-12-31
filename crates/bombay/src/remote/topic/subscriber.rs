@@ -23,7 +23,7 @@ use zenoh::sample::Sample;
 use super::super::ingress::Charged;
 use super::super::mesh::RemoteCallError;
 use super::super::mesh::{Mesh, MeshCloseError, MeshIdentity};
-use super::admission::{SignedTopicAdmission, TopicSubscriptionAdmission};
+use super::admission::{ReplayQuery, SignedTopicAdmission, TopicSubscriptionAdmission};
 use super::subscriber_ingress::{TopicIngressShared, ingress_state_to_end};
 use super::{build_topic_authority_request, join_topic_entry};
 use crate::address::MailAddr;
@@ -138,6 +138,12 @@ pub enum TopicSubscribeError<
     /// Topic key failed single-segment concrete key construction.
     #[error("topic route key was refused")]
     InvalidKey(#[source] wire_topic::TopicKeyError),
+    /// The owning actor was not started by this application.
+    #[error("actor `{actor}` owns no topic handle: this application did not start it")]
+    UnknownOwner {
+        /// The actor's type name.
+        actor: &'static str,
+    },
     /// Resolved actor name failed identity-name validation.
     #[error("topic subscriber actor name is invalid: {0:?}")]
     InvalidActorName(crate::ports::identity::IdentityNameError),
@@ -179,7 +185,7 @@ pub enum TopicCheckpointCommitError<CheckpointError: Error + Send + Sync + 'stat
 /// revoked, retired, or closed locally, and [`Self::PublisherRevoked`] if the target
 /// publisher was locally evicted, without erasing either into a remote call error.
 #[derive(Debug, thiserror::Error)]
-pub enum TopicReplayError<ProviderError: Error + 'static> {
+pub enum TopicReplayError {
     /// Local subscription authority ended before or while fetching replay frames.
     #[error("local topic subscription ended before replay could be delivered: {0:?}")]
     Ended(TopicSubscriptionEnd),
@@ -188,7 +194,7 @@ pub enum TopicReplayError<ProviderError: Error + 'static> {
     PublisherRevoked,
     /// Remote admission/replay RPC failed, was denied, or ended uncertain.
     #[error(transparent)]
-    Remote(#[from] RemoteCallError<ProviderError>),
+    Remote(#[from] RemoteCallError),
 }
 
 /// Live, permission-gated, actor-scoped Zenoh topic subscriber (`TOPIC-01..05`).
@@ -208,6 +214,7 @@ pub struct TopicSubscriber<Payload, Id: MeshIdentity, Checkpoints = NoCheckpoint
     shared: Arc<TopicIngressShared>,
     tracker: TopicProvenanceTracker,
     checkpoints: Option<Arc<Checkpoints>>,
+    checkpoint_commit_within: Duration,
     _payload: PhantomData<fn() -> Payload>,
 }
 
@@ -217,6 +224,85 @@ struct VerifiedFrame<Payload> {
     payload: Payload,
     /// When the authority this publication was verified under expires.
     trusted_until: AuthorityTime,
+}
+
+/// The publications one subscription accepts.
+#[derive(Clone)]
+struct SubscribedRoute {
+    topic: TopicName,
+    contract: TopicContract,
+    schema_version: NonZeroU64,
+}
+
+impl<Id: MeshIdentity> Mesh<Id> {
+    /// Check `sample` in full and decode it, when it is a publication on `route`.
+    async fn verify_topic_sample(
+        &self,
+        route: &SubscribedRoute,
+        sample: &Sample,
+    ) -> Option<VerifiedFrame<serde_json::Value>> {
+        let attachment = sample.attachment()?;
+        let limits = self.limits_ref();
+        if sample.payload().len() > limits.input_bytes.get()
+            || attachment.len() > limits.proof_bytes.get()
+        {
+            return None;
+        }
+        let protected = sample.payload().to_bytes();
+        let proof = attachment.to_bytes();
+        if json::check(&protected, &proof, limits).is_err() {
+            return None;
+        }
+        let decoded = wire_topic::decode_topic_publication(&protected).ok()?;
+        let identity = self.identity_ref();
+        if &decoded.binding.deployment != identity.deployment()
+            || &decoded.binding.tenant != identity.tenant()
+            || decoded.binding.topic != route.topic
+            || decoded.binding.contract != route.contract
+            || decoded.binding.schema_version != route.schema_version
+        {
+            return None;
+        }
+        let claims = identity
+            .verify(VerificationInput {
+                protected: &protected,
+                proof: &proof,
+                context: VerificationContext::InboundTopicPublication {
+                    deployment: identity.deployment(),
+                    tenant: identity.tenant(),
+                    topic: &route.topic,
+                },
+            })
+            .await
+            .ok()?;
+        if !matches!(
+            &claims.proof,
+            ProofEvidence::TopicPublication(claimed) if claimed == &decoded.binding
+        ) {
+            return None;
+        }
+        let trusted_until = decoded.binding.expires_at.min(claims.expires_at);
+        if identity.authority_time() >= trusted_until {
+            return None;
+        }
+        if self
+            .check_topic_publication_revision(&decoded.binding)
+            .is_err()
+        {
+            return None;
+        }
+        if identity
+            .authorize_inbound_publication(&claims, &decoded.binding)
+            .is_err()
+        {
+            return None;
+        }
+        Some(VerifiedFrame {
+            binding: decoded.binding,
+            payload: decoded.payload,
+            trusted_until,
+        })
+    }
 }
 
 impl<Payload, Id: MeshIdentity, Checkpoints> fmt::Debug
@@ -274,36 +360,61 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
         publisher: &NodeAid,
         after_sequence: Option<u64>,
         timeout: Duration,
-    ) -> Result<TopicSubscriptionAdmission, TopicReplayError<Id::Error>> {
-        self.request_signed_replay(publisher, after_sequence, timeout)
-            .await
-            .map(|signed| signed.admission)
+    ) -> Result<TopicSubscriptionAdmission, TopicReplayError> {
+        self.while_authorized(
+            publisher,
+            self.mesh.request_topic_subscription_admission(
+                publisher,
+                &self.topic,
+                after_sequence,
+                timeout,
+            ),
+        )
+        .await
     }
 
-    /// [`Self::request_replay`], keeping the evidence `publisher` signed its
-    /// reply under.
+    /// [`Self::request_replay`] of one actor on `publisher`, keeping the evidence that node
+    /// signed its reply under.
     async fn request_signed_replay(
         &self,
         publisher: &NodeAid,
+        actor: Option<&ScopedActorId>,
         after_sequence: Option<u64>,
         timeout: Duration,
-    ) -> Result<SignedTopicAdmission, TopicReplayError<Id::Error>> {
+    ) -> Result<SignedTopicAdmission, TopicReplayError> {
+        let query = ReplayQuery {
+            topic: &self.topic,
+            actor,
+            after_sequence,
+        };
+        self.while_authorized(
+            publisher,
+            self.mesh
+                .request_signed_topic_admission(publisher, query, timeout),
+        )
+        .await
+    }
+
+    /// Send `request` to `publisher` and return its reply, both only while this subscription
+    /// is authorized and `publisher` is not evicted.
+    async fn while_authorized<Reply>(
+        &self,
+        publisher: &NodeAid,
+        request: impl Future<Output = Result<Reply, RemoteCallError>>,
+    ) -> Result<Reply, TopicReplayError> {
         self.recheck_authority_now()
             .map_err(TopicReplayError::Ended)?;
         let publisher_principal = PrincipalAid::from(publisher.clone());
         if self.mesh.is_principal_evicted(&publisher_principal) {
             return Err(TopicReplayError::PublisherRevoked);
         }
-        let signed = Arc::clone(&self.mesh)
-            .request_signed_topic_admission(publisher, &self.topic, after_sequence, timeout)
-            .await
-            .map_err(TopicReplayError::Remote)?;
+        let reply = request.await.map_err(TopicReplayError::Remote)?;
         self.recheck_authority_now()
             .map_err(TopicReplayError::Ended)?;
         if self.mesh.is_principal_evicted(&publisher_principal) {
             return Err(TopicReplayError::PublisherRevoked);
         }
-        Ok(signed)
+        Ok(reply)
     }
 
     /// Re-verify live local subscribe authority immediately; revocation latches
@@ -419,74 +530,6 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
         }
     }
 
-    async fn verify_and_decode_sample(
-        &self,
-        sample: &Sample,
-    ) -> Option<VerifiedFrame<serde_json::Value>> {
-        let attachment = sample.attachment()?;
-        let limits = self.mesh.limits_ref();
-        if sample.payload().len() > limits.input_bytes.get()
-            || attachment.len() > limits.proof_bytes.get()
-        {
-            return None;
-        }
-        let protected = sample.payload().to_bytes();
-        let proof = attachment.to_bytes();
-        if json::check(&protected, &proof, limits).is_err() {
-            return None;
-        }
-        let decoded = wire_topic::decode_topic_publication(&protected).ok()?;
-        let identity = self.mesh.identity_ref();
-        if &decoded.binding.deployment != identity.deployment()
-            || &decoded.binding.tenant != identity.tenant()
-            || decoded.binding.topic != self.topic
-            || decoded.binding.contract != self.contract
-            || decoded.binding.schema_version != self.schema_version
-        {
-            return None;
-        }
-        let claims = identity
-            .verify(VerificationInput {
-                protected: &protected,
-                proof: &proof,
-                context: VerificationContext::InboundTopicPublication {
-                    deployment: identity.deployment(),
-                    tenant: identity.tenant(),
-                    topic: &self.topic,
-                },
-            })
-            .await
-            .ok()?;
-        if !matches!(
-            &claims.proof,
-            ProofEvidence::TopicPublication(claimed) if claimed == &decoded.binding
-        ) {
-            return None;
-        }
-        let trusted_until = decoded.binding.expires_at.min(claims.expires_at);
-        if identity.authority_time() >= trusted_until {
-            return None;
-        }
-        if self
-            .mesh
-            .check_topic_publication_revision(&decoded.binding)
-            .is_err()
-        {
-            return None;
-        }
-        if identity
-            .authorize_inbound_publication(&claims, &decoded.binding)
-            .is_err()
-        {
-            return None;
-        }
-        Some(VerifiedFrame {
-            binding: decoded.binding,
-            payload: decoded.payload,
-            trusted_until,
-        })
-    }
-
     /// Whether the authority `frame` was verified under still holds.
     fn trusts<Held>(&self, frame: &VerifiedFrame<Held>) -> bool {
         self.mesh.identity_ref().authority_time() < frame.trusted_until
@@ -539,7 +582,16 @@ impl<Payload, Id: MeshIdentity, Checkpoints> TopicSubscriber<Payload, Id, Checkp
             drop(charged);
             return ControlFlow::Break(TopicRecv::Ended(ended));
         }
-        let Some(verified) = self.verify_and_decode_sample(&charged.original).await else {
+        let route = SubscribedRoute {
+            topic: self.topic.clone(),
+            contract: self.contract,
+            schema_version: self.schema_version,
+        };
+        let Some(verified) = self
+            .mesh
+            .verify_topic_sample(&route, &charged.original)
+            .await
+        else {
             drop(charged);
             return ControlFlow::Continue(None);
         };
@@ -703,7 +755,7 @@ impl<Payload, Id: MeshIdentity, C: TopicCheckpointPort> TopicSubscriber<Payload,
     /// Returns [`TopicCheckpointCommitError`] if `delivery` belongs to another
     /// subscriber, carries rejected/non-advancing provenance, or the port
     /// returns `Conflict`, `Regression`, `CapacityExhausted`, `Unavailable`,
-    /// or `Uncertain`.
+    /// or `Uncertain`, or is still silent at the configured bound (`TimedOut`).
     pub async fn commit_checkpoint(
         &mut self,
         delivery: &TopicDelivery<Payload>,
@@ -737,7 +789,8 @@ impl<Payload, Id: MeshIdentity, C: TopicCheckpointPort> TopicSubscriber<Payload,
         .map_err(|SequenceExhausted| TopicCheckpointCommitError::SequenceExhausted)?;
 
         let known = self.tracker.checkpoint_revision(&publisher_key);
-        let CheckpointCommit { outcome, revision } = commit_advance(&*store, known, advance).await;
+        let CheckpointCommit { outcome, revision } =
+            commit_advance(&*store, known, advance, self.checkpoint_commit_within).await;
         if let Some(revision) = revision {
             self.tracker
                 .set_checkpoint_revision(&publisher_key, revision);

@@ -21,14 +21,13 @@ use bombay::durable::Entities;
 use bombay::pool::router::KeyedAdmissionRejection;
 use bombay::prelude::*;
 use bombay::remote::{
-    ConfiguredIdentity, DEFAULT_MESH_WIRE_LIMITS, DeploymentId, Exposed, MeshStartupError,
-    MeshWireLimits, Network, NodeAid, RemoteCallError, RemoteRefusal, RemoteUncertainty,
-    TransportStartupError, WireProfile, json,
+    DEFAULT_MESH_WIRE_LIMITS, DeploymentId, MeshStartupError, MeshWireLimits, Network, NodeAid,
+    RemoteCallError, RemoteRefusal, RemoteUncertainty, TransportStartupError, WireProfile, json,
 };
 use bombay::testing::SimulatedMeshIdentity;
 use bombay_durable_drivers::memory::InMemoryStore;
 use mnesis::{AggregateState, DomainEvent, Events, Handle};
-use network_support::certificates::{Holder, deployment_roots, endpoints};
+use network_support::network::endpoints;
 use network_support::network::reserve_localhost_addresses;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, oneshot};
@@ -51,16 +50,8 @@ fn deployment() -> DeploymentId {
 
 fn peer_pair() -> (Network, Network) {
     let [address] = reserve_localhost_addresses::<1>();
-    let host = Network::peer(
-        Some(endpoints(&Holder::Recipient, vec![address.clone()])),
-        None,
-        deployment_roots(),
-    );
-    let client = Network::peer(
-        None,
-        Some(endpoints(&Holder::Caller, vec![address])),
-        deployment_roots(),
-    );
+    let host = Network::peer(Some(endpoints(vec![address.clone()])), None);
+    let client = Network::peer(None, Some(endpoints(vec![address])));
     (host, client)
 }
 
@@ -164,7 +155,7 @@ impl Stage1Verifier {
         reply: ReplyHandle<u64>,
     ) -> Answer {
         let shard = self.shards.for_key(&account);
-        ActorRef::forward(&shard).commit_credit(account, amount, fault, reply)
+        calls::forward(&shard).commit_credit(account, amount, fault, reply)
     }
 }
 
@@ -187,11 +178,15 @@ impl IngressRpc {
         fault: FaultInjection,
         reply: ReplyHandle<u64>,
     ) -> Answer {
-        ActorRef::forward(&self.verifiers).verify_and_route(account, amount, fault, reply)
+        calls::forward(&self.verifiers).verify_and_route(account, amount, fault, reply)
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn b2_three_stage_reply_handle_pipeline_prevents_hol_blocking_and_settles_panic_drops() {
     let (host_net, client_net) = peer_pair();
     let store = InMemoryStore::new();
@@ -200,7 +195,7 @@ async fn b2_three_stage_reply_handle_pipeline_prevents_hol_blocking_and_settles_
     let entered_for_shard = Arc::clone(&entered_gate);
     let release_for_shard = Arc::clone(&release_gate);
 
-    let host_app = App::new()
+    let mut host_app = App::begin()
         .store(store)
         .test_identity(SimulatedMeshIdentity::new(
             node_aid(HOST_AID),
@@ -208,59 +203,64 @@ async fn b2_three_stage_reply_handle_pipeline_prevents_hol_blocking_and_settles_
             host_net,
             SECRET,
         ))
-        .actor(PipelineAggregate)
-        .actor_with(move |ctx| {
+        .open()
+        .await
+        .expect("host starts");
+    let pipeline_aggregates = host_app
+        .entity(PipelineAggregate)
+        .await
+        .expect("host starts");
+    let stage2_shard = host_app
+        .actor({
             Stage2Shard {
-                entities: ctx.entities::<PipelineAggregate, _>(),
+                entities: pipeline_aggregates.clone(),
                 entered_gate: entered_for_shard,
                 release_gate: release_for_shard,
             }
             .keyed_workers::<String>(2)
             .supervise()
         })
-        .actor_with(|ctx| {
+        .await
+        .expect("host starts");
+    let stage1_verifier = host_app
+        .actor({
             Stage1Verifier {
-                shards: ctx.keyed_pool::<Stage2Shard, String, _>(),
+                shards: stage2_shard.clone(),
             }
             .workers(2)
             .supervise()
         })
-        .actor_with(|ctx| {
+        .await
+        .expect("host starts");
+    let ingress_rpc = host_app
+        .actor({
             IngressRpc {
-                verifiers: ctx.actor::<Stage1Verifier, _>(),
+                verifiers: stage1_verifier.clone(),
                 pings: 0,
             }
             .expose()
         })
-        .start()
         .await
         .expect("host starts");
+    let host_app = host_app.ready().await.expect("host starts");
 
-    let client_app = App::new()
+    let client_app = App::begin()
         .test_identity(SimulatedMeshIdentity::new(
             node_aid(CLIENT_AID),
             deployment(),
             client_net,
             SECRET,
         ))
-        .start()
+        .open()
         .await
         .expect("client starts");
+    let client_app = client_app.ready().await.expect("client starts");
 
     let remote_ingress = client_app
         .remote::<IngressRpc>(node_aid(HOST_AID))
         .with_timeout(CALL_TIMEOUT);
 
-    // Wait until discovery/route warms up.
-    let mut ready = false;
-    for _ in 0..50 {
-        if remote_ingress.ping().await.is_ok() {
-            ready = true;
-            break;
-        }
-        sleep(Duration::from_millis(20)).await;
-    }
-    assert!(ready, "remote ingress route became reachable");
+    await_route(&remote_ingress).await;
 
     // Start a slow 3-stage pipeline call (`IngressRpc -> FifoPool -> KeyedPool -> Entities<A>`)
     // and hold it inside Stage 3 while firing 64 concurrent `ping()` calls on `IngressRpc`.
@@ -298,7 +298,7 @@ async fn b2_three_stage_reply_handle_pipeline_prevents_hol_blocking_and_settles_
         .expect("3-stage remote ReplyHandle pipeline succeeded");
     assert_eq!(committed_total, 42);
 
-    assert_panicked_reply_handle_settles_callers(&host_app.actor(), &remote_ingress).await;
+    assert_panicked_reply_handle_settles_callers(&ingress_rpc.clone(), &remote_ingress).await;
 
     client_app.shutdown().await.expect("client shuts down");
     let host_shutdown = host_app.shutdown().await;
@@ -308,9 +308,22 @@ async fn b2_three_stage_reply_handle_pipeline_prevents_hol_blocking_and_settles_
     );
 }
 
+/// Wait until discovery and the route warm up.
+async fn await_route(remote_ingress: &RemoteRef<IngressRpc>) {
+    let mut ready = false;
+    for _ in 0..50 {
+        if remote_ingress.ping().await.is_ok() {
+            ready = true;
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(ready, "remote ingress route became reachable");
+}
+
 async fn assert_panicked_reply_handle_settles_callers(
     local_ingress: &ActorRef<IngressRpc>,
-    remote_ingress: &RemoteRef<IngressRpc, SimulatedMeshIdentity>,
+    remote_ingress: &RemoteRef<IngressRpc>,
 ) {
     let local_err = timeout(
         Duration::from_secs(3),
@@ -393,25 +406,12 @@ impl ContextVault {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn b3_call_context_preserves_two_hop_forwarded_caller_and_catches_spoofed_payloads() {
     let [gateway_addr] = reserve_localhost_addresses::<1>();
-    let gateway_net = Network::router(
-        endpoints(&Holder::Router, vec![gateway_addr.clone()]),
-        None,
-        deployment_roots(),
-    );
-    let target_net = Network::client(
-        endpoints(&Holder::Recipient, vec![gateway_addr.clone()]),
-        deployment_roots(),
-    );
-    let client_net = Network::client(
-        endpoints(&Holder::Caller, vec![gateway_addr.clone()]),
-        deployment_roots(),
-    );
-    let mallory_net = Network::client(
-        endpoints(&Holder::Caller, vec![gateway_addr]),
-        deployment_roots(),
-    );
+    let gateway_net = Network::router(endpoints(vec![gateway_addr.clone()]));
+    let target_net = Network::client(endpoints(vec![gateway_addr.clone()]));
+    let client_net = Network::client(endpoints(vec![gateway_addr.clone()]));
+    let mallory_net = Network::client(endpoints(vec![gateway_addr]));
 
-    let gateway_app = App::new()
+    let gateway_app = App::begin()
         .test_identity(SimulatedMeshIdentity::new(
             node_aid(GATEWAY_AID),
             deployment(),
@@ -419,43 +419,50 @@ async fn b3_call_context_preserves_two_hop_forwarded_caller_and_catches_spoofed_
             SECRET,
         ))
         .enable_forwarding()
-        .start()
+        .open()
         .await
         .expect("gateway starts");
+    let gateway_app = gateway_app.ready().await.expect("gateway starts");
 
-    let target_app = App::new()
+    let mut target_app = App::begin()
         .test_identity(SimulatedMeshIdentity::new(
             node_aid(HOST_AID),
             deployment(),
             target_net,
             SECRET,
         ))
-        .actor(ContextVault::default().expose())
-        .start()
+        .open()
         .await
         .expect("target starts");
+    target_app
+        .actor(ContextVault::default().expose())
+        .await
+        .expect("target starts");
+    let target_app = target_app.ready().await.expect("target starts");
 
-    let client_app = App::new()
+    let client_app = App::begin()
         .test_identity(SimulatedMeshIdentity::new(
             node_aid(CLIENT_AID),
             deployment(),
             client_net,
             SECRET,
         ))
-        .start()
+        .open()
         .await
         .expect("client starts");
+    let client_app = client_app.ready().await.expect("client starts");
 
-    let mallory_app = App::new()
+    let mallory_app = App::begin()
         .test_identity(SimulatedMeshIdentity::new(
             node_aid(MALLORY_AID),
             deployment(),
             mallory_net,
             SECRET,
         ))
-        .start()
+        .open()
         .await
         .expect("mallory starts");
+    let mallory_app = mallory_app.ready().await.expect("mallory starts");
 
     let forwarded_vault = client_app
         .remote::<ContextVault>(node_aid(HOST_AID))
@@ -537,13 +544,17 @@ async fn b4_keyed_pool_idle_lru_evicts_quiescent_keys_protects_in_flight_replies
  {
     let barrier = Arc::new(StdMutex::new(None));
     let (host_net, client_net) = peer_pair();
-    let host_app = App::new()
+    let mut host_app = App::begin()
         .test_identity(SimulatedMeshIdentity::new(
             node_aid(HOST_AID),
             deployment(),
             host_net,
             SECRET,
         ))
+        .open()
+        .await
+        .expect("host starts");
+    let pool = host_app
         .actor(
             KeyedAccountActor {
                 balances: HashMap::new(),
@@ -555,23 +566,23 @@ async fn b4_keyed_pool_idle_lru_evicts_quiescent_keys_protects_in_flight_replies
             .supervise()
             .expose_keyed(),
         )
-        .start()
         .await
         .expect("host starts");
+    let host_app = host_app.ready().await.expect("host starts");
 
-    let client_app = App::new()
+    let client_app = App::begin()
         .test_identity(SimulatedMeshIdentity::new(
             node_aid(CLIENT_AID),
             deployment(),
             client_net,
             SECRET,
         ))
-        .start()
+        .open()
         .await
         .expect("client starts");
+    let client_app = client_app.ready().await.expect("client starts");
 
     // 1. Over capacity = 4, 64 sequential quiescent keys succeed via `EvictIdleLru`.
-    let pool: KeyedPoolRef<KeyedAccountActor, String> = host_app.keyed_pool();
     for idx in 0..64_u64 {
         let key = format!("idle-key-{idx}");
         let bal = pool
@@ -647,9 +658,7 @@ async fn b4_keyed_pool_idle_lru_evicts_quiescent_keys_protects_in_flight_replies
     host_app.shutdown().await.expect("host shuts down");
 }
 
-async fn assert_remote_expose_keyed_routes(
-    remote_accounts: &RemoteRef<KeyedAccountActor, SimulatedMeshIdentity>,
-) {
+async fn assert_remote_expose_keyed_routes(remote_accounts: &RemoteRef<KeyedAccountActor>) {
     let mut first_remote = None;
     for _ in 0..50 {
         if let Ok(v) = remote_accounts.credit("remote-acct".to_owned(), 10).await {
@@ -699,9 +708,8 @@ fn patterned(len: usize) -> Bytes {
 }
 
 struct HighAssurancePair {
-    host:
-        RunningApp<(Exposed<BinaryEnvelopeRpc>, ()), (), ConfiguredIdentity<SimulatedMeshIdentity>>,
-    client: RunningApp<(), (), ConfiguredIdentity<SimulatedMeshIdentity>>,
+    host: RunningApp,
+    client: RunningApp,
 }
 
 impl HighAssurancePair {
@@ -716,17 +724,21 @@ impl HighAssurancePair {
             )
             .with_wire_limits(MeshWireLimits::high_assurance())
         };
-        let host = App::new()
+        let mut host = App::begin()
             .test_identity(identity(HOST_AID, host_net))
-            .actor(BinaryEnvelopeRpc::default().expose())
-            .start()
+            .open()
             .await
             .expect("host starts");
-        let client = App::new()
+        host.actor(BinaryEnvelopeRpc::default().expose())
+            .await
+            .expect("host starts");
+        let host = host.ready().await.expect("host starts");
+        let client = App::begin()
             .test_identity(identity(CLIENT_AID, client_net))
-            .start()
+            .open()
             .await
             .expect("client starts");
+        let client = client.ready().await.expect("client starts");
         let pair = Self { host, client };
         let rpc = pair.rpc(CALL_TIMEOUT);
         for _ in 0..50 {
@@ -738,7 +750,7 @@ impl HighAssurancePair {
         pair
     }
 
-    fn rpc(&self, limit: Duration) -> RemoteRef<BinaryEnvelopeRpc, SimulatedMeshIdentity> {
+    fn rpc(&self, limit: Duration) -> RemoteRef<BinaryEnvelopeRpc> {
         self.client
             .remote::<BinaryEnvelopeRpc>(node_aid(HOST_AID))
             .with_timeout(limit)
@@ -859,12 +871,12 @@ async fn b12_wire_limits_beyond_the_network_buffers_refuse_startup_before_openin
         (one_over, 49_153),
     ] {
         let (network, _) = peer_pair();
-        let refused = App::new()
+        let refused = App::begin()
             .test_identity(
                 SimulatedMeshIdentity::new(node_aid(HOST_AID), deployment(), network, SECRET)
                     .with_wire_limits(limits),
             )
-            .start()
+            .open()
             .await
             .expect_err("standard buffers cannot carry these wire limits");
         let StartupError::Mesh {

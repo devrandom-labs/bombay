@@ -25,7 +25,7 @@ fn receive(
     })
 }
 
-fn main() {
+async fn register() -> Result<(), bombay::StartupError> {
     let machine = bombay::prelude::Machine::new(Vec::new(), Door::Closed, receive);
     let stash = bombay::composition::UnlimitedStash::new(machine, |machine, parcel| match parcel {
         Parcel::Arrived(_) if machine.phase() == Door::Closed => {
@@ -34,5 +34,14 @@ fn main() {
         Parcel::Arrived(_) => bombay::composition::StashRoute::Deliver,
         Parcel::Released => bombay::composition::StashRoute::Release,
     });
-    let _application = bombay::App::new().actor(bombay::actors::ActorExt::stop_on_shutdown(stash));
+    let mut app = bombay::App::begin().open().await?;
+    let _parcels = app
+        .actor(bombay::actors::ActorExt::stop_on_shutdown(stash))
+        .await?;
+    app.ready().await?;
+    Ok(())
+}
+
+fn main() {
+    let _ = register;
 }

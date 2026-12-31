@@ -19,14 +19,16 @@ use core::{future::pending, mem::MaybeUninit};
 #[cfg(unix)]
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr as StderrPipe, ChildStdin, ChildStdout, Command};
 use tokio::time::timeout;
 
 #[cfg(target_os = "linux")]
 use crate::ports::process::ParentDeathSignal;
+use crate::ports::process::{
+    ChildStderr, ProcessExitDisposition, ProcessSpawnSpec, TerminationSignal,
+};
 #[cfg(unix)]
 use crate::ports::process::{InheritedDescriptor, ProcessIsolationSession};
-use crate::ports::process::{ProcessExitDisposition, ProcessSpawnSpec, TerminationSignal};
 
 /// Forks tried while other threads keep reopening a target descriptor number.
 #[cfg(unix)]
@@ -42,7 +44,8 @@ pub(super) struct SpawnedProcess {
     pub(super) os_pid: u32,
     pub(super) stdin: Option<ChildStdin>,
     pub(super) stdout: Option<ChildStdout>,
-    pub(super) stderr: Option<ChildStderr>,
+    /// `None` when the spec discards it.
+    pub(super) stderr: Option<StderrPipe>,
 }
 
 impl SpawnedProcess {
@@ -117,7 +120,10 @@ fn build_command(spec: &ProcessSpawnSpec) -> Command {
         .current_dir(&spec.working_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(match spec.stderr {
+            ChildStderr::Credited => Stdio::piped(),
+            ChildStderr::Discarded => Stdio::null(),
+        })
         .kill_on_drop(true);
     for entry in &spec.cleared_env_overrides {
         command.env(&entry.key, &entry.value);

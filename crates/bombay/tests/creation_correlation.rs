@@ -94,7 +94,8 @@ async fn recorded_creation_correlation_rejects_the_original_child_and_keeps_late
             })
             .and(CreateChild::birth(first_id, replay))
             .and(CreateChild::birth(second_id, second));
-        let mut app = App::new().start().await.expect("the application starts");
+        let app = App::begin().open().await.expect("the application starts");
+        let mut app = app.ready().await.expect("the application starts");
         let launched = within(
             app.launch(
                 Creator {

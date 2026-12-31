@@ -9,7 +9,8 @@ use behavior::{
 use core::fmt::Debug;
 
 use bombay_engine::{
-    ActionsOf, ActiveEnvironment, Completion, Driver, DriverError, Environment, SettlementFailure,
+    ActionsOf, Activated, Activation, ActivationRefused, ActiveEnvironment, Completion, Driver,
+    DriverError, Environment, RetirementLoans, SettlementFailure,
 };
 use proptest::prelude::*;
 
@@ -206,9 +207,7 @@ impl Environment<ScriptBehavior> for ScriptEnvironment {
     async fn activate(
         environment: &mut Option<Self>,
         actions: &mut Option<ActionsOf<ScriptBehavior>>,
-        received: &mut Option<
-            Result<(Self::Active, Interpretation<Self::Settlement>), (Self::Error, Self::Residual)>,
-        >,
+        received: &mut Option<Activation<Self, ScriptBehavior>>,
     ) {
         if received.is_some() {
             return;
@@ -225,7 +224,10 @@ impl Environment<ScriptBehavior> for ScriptEnvironment {
                 let active = environment
                     .take()
                     .expect("the script environment remains available");
-                *received = Some(Ok((active, settlement)));
+                *received = Some(Ok(Activated {
+                    active,
+                    interpretation: settlement,
+                }));
             }
             ActivationChoice::Fail => {
                 original
@@ -234,10 +236,10 @@ impl Environment<ScriptBehavior> for ScriptEnvironment {
                 let original = environment
                     .take()
                     .expect("the rejected script environment remains available");
-                *received = Some(Err((
-                    "activation failed",
-                    (original.execution_trace, actions.take()),
-                )));
+                *received = Some(Err(ActivationRefused {
+                    error: "activation failed",
+                    residual: (original.execution_trace, actions.take()),
+                }));
             }
         }
     }
@@ -342,16 +344,17 @@ impl ActiveEnvironment<ScriptBehavior> for ScriptEnvironment {
         ControlFlow::Continue(())
     }
 
-    async fn retire(
-        environment: &mut Option<Self>,
-        actions: &mut Option<ActionsOf<ScriptBehavior>>,
-        interpretation: &mut Option<Interpretation<Self::Settlement>>,
-        source: &mut Option<SourceCustody<Self::Settlement>>,
-        source_index: &mut Option<usize>,
-        ingress: &mut Option<ControlFlow<Never, Option<<ScriptBehavior as Behavior>::Event>>>,
-        settlements: &mut Option<Vec<Self::Settlement>>,
-        received: &mut Option<Self::Residual>,
-    ) {
+    async fn retire(loans: RetirementLoans<'_, Self, ScriptBehavior>) {
+        let RetirementLoans {
+            environment,
+            actions,
+            interpretation,
+            source,
+            source_index,
+            ingress,
+            settlements,
+            received,
+        } = loans;
         if received.is_some()
             || interpretation.is_some()
             || source.is_some()

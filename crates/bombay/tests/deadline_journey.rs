@@ -29,8 +29,12 @@ impl Booking {
 
 #[tokio::test(flavor = "current_thread")]
 async fn deadline_and_inactivity_keep_their_order_and_complete_retirement() {
-    let mut app = App::new()
-        .start()
+    let app = App::begin()
+        .open()
+        .await
+        .expect("an application without registrations starts");
+    let mut app = app
+        .ready()
         .await
         .expect("an application without registrations starts");
     let mut observer = app

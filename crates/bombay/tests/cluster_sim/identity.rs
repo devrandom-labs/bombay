@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::future::{Future, ready};
 use std::num::NonZeroUsize;
-use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -204,10 +203,8 @@ impl Policy {
     }
 }
 
-impl Deref for AuthorityLoan<'_> {
-    type Target = AuthoritySnapshot;
-
-    fn deref(&self) -> &Self::Target {
+impl AsRef<AuthoritySnapshot> for AuthorityLoan<'_> {
+    fn as_ref(&self) -> &AuthoritySnapshot {
         &self.snapshot
     }
 }

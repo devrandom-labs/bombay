@@ -1525,7 +1525,7 @@ async fn forced_retirement_keeps_the_native_commit_and_returns_the_replacement_o
     let pointer = offered.original().as_ptr();
     let replacement = service.execute(offered);
     let calls = async move {
-        let live = Live::start_family(definition, DirectoryConfig::default(), capacity, None).await;
+        let live = Live::start_family(definition, DirectoryConfig::default(), capacity).await;
         let wallet = live.family().entity("wallet".to_owned());
         let client = live.caller();
         let first = wallet.clone();
@@ -1844,7 +1844,6 @@ async fn capacity_one_can_reenter_immediately_after_a_normal_durable_reply() {
             definition,
             DirectoryConfig::default(),
             EntityCapacity::new(one, one).expect("one resident and durable job"),
-            None,
         )
         .await;
         let wallet = live.family().entity("wallet".to_owned());

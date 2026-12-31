@@ -186,3 +186,7 @@ fn commit_in_memory(
     entries.insert(checkpoint.key.clone(), checkpoint.clone());
     Ok(checkpoint)
 }
+
+#[cfg(test)]
+#[path = "../../tests/local_whitebox/topic_checkpoints.rs"]
+mod tests;

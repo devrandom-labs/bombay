@@ -187,7 +187,8 @@ async fn inspect(
     reason = "one actual application trace keeps each refusal, the permitted stop and the joined report contiguous"
 )]
 async fn service_requests_exact_child_stop_and_waits_for_joined_report() {
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app
         .launch(Creator::default().stop_on_shutdown())
         .await

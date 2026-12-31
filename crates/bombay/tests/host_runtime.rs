@@ -37,8 +37,9 @@ impl Turn {
 }
 
 async fn turn_thread() -> Result<ThreadId, Box<dyn Error>> {
-    let app = App::new().actor(Turn).start().await?;
-    let turn: ActorRef<Turn> = app.actor();
+    let mut app = App::begin().open().await?;
+    let turn = app.actor(Turn).await?;
+    let app = app.ready().await?;
     let ran_on = within(turn.thread()).await?;
     app.shutdown().await?;
     Ok(ran_on)
@@ -464,8 +465,9 @@ fn meter() -> (Meter, SnapshotReader<u64>) {
 #[bombay::test]
 async fn a_staged_snapshot_is_published_after_its_turn_and_before_its_answer() {
     let (meter, reader) = meter();
-    let app = App::new().actor(meter).start().await.expect("start");
-    let meter: ActorRef<Meter> = app.actor();
+    let mut app = App::begin().open().await.expect("start");
+    let meter = app.actor(meter).await.expect("start");
+    let app = app.ready().await.expect("start");
 
     let seen_inside = within(meter.add(3)).await.expect("the meter answers");
     assert_eq!(seen_inside, 0, "the transition itself publishes nothing");
@@ -481,12 +483,9 @@ async fn a_staged_snapshot_is_published_after_its_turn_and_before_its_answer() {
 #[bombay::test]
 async fn readers_keep_the_published_value_across_a_supervised_restart() {
     let (meter, reader) = meter();
-    let app = App::new()
-        .actor(meter.supervise())
-        .start()
-        .await
-        .expect("start");
-    let meter: ActorRef<Meter> = app.actor();
+    let mut app = App::begin().open().await.expect("start");
+    let meter = app.actor(meter.supervise()).await.expect("start");
+    let app = app.ready().await.expect("start");
     within(meter.add(5)).await.expect("the meter answers");
     let faulted = within(meter.fault()).await;
     assert!(faulted.is_err());

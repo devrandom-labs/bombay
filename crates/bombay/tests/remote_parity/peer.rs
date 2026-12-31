@@ -3,13 +3,13 @@
 //! `RegisteredActor`/`RemoteActor` + `.expose()` + `app.remote::<A>(peer)` APIs over
 //! real mutual-TLS Zenoh TCP sockets.
 
+use core::fmt;
 use core::num::NonZeroU64;
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::env::{self, VarError};
 use std::io::{self, BufRead as _, Write as _};
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 
@@ -25,9 +25,9 @@ use bombay::ports::identity::{
 };
 use bombay::prelude::*;
 use bombay::remote::{
-    CallOutput, ConfiguredIdentity, ConnectionEndpoints, CredentialSource, DispatchError, Exposed,
-    InboundCall, MeshIdentity, Network, RemoteActor, RemoteCallError, RemoteCaller, RemoteProtocol,
-    RemoteRef, RemoteRefusal, RemoteUncertainty,
+    CallOutput, ConnectionEndpoints, DispatchError, InboundCall, MeshIdentity, Network,
+    RemoteActor, RemoteCallError, RemoteCaller, RemoteProtocol, RemoteRef, RemoteRefusal,
+    RemoteUncertainty,
 };
 use bombay::testing::{SimulatedMeshIdentity, SimulatedProofError};
 use bombay::{
@@ -44,7 +44,6 @@ use super::scenario::{CallSettlement, ParityCase, RuntimeEpochTransition};
 pub(super) const ENV_ROLE: &str = "BOMBAY_PARITY_ROLE";
 pub(super) const ENV_CASE: &str = "BOMBAY_PARITY_CASE";
 pub(super) const ENV_ADDR: &str = "BOMBAY_PARITY_ADDR";
-pub(super) const ENV_CERTS: &str = "BOMBAY_PARITY_CERTS";
 pub(super) const ENV_GENERATION: &str = "BOMBAY_PARITY_GENERATION";
 
 pub(super) const READY_PREFIX: &str = "BOMBAY_PARITY_READY:";
@@ -150,16 +149,8 @@ pub(super) fn parity_deployment() -> DeploymentId {
     DeploymentId::try_from(Box::<str>::from("remote-parity")).expect("valid deployment")
 }
 
-pub(super) fn endpoints_for(certs: &Path, stem: &str, addr: &str) -> ConnectionEndpoints {
-    ConnectionEndpoints {
-        addresses: vec![addr.to_owned()],
-        certificate: CredentialSource::File(certs.join(format!("{stem}-certificate.pem"))),
-        private_key: CredentialSource::File(certs.join(format!("{stem}-private-key.pem"))),
-    }
-}
-
-pub(super) fn roots_for(certs: &Path) -> CredentialSource {
-    CredentialSource::File(certs.join("root-ca.pem"))
+pub(super) fn endpoint(addr: &str) -> ConnectionEndpoints {
+    ConnectionEndpoints::new(vec![addr.to_owned()])
 }
 
 // ---------------------------------------------------------------------------
@@ -263,7 +254,7 @@ pub(super) struct ParityCallerIdentity {
 impl ParityCallerIdentity {
     pub(super) fn new(node: NodeAid, network: Network, mode: Arc<AtomicU8>) -> Self {
         let deployment = parity_deployment();
-        let forged_network = Network::peer(None, None, CredentialSource::Base64(Box::from("")));
+        let forged_network = Network::peer(None, None);
         Self {
             authentic: SimulatedMeshIdentity::new(
                 node.clone(),
@@ -633,11 +624,11 @@ impl RegisteredActor for HostedGatedParity {
     }
 }
 
-struct GatedParityClient<Id: MeshIdentity> {
-    caller: RemoteCaller<Id>,
+struct GatedParityClient {
+    caller: RemoteCaller,
 }
 
-impl<Id: MeshIdentity> Clone for GatedParityClient<Id> {
+impl Clone for GatedParityClient {
     fn clone(&self) -> Self {
         Self {
             caller: self.caller.clone(),
@@ -645,22 +636,37 @@ impl<Id: MeshIdentity> Clone for GatedParityClient<Id> {
     }
 }
 
-impl<Id: MeshIdentity> From<RemoteCaller<Id>> for GatedParityClient<Id> {
-    fn from(caller: RemoteCaller<Id>) -> Self {
+impl From<RemoteCaller> for GatedParityClient {
+    fn from(caller: RemoteCaller) -> Self {
         Self { caller }
     }
 }
 
-impl<Id: MeshIdentity> GatedParityClient<Id> {
-    async fn increment(&self, by: u64) -> Result<u64, RemoteCallError<Id::Error>> {
+impl AsRef<RemoteCaller> for GatedParityClient {
+    fn as_ref(&self) -> &RemoteCaller {
+        &self.caller
+    }
+}
+
+impl fmt::Debug for GatedParityClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GatedParityClient")
+            .field("caller", &self.caller)
+            .finish()
+    }
+}
+
+impl GatedParityClient {
+    async fn increment(&self, by: u64) -> Result<u64, RemoteCallError> {
         self.caller.call("increment", by).await
     }
 
-    async fn hold(&self, call_id: u64, by: u64) -> Result<u64, RemoteCallError<Id::Error>> {
+    async fn hold(&self, call_id: u64, by: u64) -> Result<u64, RemoteCallError> {
         self.caller.call("hold", (call_id, by)).await
     }
 
-    async fn value(&self) -> Result<u64, RemoteCallError<Id::Error>> {
+    async fn value(&self) -> Result<u64, RemoteCallError> {
         self.caller.call("value", ()).await
     }
 }
@@ -674,7 +680,7 @@ async fn dispatch_gated_hold(
     let mut reply_rx = progress.register_reply(call_id);
     let (unread_tx, unread_rx) = oneshot::channel();
     progress.record_dispatched();
-    if let Err(local_err) = ActorRef::local(actor)
+    if let Err(local_err) = calls::local(actor)
         .send(GatedCall::Hold {
             call_id,
             by,
@@ -714,7 +720,7 @@ async fn dispatch_gated_hold(
 
 impl RemoteProtocol for HostedGatedParity {
     const PROTOCOL: &'static str = "HostedGatedParity";
-    type RemoteClient<Id: MeshIdentity> = GatedParityClient<Id>;
+    type RemoteClient = GatedParityClient;
 
     fn operation_permission(method: &str) -> Option<OperationPermission> {
         match method {
@@ -735,7 +741,7 @@ impl RemoteActor for HostedGatedParity {
                 let progress = peer_progress();
                 let call_id = progress.allocate_local_call_id();
                 let rx = progress.register_reply(call_id);
-                ActorRef::local(actor)
+                calls::local(actor)
                     .send(GatedCall::Increment { call_id, by })
                     .await?;
                 let value = rx
@@ -748,7 +754,7 @@ impl RemoteActor for HostedGatedParity {
                 let progress = peer_progress();
                 let call_id = progress.allocate_local_call_id();
                 let rx = progress.register_reply(call_id);
-                ActorRef::local(actor)
+                calls::local(actor)
                     .send(GatedCall::Value { call_id })
                     .await?;
                 let value = rx
@@ -765,9 +771,7 @@ impl RemoteActor for HostedGatedParity {
 // Settlement classification & readiness polling
 // ---------------------------------------------------------------------------
 
-fn classify_outcome<Err: std::error::Error + 'static>(
-    result: Result<u64, RemoteCallError<Err>>,
-) -> CallSettlement {
+fn classify_outcome(result: Result<u64, RemoteCallError>) -> CallSettlement {
     match result {
         Ok(value) => CallSettlement::Completed(value),
         Err(RemoteCallError::Denied(AuthorizationDenial::Forbidden)) => CallSettlement::Denied,
@@ -777,7 +781,7 @@ fn classify_outcome<Err: std::error::Error + 'static>(
     }
 }
 
-async fn await_counter_ready<Id: MeshIdentity>(client: &RemoteRef<ParityCounter, Id>) {
+async fn await_counter_ready(client: &RemoteRef<ParityCounter>) {
     timeout(BOUND, async {
         loop {
             match client.value().await {
@@ -797,7 +801,7 @@ async fn await_counter_ready<Id: MeshIdentity>(client: &RemoteRef<ParityCounter,
     .expect("ParityCounter route becomes ready");
 }
 
-async fn await_sibling_ready<Id: MeshIdentity>(client: &RemoteRef<SiblingParityCounter, Id>) {
+async fn await_sibling_ready(client: &RemoteRef<SiblingParityCounter>) {
     timeout(BOUND, async {
         loop {
             match client.value().await {
@@ -817,7 +821,7 @@ async fn await_sibling_ready<Id: MeshIdentity>(client: &RemoteRef<SiblingParityC
     .expect("SiblingParityCounter route becomes ready");
 }
 
-async fn await_managed_ready<Id: MeshIdentity>(client: &RemoteRef<ManagedParityCounter, Id>) {
+async fn await_managed_ready(client: &RemoteRef<ManagedParityCounter>) {
     timeout(BOUND, async {
         loop {
             match client.value().await {
@@ -837,7 +841,7 @@ async fn await_managed_ready<Id: MeshIdentity>(client: &RemoteRef<ManagedParityC
     .expect("ManagedParityCounter route becomes ready");
 }
 
-async fn await_gated_ready<Id: MeshIdentity>(client: &RemoteRef<HostedGatedParity, Id>) {
+async fn await_gated_ready(client: &RemoteRef<HostedGatedParity>) {
     timeout(BOUND, async {
         loop {
             match client.value().await {
@@ -857,17 +861,13 @@ async fn await_gated_ready<Id: MeshIdentity>(client: &RemoteRef<HostedGatedParit
     .expect("HostedGatedParity route becomes ready");
 }
 
-async fn start_caller_router_with_retry(
-    addr: &str,
-    certs: &Path,
-    mode: Arc<AtomicU8>,
-) -> RunningApp<(), (), ConfiguredIdentity<ParityCallerIdentity>> {
+async fn start_caller_router_with_retry(addr: &str, mode: Arc<AtomicU8>) -> RunningApp {
     let mut attempt = 0_u8;
     loop {
-        let network = Network::router(endpoints_for(certs, "router", addr), None, roots_for(certs));
+        let network = Network::router(endpoint(addr));
         let identity = ParityCallerIdentity::new(parse_aid(CALLER_AID), network, Arc::clone(&mode));
-        match App::new().test_identity(identity).start().await {
-            Ok(app) => return app,
+        match App::begin().test_identity(identity).open().await {
+            Ok(app) => return app.ready().await.expect("caller router declares nothing"),
             Err(error) => {
                 attempt = attempt.saturating_add(1);
                 assert!(
@@ -880,8 +880,8 @@ async fn start_caller_router_with_retry(
     }
 }
 
-pub(super) fn host_identity(addr: &str, certs: &Path, policy: HostPolicy) -> ParityHostIdentity {
-    let network = Network::client(endpoints_for(certs, "recipient", addr), roots_for(certs));
+pub(super) fn host_identity(addr: &str, policy: HostPolicy) -> ParityHostIdentity {
+    let network = Network::client(endpoint(addr));
     ParityHostIdentity {
         inner: SimulatedMeshIdentity::new(
             parse_aid(HOST_AID),
@@ -914,14 +914,13 @@ pub(super) async fn run_from_env() {
     let case_raw = env::var(ENV_CASE).expect("BOMBAY_PARITY_CASE set");
     let case: ParityCase = serde_json::from_str(&case_raw).expect("valid ParityCase JSON");
     let addr = env::var(ENV_ADDR).expect("BOMBAY_PARITY_ADDR set");
-    let certs = PathBuf::from(env::var(ENV_CERTS).expect("BOMBAY_PARITY_CERTS set"));
     let generation: u8 = env::var(ENV_GENERATION).ok().map_or(1, |raw| {
         raw.parse().expect("numeric BOMBAY_PARITY_GENERATION")
     });
 
     match role {
-        PeerRole::Host => run_host(case, &addr, &certs, generation).await,
-        PeerRole::Caller => run_caller(case, &addr, &certs).await,
+        PeerRole::Host => run_host(case, &addr, generation).await,
+        PeerRole::Caller => run_caller(case, &addr).await,
     }
 }
 
@@ -929,36 +928,43 @@ pub(super) async fn run_from_env() {
 // Host peer implementations
 // ---------------------------------------------------------------------------
 
-async fn run_host(case: ParityCase, addr: &str, certs: &Path, generation: u8) {
+async fn run_host(case: ParityCase, addr: &str, generation: u8) {
     match case {
         ParityCase::AuthorizedRoundTrip
         | ParityCase::ForgedProofYieldsUncertainAndNoMutation
         | ParityCase::VolatileRestartAdvancesRuntimeAndFencesStaleTraffic => {
-            run_standard_host(addr, certs, generation, HostPolicy::AllowAll).await;
+            run_standard_host(addr, generation, HostPolicy::AllowAll).await;
         }
         ParityCase::AuthenticatedDenialPreservesState => {
-            run_standard_host(addr, certs, generation, HostPolicy::DenyPrimaryIncrement).await;
+            run_standard_host(addr, generation, HostPolicy::DenyPrimaryIncrement).await;
         }
         ParityCase::AuthorizedStopAndDeniedStopWithSiblingProgress => {
-            run_stop_host(addr, certs, generation).await;
+            run_stop_host(addr, generation).await;
         }
         ParityCase::LostLinkYieldsUncertainAndPreservesCustody => {
-            run_lost_link_host(addr, certs, generation).await;
+            run_lost_link_host(addr, generation).await;
         }
         ParityCase::SaturatedShutdownAndStaleReplayIsolation => {
-            run_saturated_host(addr, certs, generation).await;
+            run_saturated_host(addr, generation).await;
         }
     }
 }
 
-async fn run_standard_host(addr: &str, certs: &Path, generation: u8, policy: HostPolicy) {
-    let app = App::new()
-        .test_identity(host_identity(addr, certs, policy))
-        .actor(ParityCounter::default().expose())
-        .actor(SiblingParityCounter::default().expose())
-        .start()
+async fn run_standard_host(addr: &str, generation: u8, policy: HostPolicy) {
+    let mut app = App::begin()
+        .test_identity(host_identity(addr, policy))
+        .open()
         .await
         .expect("standard parity host starts");
+    let primary_counter = app
+        .actor(ParityCounter::default().expose())
+        .await
+        .expect("standard parity host starts");
+    let sibling_counter = app
+        .actor(SiblingParityCounter::default().expose())
+        .await
+        .expect("standard parity host starts");
+    let app = app.ready().await.expect("standard parity host starts");
     emit_line(
         READY_PREFIX,
         &PeerReady {
@@ -970,16 +976,8 @@ async fn run_standard_host(addr: &str, certs: &Path, generation: u8, policy: Hos
     let mut lines = spawn_stdin_lines();
     let command: HostCommand = read_command(&mut lines).await;
     assert_eq!(command, HostCommand::Shutdown);
-    let primary = app
-        .actor::<ParityCounter, _>()
-        .value()
-        .await
-        .expect("read local counter");
-    let sibling = app
-        .actor::<SiblingParityCounter, _>()
-        .value()
-        .await
-        .expect("read local sibling");
+    let primary = primary_counter.value().await.expect("read local counter");
+    let sibling = sibling_counter.value().await.expect("read local sibling");
     let report = app
         .shutdown_with_report()
         .await
@@ -1004,32 +1002,8 @@ async fn run_standard_host(addr: &str, certs: &Path, generation: u8, policy: Hos
     );
 }
 
-async fn run_stop_host(addr: &str, certs: &Path, generation: u8) {
-    let stop_slot = Arc::new(OnceLock::new());
-    let app = App::new()
-        .test_identity(host_identity(addr, certs, HostPolicy::StopRequiresAdmin))
-        .actor(
-            ManagedParityCounter {
-                value: 0,
-                stop_slot: Arc::clone(&stop_slot),
-            }
-            .expose(),
-        )
-        .actor(SiblingParityCounter::default().expose())
-        .start()
-        .await
-        .expect("stop parity host starts");
-    stop_slot
-        .set(app.stop_handle())
-        .expect("stop handle set once");
-    emit_line(
-        READY_PREFIX,
-        &PeerReady {
-            pid: std::process::id(),
-            role: PeerRole::Host,
-            generation,
-        },
-    );
+/// Prove that a denied stop leaves the host running and that an authorized one stops it.
+async fn follow_stop_script(app: &RunningApp) {
     let mut lines = spawn_stdin_lines();
     let check_cmd: HostCommand = read_command(&mut lines).await;
     assert_eq!(check_cmd, HostCommand::AssertNotStopped);
@@ -1049,13 +1023,44 @@ async fn run_stop_host(addr: &str, certs: &Path, generation: u8) {
     timeout(Duration::from_secs(2), app.stopped())
         .await
         .expect("authorized Stop triggered host StopHandle");
-    let primary = app
-        .actor::<ManagedParityCounter, _>()
-        .value()
+}
+
+async fn run_stop_host(addr: &str, generation: u8) {
+    let stop_slot = Arc::new(OnceLock::new());
+    let mut app = App::begin()
+        .test_identity(host_identity(addr, HostPolicy::StopRequiresAdmin))
+        .open()
         .await
-        .expect("read local managed counter");
-    let sibling = app
-        .actor::<SiblingParityCounter, _>()
+        .expect("stop parity host starts");
+    let managed = app
+        .actor(
+            ManagedParityCounter {
+                value: 0,
+                stop_slot: Arc::clone(&stop_slot),
+            }
+            .expose(),
+        )
+        .await
+        .expect("stop parity host starts");
+    let sibling_counter = app
+        .actor(SiblingParityCounter::default().expose())
+        .await
+        .expect("stop parity host starts");
+    let app = app.ready().await.expect("stop parity host starts");
+    stop_slot
+        .set(app.stop_handle())
+        .expect("stop handle set once");
+    emit_line(
+        READY_PREFIX,
+        &PeerReady {
+            pid: std::process::id(),
+            role: PeerRole::Host,
+            generation,
+        },
+    );
+    follow_stop_script(&app).await;
+    let primary = managed.value().await.expect("read local managed counter");
+    let sibling = sibling_counter
         .value()
         .await
         .expect("read local sibling counter");
@@ -1083,14 +1088,10 @@ async fn run_stop_host(addr: &str, certs: &Path, generation: u8) {
     );
 }
 
-type GatedHostActors = (
-    Exposed<SiblingParityCounter>,
-    (Exposed<HostedGatedParity>, ()),
-);
-type GatedHostApp = RunningApp<GatedHostActors, (), ConfiguredIdentity<ParityHostIdentity>>;
-
 struct GatedHostSetup {
-    app: GatedHostApp,
+    app: RunningApp,
+    gated: ActorRef<HostedGatedParity>,
+    sibling: ActorRef<SiblingParityCounter>,
     gate: ExternalActor<GateProtocol>,
     prefilled: usize,
     admitted_router: tokio::task::JoinHandle<()>,
@@ -1105,17 +1106,20 @@ enum GatePrefill {
 
 async fn start_gated_host_with_sibling(
     addr: &str,
-    certs: &Path,
     capacity: Option<MailboxCapacity>,
     mode: HoldStopMode,
     prefill: GatePrefill,
 ) -> GatedHostSetup {
-    let mut builder = App::new();
+    let mut builder = App::begin();
     if let Some(cap) = capacity {
         builder = builder.mailbox_capacity(cap);
     }
-    let builder = builder.test_identity(host_identity(addr, certs, HostPolicy::AllowAll));
-    let mut admitted_ext = builder
+    let mut app = builder
+        .test_identity(host_identity(addr, HostPolicy::AllowAll))
+        .open()
+        .await
+        .expect("gated host opens");
+    let mut admitted_ext = app
         .external::<AdmittedProtocol>()
         .expect("admitted external actor");
     let admitted_recipient = admitted_ext.recipient();
@@ -1126,9 +1130,7 @@ async fn start_gated_host_with_sibling(
             admitted_progress.record_admitted();
         }
     });
-    let gate = builder
-        .external::<GateProtocol>()
-        .expect("gate external actor");
+    let gate = app.external::<GateProtocol>().expect("gate external actor");
     let gate_recipient = gate.recipient();
     let mut prefilled = 0_usize;
     if prefill == GatePrefill::Prefilled {
@@ -1140,7 +1142,7 @@ async fn start_gated_host_with_sibling(
             Err(TrySendError::Full(_))
         ));
     }
-    let mut replies_ext = builder
+    let mut replies_ext = app
         .external::<GatedReplyProtocol>()
         .expect("reply external actor");
     let reply_recipient = replies_ext.recipient();
@@ -1150,7 +1152,7 @@ async fn start_gated_host_with_sibling(
             progress.deliver_reply(envelope.message);
         }
     });
-    let app = builder
+    let gated = app
         .actor(
             HostedGatedParity(GatedCounterBehavior {
                 value: 0,
@@ -1161,12 +1163,17 @@ async fn start_gated_host_with_sibling(
             })
             .expose(),
         )
-        .actor(SiblingParityCounter::default().expose())
-        .start()
         .await
-        .expect("gated host starts");
+        .expect("gated actor starts");
+    let sibling = app
+        .actor(SiblingParityCounter::default().expose())
+        .await
+        .expect("sibling starts");
+    let app = app.ready().await.expect("gated host starts");
     GatedHostSetup {
         app,
+        gated,
+        sibling,
         gate,
         prefilled,
         admitted_router,
@@ -1178,17 +1185,16 @@ async fn read_gated_value(actor: &ActorRef<HostedGatedParity>) -> u64 {
     let progress = peer_progress();
     let call_id = progress.allocate_local_call_id();
     let rx = progress.register_reply(call_id);
-    ActorRef::local(actor)
+    calls::local(actor)
         .send(GatedCall::Value { call_id })
         .await
         .expect("send local gated value");
     rx.await.expect("receive local gated value")
 }
 
-async fn run_lost_link_host(addr: &str, certs: &Path, generation: u8) {
+async fn run_lost_link_host(addr: &str, generation: u8) {
     let mut setup = start_gated_host_with_sibling(
         addr,
-        certs,
         None,
         HoldStopMode::StayRunning,
         GatePrefill::Prefilled,
@@ -1230,13 +1236,8 @@ async fn run_lost_link_host(addr: &str, certs: &Path, generation: u8) {
     );
     let shutdown_cmd: HostCommand = read_command(&mut lines).await;
     assert_eq!(shutdown_cmd, HostCommand::Shutdown);
-    let primary = read_gated_value(&setup.app.actor::<HostedGatedParity, _>()).await;
-    let sibling = setup
-        .app
-        .actor::<SiblingParityCounter, _>()
-        .value()
-        .await
-        .expect("read local sibling");
+    let primary = read_gated_value(&setup.gated).await;
+    let sibling = setup.sibling.value().await.expect("read local sibling");
     let report = setup
         .app
         .shutdown_with_report()
@@ -1264,11 +1265,11 @@ async fn run_lost_link_host(addr: &str, certs: &Path, generation: u8) {
     );
 }
 
-async fn run_saturated_host(addr: &str, certs: &Path, generation: u8) {
+async fn run_saturated_host(addr: &str, generation: u8) {
     if generation == 1 {
-        run_saturated_host_gen1(addr, certs, generation).await;
+        run_saturated_host_gen1(addr, generation).await;
     } else {
-        run_saturated_host_gen2(addr, certs, generation).await;
+        run_saturated_host_gen2(addr, generation).await;
     }
 }
 
@@ -1292,11 +1293,10 @@ fn verify_saturated_gen1_report(report: &ShutdownReport, progress: &GatedProgres
     progress.committed_value.load(Ordering::Acquire)
 }
 
-async fn run_saturated_host_gen1(addr: &str, certs: &Path, generation: u8) {
+async fn run_saturated_host_gen1(addr: &str, generation: u8) {
     let capacity = MailboxCapacity::new(1).expect("positive mailbox capacity");
     let mut setup = start_gated_host_with_sibling(
         addr,
-        certs,
         Some(capacity),
         HoldStopMode::StopAfterFirst,
         GatePrefill::Prefilled,
@@ -1357,15 +1357,10 @@ async fn run_saturated_host_gen1(addr: &str, certs: &Path, generation: u8) {
     );
 }
 
-async fn run_saturated_host_gen2(addr: &str, certs: &Path, generation: u8) {
-    let setup = start_gated_host_with_sibling(
-        addr,
-        certs,
-        None,
-        HoldStopMode::StayRunning,
-        GatePrefill::Open,
-    )
-    .await;
+async fn run_saturated_host_gen2(addr: &str, generation: u8) {
+    let setup =
+        start_gated_host_with_sibling(addr, None, HoldStopMode::StayRunning, GatePrefill::Open)
+            .await;
     emit_line(
         READY_PREFIX,
         &PeerReady {
@@ -1377,13 +1372,8 @@ async fn run_saturated_host_gen2(addr: &str, certs: &Path, generation: u8) {
     let mut lines = spawn_stdin_lines();
     let cmd: HostCommand = read_command(&mut lines).await;
     assert_eq!(cmd, HostCommand::Shutdown);
-    let primary = read_gated_value(&setup.app.actor::<HostedGatedParity, _>()).await;
-    let sibling = setup
-        .app
-        .actor::<SiblingParityCounter, _>()
-        .value()
-        .await
-        .expect("read gen-2 sibling");
+    let primary = read_gated_value(&setup.gated).await;
+    let sibling = setup.sibling.value().await.expect("read gen-2 sibling");
     let report = setup
         .app
         .shutdown_with_report()
@@ -1417,10 +1407,9 @@ async fn run_saturated_host_gen2(addr: &str, certs: &Path, generation: u8) {
 
 async fn dispatch_caller_case(
     case: ParityCase,
-    caller: &RunningApp<(), (), ConfiguredIdentity<ParityCallerIdentity>>,
+    caller: &RunningApp,
     mode: &Arc<AtomicU8>,
     addr: &str,
-    certs: &Path,
     lines: &mut mpsc::Receiver<String>,
 ) -> (Vec<CallSettlement>, RuntimeEpochTransition) {
     match case {
@@ -1442,11 +1431,11 @@ async fn dispatch_caller_case(
             (settlements, RuntimeEpochTransition::Stable)
         }
         ParityCase::VolatileRestartAdvancesRuntimeAndFencesStaleTraffic => (
-            caller_volatile_restart(caller, addr, certs, lines).await,
+            caller_volatile_restart(caller, addr, lines).await,
             RuntimeEpochTransition::Advanced,
         ),
         ParityCase::AuthorizedStopAndDeniedStopWithSiblingProgress => (
-            caller_authorized_stop(caller, addr, certs, lines).await,
+            caller_authorized_stop(caller, addr, lines).await,
             RuntimeEpochTransition::Stable,
         ),
         ParityCase::LostLinkYieldsUncertainAndPreservesCustody => (
@@ -1454,15 +1443,15 @@ async fn dispatch_caller_case(
             RuntimeEpochTransition::Stable,
         ),
         ParityCase::SaturatedShutdownAndStaleReplayIsolation => (
-            caller_saturated_shutdown(caller, addr, certs, lines).await,
+            caller_saturated_shutdown(caller, addr, lines).await,
             RuntimeEpochTransition::Advanced,
         ),
     }
 }
 
-async fn run_caller(case: ParityCase, addr: &str, certs: &Path) {
+async fn run_caller(case: ParityCase, addr: &str) {
     let mode = Arc::new(AtomicU8::new(ProofMode::Authentic as u8));
-    let caller = start_caller_router_with_retry(addr, certs, Arc::clone(&mode)).await;
+    let caller = start_caller_router_with_retry(addr, Arc::clone(&mode)).await;
     emit_line(
         READY_PREFIX,
         &PeerReady {
@@ -1473,7 +1462,7 @@ async fn run_caller(case: ParityCase, addr: &str, certs: &Path) {
     );
     let mut lines = spawn_stdin_lines();
     let (settlements, transition) =
-        dispatch_caller_case(case, &caller, &mode, addr, certs, &mut lines).await;
+        dispatch_caller_case(case, &caller, &mode, addr, &mut lines).await;
     caller
         .shutdown()
         .await
@@ -1490,9 +1479,7 @@ async fn run_caller(case: ParityCase, addr: &str, certs: &Path) {
     );
 }
 
-async fn caller_authorized_round_trip(
-    caller: &RunningApp<(), (), ConfiguredIdentity<ParityCallerIdentity>>,
-) -> Vec<CallSettlement> {
+async fn caller_authorized_round_trip(caller: &RunningApp) -> Vec<CallSettlement> {
     let counter = caller.remote::<ParityCounter>(parse_aid(HOST_AID));
     let sibling = caller.remote::<SiblingParityCounter>(parse_aid(HOST_AID));
     await_counter_ready(&counter).await;
@@ -1503,9 +1490,7 @@ async fn caller_authorized_round_trip(
     vec![s1, s2, s3]
 }
 
-async fn caller_authenticated_denial(
-    caller: &RunningApp<(), (), ConfiguredIdentity<ParityCallerIdentity>>,
-) -> Vec<CallSettlement> {
+async fn caller_authenticated_denial(caller: &RunningApp) -> Vec<CallSettlement> {
     let counter = caller.remote::<ParityCounter>(parse_aid(HOST_AID));
     let sibling = caller.remote::<SiblingParityCounter>(parse_aid(HOST_AID));
     await_counter_ready(&counter).await;
@@ -1515,10 +1500,7 @@ async fn caller_authenticated_denial(
     vec![s1, s2]
 }
 
-async fn caller_forged_proof(
-    caller: &RunningApp<(), (), ConfiguredIdentity<ParityCallerIdentity>>,
-    mode: &Arc<AtomicU8>,
-) -> Vec<CallSettlement> {
+async fn caller_forged_proof(caller: &RunningApp, mode: &Arc<AtomicU8>) -> Vec<CallSettlement> {
     let counter = caller.remote::<ParityCounter>(parse_aid(HOST_AID));
     await_counter_ready(&counter).await;
     let forged_ref = counter.clone().with_timeout(SHORT_TIMEOUT);
@@ -1529,36 +1511,30 @@ async fn caller_forged_proof(
     vec![s1, s2]
 }
 
-async fn start_stale_caller(
-    addr: &str,
-    certs: &Path,
-) -> (
-    RunningApp<(), (), ConfiguredIdentity<ParityCallerIdentity>>,
-    Arc<AtomicU8>,
-) {
+async fn start_stale_caller(addr: &str) -> (RunningApp, Arc<AtomicU8>) {
     let stale_mode = Arc::new(AtomicU8::new(ProofMode::Authentic as u8));
-    let network = Network::client(endpoints_for(certs, "caller", addr), roots_for(certs));
+    let network = Network::client(endpoint(addr));
     let identity =
         ParityCallerIdentity::new(parse_aid(ADMIN_AID), network, Arc::clone(&stale_mode));
-    let app = App::new()
+    let app = App::begin()
         .test_identity(identity)
-        .start()
+        .open()
         .await
         .expect("stale caller starts");
+    let app = app.ready().await.expect("stale caller starts");
     (app, stale_mode)
 }
 
 async fn caller_volatile_restart(
-    caller: &RunningApp<(), (), ConfiguredIdentity<ParityCallerIdentity>>,
+    caller: &RunningApp,
     addr: &str,
-    certs: &Path,
     lines: &mut mpsc::Receiver<String>,
 ) -> Vec<CallSettlement> {
     let first_cmd: CallerCommand = read_command(lines).await;
     let CallerCommand::CacheAndIncrement { by } = first_cmd else {
         panic!("expected CacheAndIncrement, got {first_cmd:?}");
     };
-    let (stale_caller, stale_mode) = start_stale_caller(addr, certs).await;
+    let (stale_caller, stale_mode) = start_stale_caller(addr).await;
     let live_ref = caller.remote::<ParityCounter>(parse_aid(HOST_AID));
     let stale_ref = stale_caller
         .remote::<ParityCounter>(parse_aid(HOST_AID))
@@ -1589,21 +1565,21 @@ async fn caller_volatile_restart(
 }
 
 async fn caller_authorized_stop(
-    caller: &RunningApp<(), (), ConfiguredIdentity<ParityCallerIdentity>>,
+    caller: &RunningApp,
     addr: &str,
-    certs: &Path,
     lines: &mut mpsc::Receiver<String>,
 ) -> Vec<CallSettlement> {
-    let admin_app = App::new()
+    let admin_app = App::begin()
         .test_identity(SimulatedMeshIdentity::new(
             parse_aid(ADMIN_AID),
             parity_deployment(),
-            Network::client(endpoints_for(certs, "caller", addr), roots_for(certs)),
+            Network::client(endpoint(addr)),
             SECRET,
         ))
-        .start()
+        .open()
         .await
         .expect("admin caller starts");
+    let admin_app = admin_app.ready().await.expect("admin caller starts");
     let denied_cmd: CallerCommand = read_command(lines).await;
     assert_eq!(denied_cmd, CallerCommand::StopPhaseDenied);
     let denied_managed = caller.remote::<ManagedParityCounter>(parse_aid(HOST_AID));
@@ -1632,7 +1608,7 @@ async fn caller_authorized_stop(
 }
 
 async fn caller_lost_link(
-    caller: &RunningApp<(), (), ConfiguredIdentity<ParityCallerIdentity>>,
+    caller: &RunningApp,
     lines: &mut mpsc::Receiver<String>,
 ) -> Vec<CallSettlement> {
     let start_cmd: CallerCommand = read_command(lines).await;
@@ -1665,14 +1641,13 @@ async fn caller_lost_link(
 }
 
 async fn caller_saturated_shutdown(
-    caller: &RunningApp<(), (), ConfiguredIdentity<ParityCallerIdentity>>,
+    caller: &RunningApp,
     addr: &str,
-    certs: &Path,
     lines: &mut mpsc::Receiver<String>,
 ) -> Vec<CallSettlement> {
     let sat_cmd: CallerCommand = read_command(lines).await;
     assert_eq!(sat_cmd, CallerCommand::SaturateFour);
-    let (stale_caller, stale_mode) = start_stale_caller(addr, certs).await;
+    let (stale_caller, stale_mode) = start_stale_caller(addr).await;
     let live_ref = caller
         .remote::<HostedGatedParity>(parse_aid(HOST_AID))
         .with_timeout(Duration::from_secs(10));

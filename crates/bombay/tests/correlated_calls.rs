@@ -126,9 +126,10 @@ impl Ledger {
 type LedgerProtocol = <StopOnShutdown<Ledger> as Behavior>::Protocol;
 
 async fn running() -> RunningApp {
-    within(App::new().start())
+    let app = within(App::begin().open())
         .await
-        .expect("the application starts")
+        .expect("the application starts");
+    within(app.ready()).await.expect("the application starts")
 }
 
 async fn launched_ledger(application: &mut RunningApp) -> ActorEndpoint<LedgerProtocol> {
@@ -314,8 +315,8 @@ async fn termination_ends_the_wait_of_a_call_the_stopped_actor_never_read() {
     assert_eq!(answered, None);
     let report = retiring.await;
     // The shutdown request overtook the admitted call: the actor retired
-    // without reading it, and the unanswered token never wakes its caller.
-    // The report keeps the unread original until it is dropped.
+    // without reading it. The report keeps the unread original until it is
+    // dropped, at which point dropping the Reply token declines the call.
     assert_eq!(report.actors().len(), 1);
     assert_eq!(report.actors()[0].unread_count(), 1);
     assert_eq!(report.actors()[0].address(), ledger.address());
@@ -331,5 +332,5 @@ async fn termination_ends_the_wait_of_a_call_the_stopped_actor_never_read() {
     drop(report);
     assert_eq!(disposals.load(Ordering::Acquire), 1);
     let polled = waiting.as_mut().now_or_never();
-    assert!(polled.is_none());
+    assert!(matches!(polled, Some(Err(CallError::Declined))));
 }

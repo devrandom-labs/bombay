@@ -1,6 +1,6 @@
 use crate::address::MailAddr;
 use crate::capabilities::ApplicationCapabilities;
-use crate::local::timers::{LocalTimers, TimerError};
+use crate::local::timers::{LocalTimers, QueueExhausted, TimerError};
 use behavior::{
     ActionItem, Behavior, EventPath, Here, InjectEvent, InterpretItem, ItemSettlement, Protocol,
 };
@@ -45,25 +45,18 @@ where
                         id: request.id,
                         generation: request.generation,
                     }),
-                    Err(crate::local::timers::TimerError::GenerationExhausted) => {
-                        ItemSettlement::Rejected {
-                            item: request,
-                            reason: ScheduleAtRejection::QueueGenerationExhausted,
-                        }
-                    }
-                    Err(crate::local::timers::TimerError::SequenceExhausted) => {
-                        ItemSettlement::Rejected {
-                            item: request,
-                            reason: ScheduleAtRejection::QueueSequenceExhausted,
-                        }
-                    }
-                    Err(crate::local::timers::TimerError::DeadlineOverflow) => {
-                        unreachable!("absolute scheduling does not add a relative deadline")
-                    }
+                    Err(QueueExhausted::Generation) => ItemSettlement::Rejected {
+                        item: request,
+                        reason: ScheduleAtRejection::QueueGenerationExhausted,
+                    },
+                    Err(QueueExhausted::Sequence) => ItemSettlement::Rejected {
+                        item: request,
+                        reason: ScheduleAtRejection::QueueSequenceExhausted,
+                    },
                 }
             };
             *input = None;
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -103,19 +96,17 @@ where
                         id: request.id,
                         generation: request.generation,
                     }),
-                    Err(crate::local::timers::TimerError::DeadlineOverflow) => {
-                        ItemSettlement::Rejected {
-                            item: request,
-                            reason: ScheduleAfterRejection::DeadlineOverflow,
-                        }
-                    }
-                    Err(crate::local::timers::TimerError::GenerationExhausted) => {
+                    Err(TimerError::DeadlineOverflow) => ItemSettlement::Rejected {
+                        item: request,
+                        reason: ScheduleAfterRejection::DeadlineOverflow,
+                    },
+                    Err(TimerError::Exhausted(QueueExhausted::Generation)) => {
                         ItemSettlement::Rejected {
                             item: request,
                             reason: ScheduleAfterRejection::QueueGenerationExhausted,
                         }
                     }
-                    Err(crate::local::timers::TimerError::SequenceExhausted) => {
+                    Err(TimerError::Exhausted(QueueExhausted::Sequence)) => {
                         ItemSettlement::Rejected {
                             item: request,
                             reason: ScheduleAfterRejection::QueueSequenceExhausted,
@@ -124,7 +115,7 @@ where
                 }
             };
             *input = None;
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -134,7 +125,7 @@ trait TimerDestination<Path>: timer::TimerTarget {
     fn schedule_at<Event>(
         timers: &mut LocalTimers<Event>,
         request: timer::ScheduleAt<Self>,
-    ) -> Result<(), TimerError>
+    ) -> Result<(), QueueExhausted>
     where
         Event: InjectEvent<timer::TimerElapsed<Self>, Path>;
 
@@ -150,7 +141,7 @@ impl<Path> TimerDestination<Path> for TimerId {
     fn schedule_at<Event>(
         timers: &mut LocalTimers<Event>,
         request: ScheduleAt,
-    ) -> Result<(), TimerError>
+    ) -> Result<(), QueueExhausted>
     where
         Event: InjectEvent<TimerElapsed, Path>,
     {
@@ -172,7 +163,7 @@ impl<Path: EventPath> TimerDestination<Path> for Here {
     fn schedule_at<Event>(
         timers: &mut LocalTimers<Event>,
         request: OwnedScheduleAt,
-    ) -> Result<(), TimerError>
+    ) -> Result<(), QueueExhausted>
     where
         Event: InjectEvent<OwnedTimerElapsed, Path>,
     {

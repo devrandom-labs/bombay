@@ -2,9 +2,7 @@
 
 use std::sync::PoisonError;
 
-use serde::de::DeserializeOwned;
-
-use super::super::envelope::{self, DecodedReply};
+use super::super::envelope::{self, DecodedReply, EncodedReply};
 use super::super::mesh::{
     Mesh, MeshIdentity, RemoteCallError, RemoteRefusal, RemoteUncertainty, VerifiedReply,
     VerifiedReplyKind,
@@ -12,7 +10,7 @@ use super::super::mesh::{
 use super::recheck::CachedRouteCheck;
 use super::{
     PreSendAuthority, PreSendAuthoritySource, QueryOperationKind, ReplyCollectionContext,
-    ResolvedRoute,
+    ResolvedRoute, RouteDomain,
 };
 use crate::domain::wire::query::{
     ExpectedEpoch, OwnedResponderAuthority, OwnershipEpoch, ReplyObservation,
@@ -78,7 +76,7 @@ pub(super) fn settle_refreshed_route<Id: MeshIdentity>(
     resolved: &ResolvedRoute,
     binding: &RequestBinding,
     auth: Option<&OwnedResponderAuthority>,
-) -> Result<(), RemoteCallError<Id::Error>> {
+) -> Result<(), RemoteCallError> {
     let Some(auth) = auth else {
         return Ok(());
     };
@@ -107,7 +105,7 @@ pub(super) fn validate_pre_send_authority<Id: MeshIdentity>(
     auth: Option<OwnedResponderAuthority>,
     expected_epoch: ExpectedEpoch,
     kind: QueryOperationKind,
-) -> Result<PreSendAuthority, RemoteCallError<Id::Error>> {
+) -> Result<PreSendAuthority, RemoteCallError> {
     match auth {
         None => {
             if mesh.mode() == DeploymentMode::Production || expected_epoch != ExpectedEpoch::Any {
@@ -210,7 +208,7 @@ pub(super) fn build_preliminary_binding<Id: MeshIdentity>(
     method: &'static str,
     permission: OperationPermission,
     resolved: &ResolvedRoute,
-) -> Result<RequestBinding, RemoteCallError<Id::Error>> {
+) -> Result<RequestBinding, RemoteCallError> {
     let named = |field, cause| RemoteCallError::Refused(RemoteRefusal::Name { field, cause });
     let operation =
         OperationName::try_from(Box::from(method)).map_err(|cause| named("method", cause))?;
@@ -221,11 +219,19 @@ pub(super) fn build_preliminary_binding<Id: MeshIdentity>(
     let identity = mesh.identity_ref();
     let grant_issuer = identity.grant_issuer(&resolved.target_node, &protocol);
     let authority_revision = identity.authority_revision(&resolved.target_node, &protocol);
+    let (caller, deployment, tenant) = match &resolved.domain {
+        RouteDomain::Mesh => (mesh.caller_ref(), identity.deployment(), identity.tenant()),
+        RouteDomain::Dialed {
+            caller,
+            deployment,
+            tenant,
+        } => (caller, deployment, tenant),
+    };
     let binding = RequestBinding {
-        caller: mesh.caller_ref().clone(),
-        deployment: identity.deployment().clone(),
+        caller: caller.clone(),
+        deployment: deployment.clone(),
         scope: RequestScope {
-            tenant: identity.tenant().clone(),
+            tenant: tenant.clone(),
             actor: ScopedActorId {
                 controller: PrincipalAid::from(resolved.target_node.clone()),
                 name: actor,
@@ -259,10 +265,10 @@ pub(super) fn build_preliminary_binding<Id: MeshIdentity>(
     Ok(binding)
 }
 
-pub(super) fn classify_verified_reply<Id: MeshIdentity, Output: DeserializeOwned>(
+pub(super) fn classify_verified_reply<Id: MeshIdentity>(
     context: &ReplyCollectionContext<'_, Id>,
     verified: &VerifiedReply,
-) -> ReplyObservation<Output, RemoteUncertainty<Id::Error>> {
+) -> ReplyObservation<EncodedReply, RemoteUncertainty> {
     let authority = match resolve_reply_authority(
         context.mesh,
         context.binding,
@@ -296,10 +302,8 @@ pub(super) fn classify_verified_reply<Id: MeshIdentity, Output: DeserializeOwned
             })
         }
         VerifiedReplyKind::Reply => {
-            let decoded = match envelope::decode_reply_frame::<Output>(
-                &verified.protected,
-                context.binding,
-            ) {
+            let decoded = match envelope::decode_reply_encoded(&verified.protected, context.binding)
+            {
                 Ok(decoded) => decoded,
                 Err(cause) => {
                     return ReplyObservation::Refused(RemoteUncertainty::Envelope(cause));

@@ -1,7 +1,9 @@
 //! Native binding from Entity lifecycle effects to Bombay incarnations.
 
-use core::future::{Future, IntoFuture};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::future::{Future, IntoFuture, pending, poll_fn};
+use core::pin::{Pin, pin};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::task::Poll;
 use core::time::Duration;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, OnceLock, Weak};
@@ -9,23 +11,24 @@ use std::sync::{Arc, OnceLock, Weak};
 #[cfg(feature = "durable")]
 use crate::observe::{Observation, Publisher, pair};
 use behavior::{
-    Behavior, BehaviorBase, BehaviorMessage, BehaviorSettlements, BirthMode,
-    ChildOccurrenceProduct, ClassifySettlement, Here, Ingress, InjectEvent, Never, Protocol,
+    Behavior, BehaviorBase, BehaviorMessage, BehaviorSettlements, BirthMode, ClassifySettlement,
+    Here, Ingress, InjectEvent, Never, Protocol,
 };
 use behavior_actors::ShutdownRequested;
-use communication::Config;
+use communication::UserPriority;
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::sync::{AcquireError, Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::task::unconstrained;
+use tokio::time::sleep_until;
 
 use crate::ActorRetirementReport;
 use crate::address::{ApplicationAddresses, MailAddr};
-use crate::capabilities::children::{
-    ChildBindings, ChildBindingsIn, RetireChildTasks, RuntimeChildBindings,
-};
+use crate::capabilities::children::{BindActor, ChildBindings, ChildBindingsIn, RetireChildTasks};
 use crate::capabilities::interpreters::{NativeCapabilities, NativeConstruction, NativeHost};
 use crate::capabilities::{ActionInterpreter, ApplicationCapabilityInputs, NoParent};
-use crate::launch::{OwnedActor, SpawnError, spawn_owned_entity_with};
+use crate::launch::{OwnedActor, SpawnError, residual_mut, spawn_owned_entity_with};
 use crate::local::endpoint::{ActorRef, request_actor_shutdown};
+use crate::local::environment::LocalResidual;
 use crate::local::ingress::ResidentActivity;
 use crate::local::mailbox::MailboxCapacity;
 use crate::local::settlement::{ActionSettlementOf, CommitActions};
@@ -35,12 +38,14 @@ use crate::topology::{AppSpaces, Hosts};
 use super::HydrationTiming;
 use super::family::{
     Entities, EntityCapacity, EntityDefinition, EntityMetricState, EntityRetirementFailure,
+    ResidentRetention,
 };
+use super::runtime::{DepartureShield, Eviction};
 #[cfg(feature = "durable")]
-use super::runtime::{DurableFamilyControl, WorkRequest};
+use super::runtime::{DrainRequest, DurableFamilyControl, FamilyJobs};
 use super::{
     Activated, ActivationId, EntityActivationError, EntityId, FenceFailure, LocalEntityRuntime,
-    RetirementMode,
+    Residency, RetirementMode,
 };
 
 type NativeEntityActor<B> = OwnedActor<B, ()>;
@@ -51,8 +56,28 @@ pub(crate) struct EntityLaunch<B> {
     allocations: ApplicationAddresses,
     behavior: B,
     mailbox_capacity: MailboxCapacity,
+    activity: Arc<ResidentActivity>,
     #[cfg(feature = "durable")]
     work: Option<WorkLaunch>,
+}
+
+/// Who sent one command, and the lane it takes once its incarnation is active.
+///
+/// Commands waiting for an activation are delivered in arrival order: the lane
+/// matters from the mailbox on.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CommandOrigin {
+    pub(crate) address: MailAddr,
+    pub(crate) priority: UserPriority,
+}
+
+impl From<MailAddr> for CommandOrigin {
+    fn from(address: MailAddr) -> Self {
+        Self {
+            address,
+            priority: UserPriority::Normal,
+        }
+    }
 }
 
 /// A behavior stack the application runtime can launch as one Entity incarnation.
@@ -73,6 +98,7 @@ impl<B> NativeEntity for B
 where
     B: BehaviorSettlements<Protocol: Protocol<Addr = MailAddr>, Ph = Never>
         + BehaviorBase
+        + BindActor
         + Send
         + 'static,
     B::Error: Send + 'static,
@@ -81,7 +107,7 @@ where
     B::Event: InjectEvent<ShutdownRequested, Here> + Send + 'static,
     B::Sends: Send + 'static,
     BehaviorMessage<B>: Send + 'static,
-    <B::Birth as BirthMode>::Child: ChildOccurrenceProduct<RuntimeChildBindings> + Send + 'static,
+    <B::Birth as BirthMode>::Child: Send + 'static,
     ChildBindings<B>: ChildBindingsIn<B, AppSpaces> + RetireChildTasks + Send + 'static,
     ActionInterpreter<NativeCapabilities<B, AppSpaces, NoParent, ChildBindings<B>>>:
         CommitActions<B, Retired = ()> + Send + 'static,
@@ -94,6 +120,7 @@ where
             allocations,
             behavior,
             mailbox_capacity,
+            activity,
             #[cfg(feature = "durable")]
             work,
         } = launch;
@@ -104,7 +131,7 @@ where
         };
         let actor = spawn_owned_entity_with(
             Hosts::<B::Protocol>::space(spaces.as_ref()),
-            Config::new(mailbox_capacity.get()),
+            mailbox_capacity.config(),
             address,
             behavior,
             move |control, terminal_reports, timers, observations| {
@@ -126,7 +153,8 @@ where
                             terminal_reports,
                         },
                         bindings,
-                    );
+                    )
+                    .with_resident(activity);
                 #[cfg(feature = "durable")]
                 let capabilities = capabilities.with_entity_work(work);
                 ActionInterpreter::new(capabilities)
@@ -184,32 +212,22 @@ struct WorkLaunch {
 #[cfg(feature = "durable")]
 pub struct HydrationHost(());
 
-#[cfg(feature = "durable")]
-#[derive(Clone, Debug)]
-pub(crate) struct HostIdentity {
-    pub(crate) deployment: crate::ports::identity::DeploymentId,
-    pub(crate) holder: crate::domain::placement::Holder,
-}
-
 #[derive(Clone)]
 pub(crate) struct EntityHost {
     pub(crate) allocations: ApplicationAddresses,
     pub(crate) executor: Handle,
     pub(crate) mailbox_capacity: MailboxCapacity,
-    #[cfg(feature = "durable")]
-    pub(crate) identity: Option<Arc<HostIdentity>>,
 }
 
 #[cfg(feature = "durable")]
 pub(crate) struct EntityWork {
     pub(super) activation: ActivationId,
     pub(crate) retirement: Observation<()>,
-    family: Box<dyn Fn(WorkRequest) + Send + Sync>,
+    drain: DrainRequest,
     executor: Handle,
-    jobs: Arc<Semaphore>,
-    activity: Option<Arc<ResidentActivity>>,
+    jobs: Arc<FamilyJobs>,
+    activity: Arc<ResidentActivity>,
     pub(super) scans: Scans,
-    pub(super) identity: Option<Arc<HostIdentity>>,
 }
 
 #[cfg(feature = "durable")]
@@ -236,19 +254,24 @@ impl EntityWork {
         if self.retirement.try_get().is_some() {
             return None;
         }
-        Arc::clone(&self.jobs).try_acquire_owned().ok()
+        self.jobs.reserve()
     }
 
     pub(super) fn spawn(&self, operation: impl Future<Output = ()> + Send + 'static) {
-        (self.family)(WorkRequest::Register(self.executor.spawn(operation)));
+        self.jobs.track(self.executor.spawn(operation));
     }
 
-    pub(super) fn drain(&self) {
-        (self.family)(WorkRequest::Drain);
+    /// Close this activation to further commands.
+    pub(super) async fn drain(&self) {
+        self.drain.settled().await;
     }
 
     pub(super) fn begin_in_flight_work(&self) -> crate::local::ingress::InFlightWorkGuard {
-        ResidentActivity::begin_work(self.activity.as_ref())
+        ResidentActivity::begin_work(Some(&self.activity))
+    }
+
+    pub(super) fn activity_clone(&self) -> Arc<ResidentActivity> {
+        Arc::clone(&self.activity)
     }
 }
 
@@ -259,14 +282,22 @@ where
     actor: NativeEntityActor<D::Behavior>,
     resident: OwnedSemaphorePermit,
     retiring: Arc<AtomicBool>,
+    activity: Arc<ResidentActivity>,
+}
+
+/// One command an incarnation still held when it ended.
+struct UnreadCommand<Command> {
+    origin: CommandOrigin,
+    command: Command,
 }
 
 struct ResidentWatch<Id> {
     watch_id: EntityId<Id>,
+    activation: ActivationId,
     termination: crate::observe::Observation<crate::termination::Termination<MailAddr>>,
     retiring: Arc<AtomicBool>,
     idle_after: Option<Duration>,
-    activity: Option<Arc<ResidentActivity>>,
+    activity: Arc<ResidentActivity>,
 }
 
 pub(crate) struct BombayEntityRuntime<D>
@@ -278,12 +309,14 @@ where
     allocations: ApplicationAddresses,
     hydrations: Arc<Semaphore>,
     residents: Arc<Semaphore>,
+    retention: ResidentRetention,
+    eviction_wait: Duration,
     metrics: Arc<EntityMetricState>,
     executor: Handle,
     mailbox_capacity: MailboxCapacity,
+    became_idle: Arc<Notify>,
+    waiting_activations: Arc<AtomicUsize>,
     self_exit_target: Option<Arc<OnceLock<Weak<Entities<D>>>>>,
-    #[cfg(feature = "durable")]
-    pub(super) identity: Option<Arc<HostIdentity>>,
     #[cfg(feature = "durable")]
     family: Option<Weak<dyn DurableFamilyControl<D::Id>>>,
 }
@@ -299,15 +332,79 @@ where
             allocations: self.allocations.clone(),
             hydrations: Arc::clone(&self.hydrations),
             residents: Arc::clone(&self.residents),
+            retention: self.retention,
+            eviction_wait: self.eviction_wait,
             metrics: Arc::clone(&self.metrics),
             executor: self.executor.clone(),
             mailbox_capacity: self.mailbox_capacity,
+            became_idle: Arc::clone(&self.became_idle),
+            waiting_activations: Arc::clone(&self.waiting_activations),
             self_exit_target: self.self_exit_target.clone(),
-            #[cfg(feature = "durable")]
-            identity: self.identity.clone(),
             #[cfg(feature = "durable")]
             family: self.family.clone(),
         }
+    }
+}
+
+struct QueuedActivation<'a> {
+    counter: &'a AtomicUsize,
+    notify: &'a Notify,
+}
+
+impl<'a> QueuedActivation<'a> {
+    fn enter(counter: &'a AtomicUsize, notify: &'a Notify) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self { counter, notify }
+    }
+
+    fn current(&self) -> usize {
+        self.counter.load(Ordering::SeqCst).max(1)
+    }
+}
+
+impl Drop for QueuedActivation<'_> {
+    fn drop(&mut self) {
+        let previous = self.counter.fetch_sub(1, Ordering::SeqCst);
+        if previous > 1 {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EvictionProgress {
+    NotYet,
+    InFlight,
+}
+
+/// Maximum grace window during which an already-departing prompt slot shields
+/// idle siblings from redundant eviction; past this bound an idle sibling is
+/// evicted so a slow `retired()` hook never starves newcomers.
+const PROMPT_DEPARTURE_GRACE: Duration = Duration::from_millis(100);
+
+fn next_shield_deadline(grace: Duration) -> Option<tokio::time::Instant> {
+    (!grace.is_zero())
+        .then(|| tokio::time::Instant::now().checked_add(grace))
+        .flatten()
+}
+
+async fn sleep_until_optional(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(instant) => sleep_until(instant).await,
+        None => pending().await,
+    }
+}
+
+async fn poll_ready_permit<F, E>(
+    mut permit: Pin<&mut F>,
+    on_closed: fn() -> E,
+) -> Option<Result<OwnedSemaphorePermit, E>>
+where
+    F: Future<Output = Result<OwnedSemaphorePermit, AcquireError>>,
+{
+    match poll_fn(|cx| Poll::Ready(permit.as_mut().poll(cx))).await {
+        Poll::Ready(acquired) => Some(acquired.map_err(|_closed| on_closed())),
+        Poll::Pending => None,
     }
 }
 
@@ -329,12 +426,14 @@ where
         allocations,
         hydrations: Arc::new(Semaphore::new(capacity.concurrent_hydrations().get())),
         residents: Arc::new(Semaphore::new(capacity.residents().get())),
+        retention: capacity.retention(),
+        eviction_wait: capacity.eviction_wait(),
         metrics,
         executor,
         mailbox_capacity,
+        became_idle: Arc::new(Notify::new()),
+        waiting_activations: Arc::new(AtomicUsize::new(0)),
         self_exit_target: None,
-        #[cfg(feature = "durable")]
-        identity: None,
         #[cfg(feature = "durable")]
         family: None,
     }
@@ -352,12 +451,6 @@ where
         self
     }
     #[cfg(feature = "durable")]
-    pub(super) fn with_identity(mut self, identity: Option<Arc<HostIdentity>>) -> Self {
-        self.identity = identity;
-        self
-    }
-
-    #[cfg(feature = "durable")]
     pub(super) fn bind_family(mut self, family: Weak<dyn DurableFamilyControl<D::Id>>) -> Self {
         self.family = Some(family);
         self
@@ -365,6 +458,118 @@ where
 
     async fn hydrate_permit(&self) -> Hydration {
         Hydration::acquire(&self.hydrations, &self.metrics).await
+    }
+
+    /// Take a resident slot for `newcomer`, evicting an idle resident if need be.
+    async fn resident_permit(
+        &self,
+        newcomer: &EntityId<D::Id>,
+    ) -> Result<OwnedSemaphorePermit, EntityActivationError<D::HydrationError, D::Behavior>> {
+        match Arc::clone(&self.residents).try_acquire_owned() {
+            Ok(permit) => return Ok(permit),
+            Err(TryAcquireError::Closed) => return Err(EntityActivationError::FamilyStopped),
+            Err(TryAcquireError::NoPermits) => {}
+        }
+        let family = match self.retention {
+            ResidentRetention::EvictIdle => self
+                .self_exit_target
+                .as_ref()
+                .and_then(|target| target.get().and_then(Weak::upgrade)),
+            ResidentRetention::RefuseWhenFull => None,
+        };
+        let Some(family) = family else {
+            return Err(self.resident_capacity());
+        };
+        // Register in `waiting_activations` before joining the semaphore's FIFO
+        // queue so any concurrent newcomer arriving after this task queues sees
+        // our pending slot demand immediately.
+        let waiter = QueuedActivation::enter(&self.waiting_activations, &self.became_idle);
+        let mut permit = pin!(unconstrained(Arc::clone(&self.residents).acquire_owned()));
+        let closed = || EntityActivationError::FamilyStopped;
+        if let Some(ready) = poll_ready_permit(permit.as_mut(), closed).await {
+            return ready;
+        }
+        drop(family);
+        let deadline = tokio::time::Instant::now().checked_add(self.eviction_wait);
+        let shield_grace = PROMPT_DEPARTURE_GRACE.min(self.eviction_wait / 4);
+        let mut shield_until = next_shield_deadline(shield_grace);
+        let mut progress = EvictionProgress::NotYet;
+        loop {
+            let notified = self.became_idle.notified();
+            let mut notified = pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(ready) = poll_ready_permit(permit.as_mut(), closed).await {
+                return ready;
+            }
+            let Some(family) = self
+                .self_exit_target
+                .as_ref()
+                .and_then(|target| target.get().and_then(Weak::upgrade))
+            else {
+                return Err(EntityActivationError::FamilyStopped);
+            };
+            let shield = match shield_until {
+                Some(until) if tokio::time::Instant::now() < until => DepartureShield::ShieldPrompt,
+                _ => {
+                    shield_until = None;
+                    DepartureShield::EvictUnshielded
+                }
+            };
+            let step = family.evict_idle_for_waiters(newcomer, waiter.current(), shield);
+            drop(family);
+            match step {
+                Eviction::ShuttingDown => return Err(EntityActivationError::FamilyStopped),
+                Eviction::Begun => {
+                    progress = EvictionProgress::InFlight;
+                    shield_until = next_shield_deadline(shield_grace);
+                }
+                Eviction::Underway => {
+                    progress = EvictionProgress::InFlight;
+                }
+                Eviction::NoneIdle => {
+                    if let Some(ready) = poll_ready_permit(permit.as_mut(), closed).await {
+                        return ready;
+                    }
+                    if progress == EvictionProgress::NotYet {
+                        return Err(self.resident_capacity());
+                    }
+                }
+            }
+            if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                if let Some(ready) = poll_ready_permit(permit.as_mut(), closed).await {
+                    return ready;
+                }
+                return Err(self.resident_capacity());
+            }
+            let grace_wake = matches!(step, Eviction::Begun | Eviction::Underway)
+                .then_some(shield_until)
+                .flatten();
+            tokio::select! {
+                biased;
+                acquired = permit.as_mut() => {
+                    return acquired.map_err(|_closed| EntityActivationError::FamilyStopped);
+                }
+                () = &mut notified => {}
+                () = sleep_until_optional(grace_wake) => {}
+                () = sleep_until_optional(deadline) => {
+                    if let Some(ready) = poll_ready_permit(permit.as_mut(), closed).await {
+                        return ready;
+                    }
+                    return Err(self.resident_capacity());
+                }
+            }
+        }
+    }
+
+    #[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
+    pub(super) const fn resident_permits(&self) -> &Arc<Semaphore> {
+        &self.residents
+    }
+
+    fn resident_capacity(&self) -> EntityActivationError<D::HydrationError, D::Behavior> {
+        self.metrics.capacity_refused();
+        EntityActivationError::ResidentCapacity
     }
 
     fn spawn_resident_watcher(&self, watch: ResidentWatch<D::Id>) {
@@ -375,32 +580,70 @@ where
         let termination = watch.termination.into_future();
         self.executor.spawn(async move {
             tokio::pin!(termination);
-            match (watch.idle_after, watch.activity) {
-                (Some(after), Some(act)) => loop {
-                    let deadline = act.deadline(after);
+            let act = watch.activity;
+            if let Some(after) = watch.idle_after {
+                loop {
+                    let idle = async {
+                        match act.deadline(after) {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => pending().await,
+                        }
+                    };
                     tokio::select! {
                         _ended = &mut termination => break,
-                        () = tokio::time::sleep_until(deadline) => {
+                        () = idle => {
                             if act.has_in_flight_work() {
                                 act.touch();
                                 continue;
                             }
-                            if tokio::time::Instant::now() >= act.deadline(after) {
+                            if act
+                                .deadline(after)
+                                .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+                            {
                                 break;
                             }
                         }
                     }
-                },
-                _ => {
-                    let _ended = termination.await;
                 }
+            } else {
+                let _ended = termination.await;
             }
             if !watch.retiring.load(Ordering::Acquire)
                 && let Some(entities) = target_cell.get().and_then(Weak::upgrade)
             {
-                let _passivation = entities.passivate(watch.watch_id.get());
+                // By now the entity may have a new incarnation, which has its own watcher.
+                let _passivation = entities.passivate_activation(&watch.watch_id, watch.activation);
             }
         });
+    }
+
+    /// Give the commands an ended incarnation never read to the next one.
+    fn move_unread(
+        &self,
+        id: &EntityId<D::Id>,
+        unread: Vec<UnreadCommand<BehaviorMessage<D::Behavior>>>,
+    ) {
+        let Some(entities) = self
+            .self_exit_target
+            .as_ref()
+            .and_then(|target| target.get().and_then(Weak::upgrade))
+        else {
+            return;
+        };
+        if unread.is_empty() {
+            return;
+        }
+        let entity = entities.entity(id.get().clone());
+        drop(self.spawn(async move {
+            for UnreadCommand { origin, command } in unread {
+                // A command that nobody takes any more is dropped and declines its reply.
+                drop(
+                    entity
+                        .admit_live(origin.priority, origin.address, command)
+                        .await,
+                );
+            }
+        }));
     }
 
     #[cfg(feature = "durable")]
@@ -408,7 +651,7 @@ where
         &self,
         id: EntityId<D::Id>,
         activation: ActivationId,
-        activity: Option<Arc<ResidentActivity>>,
+        activity: Arc<ResidentActivity>,
     ) -> Option<WorkLaunch> {
         let family = self.family.as_ref()?.upgrade()?;
         let binding = family.bind_work(id, activation)?;
@@ -418,11 +661,10 @@ where
             work: EntityWork {
                 activation,
                 retirement,
-                family: binding.family,
+                drain: binding.drain,
                 executor: self.executor.clone(),
                 jobs: binding.jobs,
                 activity,
-                identity: self.identity.clone(),
                 scans: Scans {
                     permits: Arc::clone(&self.hydrations),
                     metrics: Arc::clone(&self.metrics),
@@ -436,7 +678,7 @@ impl<D> LocalEntityRuntime<D::Id, BehaviorMessage<D::Behavior>> for BombayEntity
 where
     D: EntityDefinition,
 {
-    type Origin = MailAddr;
+    type Origin = CommandOrigin;
     type Endpoint = ActorRef<<D::Behavior as Behavior>::Protocol>;
     type Lease = NativeEntityLease<D>;
     type ActivationError = EntityActivationError<D::HydrationError, D::Behavior>;
@@ -452,31 +694,46 @@ where
         task.await
     }
 
+    fn abort(task: &Self::Task) {
+        task.abort();
+    }
+
+    fn residency(lease: &Self::Lease) -> Residency {
+        if lease.activity.is_completing_last_turn() {
+            return Residency::CompletingTurn;
+        }
+        if lease.activity.has_in_flight_work() {
+            return Residency::Busy;
+        }
+        lease
+            .activity
+            .deadline(Duration::ZERO)
+            .map_or(Residency::Busy, |since| Residency::Idle { since })
+    }
+
+    fn residency_changed(&self) {
+        if self.waiting_activations.load(Ordering::SeqCst) > 0 {
+            self.became_idle.notify_waiters();
+        }
+    }
+
     async fn activate(
         &self,
         entity_id: EntityId<D::Id>,
         activation: ActivationId,
     ) -> Result<Activated<Self::Endpoint, Self::Lease>, Self::ActivationError> {
-        let resident = Arc::clone(&self.residents)
-            .try_acquire_owned()
-            .map_err(|cause| {
-                assert_eq!(
-                    cause,
-                    TryAcquireError::NoPermits,
-                    "the resident semaphore remains open"
-                );
-                self.metrics.capacity_refused();
-                EntityActivationError::ResidentCapacity
-            })?;
-        let idle_after = self.definition.idle_timeout();
-        let activity = idle_after.map(|_| Arc::new(ResidentActivity::new()));
-        #[cfg(not(feature = "durable"))]
-        let _ = activation;
+        let resident = self.resident_permit(&entity_id).await?;
+        let activity = Arc::new(ResidentActivity::with_idle_wakeup(
+            crate::local::ingress::IdleWakeup::new(
+                Arc::clone(&self.waiting_activations),
+                Arc::clone(&self.became_idle),
+            ),
+        ));
         #[cfg(feature = "durable")]
         let work = match self.definition.hydration_timing(HydrationHost(())) {
             HydrationTiming::Activation => None,
             HydrationTiming::Replay => Some(
-                self.entity_work(entity_id.clone(), activation, activity.clone())
+                self.entity_work(entity_id.clone(), activation, Arc::clone(&activity))
                     .ok_or(EntityActivationError::ActivationEnded)?,
             ),
         };
@@ -511,7 +768,8 @@ where
                 address,
                 allocations: self.allocations.clone(),
                 behavior,
-                mailbox_capacity: self.mailbox_capacity,
+                mailbox_capacity: self.definition.mailbox(self.mailbox_capacity),
+                activity: Arc::clone(&activity),
                 #[cfg(feature = "durable")]
                 work,
             },
@@ -526,17 +784,22 @@ where
         let retiring = Arc::new(AtomicBool::new(false));
         self.spawn_resident_watcher(ResidentWatch {
             watch_id,
+            activation,
             termination: actor.actor.termination_observation(),
             retiring: Arc::clone(&retiring),
-            idle_after,
-            activity: activity.clone(),
+            idle_after: self.definition.idle_timeout(),
+            activity: Arc::clone(&activity),
         });
         Ok(Activated {
-            endpoint: actor.actor.clone().with_entity_activity(activity),
+            endpoint: actor
+                .actor
+                .clone()
+                .with_entity_activity(Some(Arc::clone(&activity))),
             lease: NativeEntityLease {
                 actor,
                 resident,
                 retiring,
+                activity,
             },
         })
     }
@@ -558,7 +821,7 @@ where
         command: BehaviorMessage<D::Behavior>,
     ) -> Result<(), BehaviorMessage<D::Behavior>> {
         endpoint
-            .send_from(origin, command)
+            .send_at(origin.priority, origin.address, command)
             .await
             .map_err(crate::SendError::into_message)
     }
@@ -608,8 +871,25 @@ where
         // and resident permit remain owned outside that user call.
 
         let failure = match joined {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
                 let retired = catch_unwind(AssertUnwindSafe(|| {
+                    let unread = residual_mut(&mut outcome)
+                        .map(LocalResidual::take_unread)
+                        .unwrap_or_default();
+                    let moved = unread
+                        .into_iter()
+                        .filter_map(|unread| {
+                            let priority = self.definition.moves_unread(&unread.message)?;
+                            Some(UnreadCommand {
+                                origin: CommandOrigin {
+                                    address: unread.from,
+                                    priority,
+                                },
+                                command: unread.message,
+                            })
+                        })
+                        .collect();
+                    self.move_unread(entity_id, moved);
                     drop(outcome);
                     self.definition
                         .retired(entity_id, activation_id, Ok(()), retirement_report);
@@ -737,6 +1017,7 @@ mod tests {
                 allocations: addresses,
                 behavior: DeliveryLedger::default().stop_on_shutdown(),
                 mailbox_capacity: MailboxCapacity::new(2).expect("two native Entity slots"),
+                activity: Arc::new(ResidentActivity::new()),
                 #[cfg(feature = "durable")]
                 work: None,
             },
@@ -768,7 +1049,7 @@ mod tests {
                 LocalResidual::Retired {
                     resources:
                         RetirementResources {
-                            ingress: Drained { user, .. },
+                            ingress: Drained { high, normal, .. },
                             descendant_report,
                             capability_failures,
                             retirement_failures,
@@ -777,12 +1058,20 @@ mod tests {
                     ..
                 },
             additional_failures,
+            retirement_panics,
             ..
         }) = joined
         else {
             panic!("the original native task returns complete custody");
         };
-        let accepted: Vec<_> = behavior.base().received.iter().chain(user.iter()).collect();
+        assert!(retirement_panics.is_empty());
+        assert!(high.is_empty(), "this mailbox has no high lane");
+        let accepted: Vec<_> = behavior
+            .base()
+            .received
+            .iter()
+            .chain(normal.iter())
+            .collect();
         assert_eq!(accepted.len(), identities.len());
         for (index, (delivery, identity)) in accepted.iter().zip(identities).enumerate() {
             assert_eq!(delivery.from, origin);
@@ -805,12 +1094,14 @@ mod tests {
         assert!(ptr::eq(values.as_ptr(), identity));
     }
 
+    /// What one retired notification says about its actor task.
+    struct JoinedTask {
+        joined: Result<(), JoinError>,
+        report: ActorRetirementReport,
+    }
+
     struct LedgerDefinition {
-        #[expect(
-            clippy::type_complexity,
-            reason = "The runtime owner retains the original join result and its assessment without an extra wrapper."
-        )]
-        retired: Mutex<Option<oneshot::Sender<(Result<(), JoinError>, ActorRetirementReport)>>>,
+        retired: Mutex<Option<oneshot::Sender<JoinedTask>>>,
         destroyed: Mutex<Option<oneshot::Sender<Deliveries>>>,
     }
 
@@ -862,7 +1153,10 @@ mod tests {
                 .expect("retirement custody")
                 .take()
                 .expect("one native retirement");
-            let published = sender.send((joined, retirement_report));
+            let published = sender.send(JoinedTask {
+                joined,
+                report: retirement_report,
+            });
             assert!(published.is_ok());
         }
     }
@@ -932,7 +1226,7 @@ mod tests {
         let native_values = vec![101, 103];
         let native_allocation = native_values.as_ptr();
         let native_delivery = runtime
-            .deliver(native_endpoint.clone(), from, native_values)
+            .deliver(native_endpoint.clone(), from.into(), native_values)
             .await;
         assert!(native_delivery.is_ok());
         let direct_values = vec![107, 109];
@@ -978,7 +1272,10 @@ mod tests {
         assert_eq!(notified, Ok(Exit::Normal));
         assert_eq!(runtime.residents.available_permits(), 1);
         assert_eq!(runtime.hydrations.available_permits(), 1);
-        let (joined, retirement_report) = retired_receiver
+        let JoinedTask {
+            joined,
+            report: retirement_report,
+        } = retired_receiver
             .await
             .expect("original native join result and its assessment");
         assert_eq!(
@@ -1079,7 +1376,7 @@ mod tests {
                 assert_ne!(&endpoint, old);
             }
             let admitted = runtime
-                .deliver(endpoint.clone(), standard.address(), values)
+                .deliver(endpoint.clone(), standard.address().into(), values)
                 .await;
             assert!(admitted.is_ok());
             let fenced = runtime.fence(endpoint.clone()).await;
@@ -1096,7 +1393,10 @@ mod tests {
                     RetirementMode::Graceful,
                 )
                 .await;
-            let (joined, retirement_report) = retired_receiver
+            let JoinedTask {
+                joined,
+                report: retirement_report,
+            } = retired_receiver
                 .await
                 .expect("original native join result and report");
             assert!(retired.is_ok());
@@ -1186,35 +1486,28 @@ mod tests {
         }
     }
 
+    /// One forced notification, with the termination seen while it ran.
+    struct ForcedNotice {
+        id: EntityId<u64>,
+        activation: ActivationId,
+        reason: DrainFailure,
+        endpoint: ActorRef<ShutdownConversionActor>,
+        termination: Poll<Termination<MailAddr>>,
+    }
+
+    /// One retired notification.
+    struct RetiredNotice {
+        id: EntityId<u64>,
+        activation: ActivationId,
+        actor: JoinedTask,
+    }
+
     struct ShutdownConversionDefinition {
         retirement_fault: Mutex<Option<Box<dyn Any + Send>>>,
         entries: Arc<Vec<u64>>,
         endpoint: Mutex<Option<ActorRef<ShutdownConversionActor>>>,
-        #[expect(
-            clippy::type_complexity,
-            reason = "The forced notification retains its original identity, endpoint, reason, and live termination observation."
-        )]
-        forced: Mutex<
-            Vec<(
-                EntityId<u64>,
-                ActivationId,
-                DrainFailure,
-                ActorRef<ShutdownConversionActor>,
-                Poll<Termination<MailAddr>>,
-            )>,
-        >,
-        #[expect(
-            clippy::type_complexity,
-            reason = "The retired notification owns the original identity, the original join result and its assessment."
-        )]
-        retirement: Mutex<
-            Option<(
-                EntityId<u64>,
-                ActivationId,
-                Result<(), JoinError>,
-                ActorRetirementReport,
-            )>,
-        >,
+        forced: Mutex<Vec<ForcedNotice>>,
+        retirement: Mutex<Option<RetiredNotice>>,
     }
 
     impl EntityDefinition for ShutdownConversionDefinition {
@@ -1256,7 +1549,13 @@ mod tests {
             self.forced
                 .lock()
                 .expect("outside callback observation owner")
-                .push((*id, activation, reason, endpoint, observation));
+                .push(ForcedNotice {
+                    id: *id,
+                    activation,
+                    reason,
+                    endpoint,
+                    termination: observation,
+                });
         }
         fn retired(
             &self,
@@ -1269,7 +1568,14 @@ mod tests {
                 .retirement
                 .lock()
                 .expect("outside application callback owner")
-                .replace((*id, activation, joined, retirement_report));
+                .replace(RetiredNotice {
+                    id: *id,
+                    activation,
+                    actor: JoinedTask {
+                        joined,
+                        report: retirement_report,
+                    },
+                });
             assert!(prior.is_none());
             let fault = self
                 .retirement_fault
@@ -1303,6 +1609,7 @@ mod tests {
                     entries: Arc::clone(&inputs),
                 },
                 mailbox_capacity: MailboxCapacity::default(),
+                activity: Arc::new(ResidentActivity::new()),
                 #[cfg(feature = "durable")]
                 work: None,
             },
@@ -1342,7 +1649,12 @@ mod tests {
                     acquired_ingress,
                     resources:
                         RetirementResources {
-                            ingress: Drained { control, user },
+                            ingress:
+                                Drained {
+                                    control,
+                                    high,
+                                    normal,
+                                },
                             descendants: (),
                             descendant_report,
                             capability_failures,
@@ -1353,6 +1665,7 @@ mod tests {
                         },
                 },
             additional_failures,
+            retirement_panics,
             completion:
                 Completion::RetirementRequested(LocalRetirementRequest::OwnerCancellation(
                     OwnerCancellation,
@@ -1373,7 +1686,9 @@ mod tests {
         assert!(rejected_conversion.is_err());
         assert_eq!(behavior.entries.as_ptr(), allocation);
         assert_eq!(behavior.entries.as_slice(), [17, 43]);
-        assert!(settlements.is_empty() && control.is_empty() && user.is_empty());
+        assert!(retirement_panics.is_empty());
+        assert!(settlements.is_empty() && control.is_empty());
+        assert!(high.is_empty() && normal.is_empty());
         assert_eq!(
             descendant_report,
             ActorRetirementReport::new(
@@ -1446,7 +1761,16 @@ mod tests {
             .expect("callback follows exact actor join")
             .take();
         // Every lease/actor operation is settled before the final failure oracle.
-        let Some((returned_id, returned_activation, Ok(()), retirement_report)) = acquired else {
+        let Some(RetiredNotice {
+            id: returned_id,
+            activation: returned_activation,
+            actor:
+                JoinedTask {
+                    joined: Ok(()),
+                    report: retirement_report,
+                },
+        }) = acquired
+        else {
             panic!("actual native callback receives its original join result")
         };
         assert_eq!(
@@ -1508,8 +1832,15 @@ mod tests {
             .forced
             .lock()
             .expect("callback and join are complete");
-        let [(forced_id, forced_activation, forced_reason, endpoint, Poll::Pending)] =
-            forced.as_slice()
+        let [
+            ForcedNotice {
+                id: forced_id,
+                activation: forced_activation,
+                reason: forced_reason,
+                endpoint,
+                termination: Poll::Pending,
+            },
+        ] = forced.as_slice()
         else {
             panic!("the forced notification observes the actual live actor before shutdown/join");
         };
@@ -1573,6 +1904,7 @@ mod tests {
                 hydration_failures: 0,
                 launch_failures: 2,
                 capacity_refusals: 0,
+                evicted_idle: 0,
                 forced_retirements: 0,
                 peak_hydrations: 1,
                 residents: 0,

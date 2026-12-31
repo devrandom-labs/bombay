@@ -1,5 +1,4 @@
-//! `App::serve`: the router is built once from the running application, a
-//! refused bind or startup serves nothing, and shutdown refuses new work while
+//! `RunningApp::serve`: a refused bind or startup serves nothing and retires the actors, and shutdown refuses new work while
 //! the admitted prefix drains.
 
 #![cfg(feature = "axum")]
@@ -11,7 +10,9 @@ use behavior_actors::ShutdownRequested;
 use bombay::behavior::{
     ActiveTurn, Behavior, BehaviorBase, EventLayer, MessageProtocol, NoBirths, User,
 };
-use bombay::http::Router;
+use bombay::http::{
+    BoundLocalIpcAddr, LocalIpcBindError, LocalIpcEndpoint, LoopbackIpcPolicy, Router,
+};
 use bombay::prelude::*;
 use bombay::{LocalClient, MailboxCapacity, ServeError, StopHandle, TrySendError};
 use core::mem;
@@ -20,7 +21,6 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use tokio::sync::oneshot;
 use tokio::task::yield_now;
 
 type StallReceipts = MessageProtocol<MailAddr, u8>;
@@ -136,10 +136,9 @@ struct LiveDrain {
 }
 
 impl LiveDrain {
-    fn of(app: &RunningApp<(DrainRoot, ())>) -> Self {
+    fn of(app: &RunningApp, root: &ActorRef<DrainRoot>) -> Self {
         Self {
-            root: app
-                .actor::<DrainRoot, _>()
+            root: root
                 .recipient()
                 .expect("a single actor has an exact recipient"),
             receipts: app.external().expect("stall receipts open"),
@@ -158,23 +157,21 @@ async fn axum_shutdown_refuses_new_work_while_the_admitted_prefix_drains() {
         shutdown: None,
         destroyed: Arc::clone(&destroyed),
     };
-    let (published, live) = oneshot::channel();
-    let serving =
-        App::new()
-            .mailbox_capacity(capacity)
-            .actor(root)
-            .serve(ANY_LOOPBACK, move |app| {
-                let sent = published.send(LiveDrain::of(app));
-                assert!(sent.is_ok(), "the router hands off its live root authority");
-                Router::new()
-            });
+    let mut app = App::begin()
+        .mailbox_capacity(capacity)
+        .open()
+        .await
+        .expect("the application opens");
+    let root = app.actor(root).await.expect("the root starts");
+    let app = app.ready().await.expect("the application is ready");
+    let LiveDrain {
+        root,
+        mut receipts,
+        caller,
+        stop,
+    } = LiveDrain::of(&app, &root);
+    let serving = app.serve(ANY_LOOPBACK, Router::new());
     let exercise = async {
-        let LiveDrain {
-            root,
-            mut receipts,
-            caller,
-            stop,
-        } = live.await.expect("serving builds its router");
         caller
             .send(&root, DrainCommand::Stall(receipts.recipient()))
             .await
@@ -272,29 +269,54 @@ impl Root {
     }
 }
 
+/// Open an application with one counting root.
+async fn counted(initialized: &Arc<AtomicUsize>) -> (RunningApp, ActorRef<StopOnShutdown<Root>>) {
+    let mut app = within(App::begin().open())
+        .await
+        .expect("the application opens");
+    let root = within(app.actor(Root::counting(initialized).stop_on_shutdown()))
+        .await
+        .expect("the root starts");
+    let app = within(app.ready()).await.expect("the application is ready");
+    (app, root)
+}
+
+/// The runtime destroyed every root started so far: only the test counts now.
+fn assert_retired(initialized: &Arc<AtomicUsize>) {
+    assert_eq!(Arc::strong_count(initialized), 1);
+}
+
+/// The loopback endpoint of `address`, whose router is built after the bind.
+fn endpoint(address: SocketAddr) -> LocalIpcEndpoint {
+    LocalIpcEndpoint::LoopbackV4Only {
+        port: address.port(),
+        policy: LoopbackIpcPolicy::default(),
+    }
+}
+
 #[tokio::test]
-async fn axum_router_receives_the_running_application_exactly_once() {
+async fn axum_router_is_built_from_the_bound_address_exactly_once() {
     let initialized = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&calls);
+    let (app, root) = counted(&initialized).await;
+    assert!(
+        root.recipient().is_some(),
+        "a single actor is reached through its exact recipient"
+    );
+    let stop = app.stop_handle();
 
-    let served = within(
-        App::new()
-            .actor(Root::counting(&initialized).stop_on_shutdown())
-            .serve(ANY_LOOPBACK, move |app| {
-                observed.fetch_add(1, Ordering::SeqCst);
-                let root = app.actor::<StopOnShutdown<Root>, _>();
-                assert!(
-                    root.recipient().is_some(),
-                    "a single actor is reached through its exact recipient"
-                );
-                let stop = app.stop_handle();
-                stop.stop();
-                // A repeated request stays the one retained stop.
-                stop.stop();
-                Router::new()
-            }),
-    )
+    let served = within(app.serve_local_ipc(endpoint(ANY_LOOPBACK), move |bound| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        assert!(matches!(
+            bound,
+            BoundLocalIpcAddr::LoopbackV4(address) if address.port() != 0
+        ));
+        stop.stop();
+        // A repeated request stays the one retained stop.
+        stop.stop();
+        Router::new()
+    }))
     .await;
 
     served.expect("a requested stop ends serving and the root retires clean");
@@ -303,58 +325,70 @@ async fn axum_router_receives_the_running_application_exactly_once() {
 }
 
 #[tokio::test]
-async fn bind_failure_does_not_activate_or_build_the_router() {
+async fn bind_failure_retires_the_application_and_does_not_build_the_router() {
     let occupied = listening(ANY_LOOPBACK).expect("test port binds");
     let address = occupied.local_addr().expect("bound address is available");
     let initialized = Arc::new(AtomicUsize::new(0));
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&calls);
 
-    let refused = within(
-        App::new()
-            .actor(Root::counting(&initialized).stop_on_shutdown())
-            .serve(address, move |_| {
-                observed.fetch_add(1, Ordering::SeqCst);
-                Router::new()
-            }),
-    )
+    let (app, _root) = counted(&initialized).await;
+    let refused = within(app.serve_local_ipc(endpoint(address), move |_bound| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        Router::new()
+    }))
     .await;
-
-    let Err(ServeError::Bind(error)) = refused else {
-        panic!("the occupied address must reject a second listener");
+    let Err(ServeError::LocalIpcBind {
+        error: LocalIpcBindError::Io(error),
+        shutdown: Ok(()),
+    }) = refused
+    else {
+        panic!("the occupied endpoint must reject a second listener: {refused:?}");
     };
     assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
-    assert_eq!(initialized.load(Ordering::SeqCst), 0);
+    assert_retired(&initialized);
+
+    let (app, _root) = counted(&initialized).await;
+    let refused = within(app.serve(address, Router::new())).await;
+    let Err(ServeError::Bind {
+        error,
+        shutdown: Ok(()),
+    }) = refused
+    else {
+        panic!("the occupied address must reject a second listener: {refused:?}");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+    assert_retired(&initialized);
+    assert_eq!(initialized.load(Ordering::SeqCst), 2);
     drop(occupied);
 }
 
 #[tokio::test]
-async fn startup_refusal_releases_the_listener_without_building_the_router() {
+async fn startup_refusal_retires_the_earlier_actor_and_holds_no_listener() {
     let address = free_loopback_address();
     let initialized = Arc::new(AtomicUsize::new(0));
-    let calls = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&calls);
 
-    let refused = within(
-        App::new()
-            .actor(Root::counting(&initialized).stop_on_shutdown())
-            .actor(Root::counting(&initialized).stop_on_shutdown())
-            .serve(address, move |_| {
-                observed.fetch_add(1, Ordering::SeqCst);
-                Router::new()
-            }),
-    )
-    .await;
-
-    let Err(ServeError::Startup(StartupError::DuplicateActor { actor, started })) = refused else {
+    let mut app = within(App::begin().open())
+        .await
+        .expect("the application opens");
+    within(app.actor(Root::counting(&initialized).stop_on_shutdown()))
+        .await
+        .expect("the first registration starts");
+    let refused = within(app.actor(Root::counting(&initialized).stop_on_shutdown())).await;
+    let Err(StartupError::DuplicateActor { actor, started }) = refused else {
         panic!("the repeated registration must refuse startup");
     };
     assert_eq!(actor, core::any::type_name::<StopOnShutdown<Root>>());
-    // Duplicates are refused before any actor starts.
-    assert!(started.actors().is_empty());
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
-    assert_eq!(initialized.load(Ordering::SeqCst), 0);
-    let rebound = listening(address).expect("the refused startup released its listener");
+    // The earlier registration was running, so its retirement is reported.
+    assert_eq!(started.actors().len(), 1);
+    assert_retired(&initialized);
+    assert!(matches!(
+        within(app.ready()).await,
+        Err(StartupError::RolledBack)
+    ));
+    // The refused duplicate itself never ran.
+    assert_eq!(initialized.load(Ordering::SeqCst), 1);
+    let rebound = listening(address).expect("the refused startup holds no listener");
     assert_eq!(rebound.local_addr().ok(), Some(address));
 }

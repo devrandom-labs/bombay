@@ -42,9 +42,8 @@ use super::super::super::peer_discovery::{DiscoveryPublication, encode_gateway_d
 use super::super::{
     Admission, CallOutput, Exposure, InboundCall, InboundRefusal, Mesh, MeshCloseError,
     MeshIdentity, RemoteCallError, RemoteCaller, RemoteRefusal, RemoteUncertainty, Responder,
-    Retaining, RouteCompleteness, actor_key, node_key, retaining,
+    Retaining, RouteCompleteness, retaining,
 };
-use super::network_support::certificates::{Holder, deployment_roots, endpoints};
 use super::network_support::network::reserve_listener;
 use super::{
     BOUND, CALLER, Counting, Double, GATEWAY, Gated, Meshes, NODE, Node, OTHER, OTHER_GATEWAY,
@@ -64,6 +63,7 @@ use crate::domain::auth::{
 };
 use crate::domain::wire::key::{self, QueryKey};
 use crate::local::endpoint::ActorRef;
+use crate::ports::identity::ActorHost;
 use crate::ports::identity::{
     ActorName, AuthorityTime, AuthorizationDenial, DeploymentId, DeploymentMode, EvidenceClaims,
     ForwardingProvenance, IdentityAssurance, NodeAid, OperationName, OperationPermission,
@@ -71,8 +71,13 @@ use crate::ports::identity::{
     TenantId, VerificationContext, VerificationEpoch, VerificationFailure, VerificationInput,
 };
 use crate::prelude::RemoteActor as _;
+use crate::remote::ConnectionEndpoints;
 use crate::remote::{Network, request_binding};
+use crate::remote_adapter::ExposureReach;
 use crate::remote_adapter::envelope::{self, EnvelopeError};
+use crate::remote_adapter::keys::{actor_key, node_key};
+use crate::remote_adapter::query_execution::LocalDelivery;
+use crate::remote_adapter::test_pool::{pooled, steps};
 use crate::testing::{SimulatedMeshIdentity, SimulatedProofError};
 use crate::{
     ActorFailureAssessment, ActorNotificationReceipts, App, ExternalActor, MailAddr,
@@ -653,8 +658,8 @@ impl MeshIdentity for CountingVerifyIdentity {
 
 fn assert_substituted_outcomes(
     field: CorrelationField,
-    honest: &Result<u64, RemoteCallError<SimulatedProofError>>,
-    bypass: &Result<u64, RemoteCallError<SimulatedProofError>>,
+    honest: &Result<u64, RemoteCallError>,
+    bypass: &Result<u64, RemoteCallError>,
 ) {
     assert!(
         matches!(
@@ -727,8 +732,8 @@ async fn r04_direct_field_substitutions() {
     let host_addr = bound_locator(&host).await;
     let honest_caller = open(CALLER, connecting_to(host_addr.clone()), |double| double).await;
     let bypass_caller = open_bypass_caller(host_addr).await;
-    let route = String::from(actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap());
-    let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
+    let route = String::from(actor_key(&NODE.parse().unwrap(), PROTOCOL).unwrap());
+    let node_disc = String::from(node_key(&NODE.parse().unwrap()).unwrap());
     let queryable = host
         .session
         .native()
@@ -748,9 +753,9 @@ async fn r04_direct_field_substitutions() {
         }
     });
 
-    let honest_ref = RemoteCaller::new(Arc::clone(&honest_caller), NODE.parse().unwrap(), PROTOCOL)
+    let honest_ref = RemoteCaller::new(pooled(&honest_caller), NODE.parse().unwrap(), PROTOCOL)
         .with_timeout(Duration::from_secs(2));
-    let bypass_ref = RemoteCaller::new(Arc::clone(&bypass_caller), NODE.parse().unwrap(), PROTOCOL)
+    let bypass_ref = RemoteCaller::new(pooled(&bypass_caller), NODE.parse().unwrap(), PROTOCOL)
         .with_timeout(Duration::from_secs(2));
     for field in CorrelationField::DIRECT {
         let honest = honest_ref.call::<_, u64>("increment", (1_u64,)).await;
@@ -832,10 +837,10 @@ async fn r04_exercise_forwarded_fields(
     fwd_honest: &Node,
     fwd_bypass: &Arc<Mesh<VerifyBypassDouble>>,
 ) {
-    let fwd_honest_ref = RemoteCaller::new(Arc::clone(fwd_honest), NODE.parse().unwrap(), PROTOCOL)
+    let fwd_honest_ref = RemoteCaller::new(pooled(fwd_honest), NODE.parse().unwrap(), PROTOCOL)
         .via(GATEWAY.parse().unwrap())
         .with_timeout(Duration::from_secs(2));
-    let fwd_bypass_ref = RemoteCaller::new(Arc::clone(fwd_bypass), NODE.parse().unwrap(), PROTOCOL)
+    let fwd_bypass_ref = RemoteCaller::new(pooled(fwd_bypass), NODE.parse().unwrap(), PROTOCOL)
         .via(GATEWAY.parse().unwrap())
         .with_timeout(Duration::from_secs(2));
     for field in CorrelationField::FORWARDED {
@@ -850,10 +855,8 @@ async fn r04_forwarded_field_substitutions() {
     let gw_addr = bound_locator(&gw_host).await;
     let fwd_honest = open(CALLER, connecting_to(gw_addr.clone()), |double| double).await;
     let fwd_bypass = open_bypass_caller(gw_addr).await;
-    let discover_key =
-        String::from(gateway_discover_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap());
-    let forward_key =
-        String::from(gateway_forward_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap());
+    let discover_key = String::from(gateway_discover_key(&GATEWAY.parse().unwrap()).unwrap());
+    let forward_key = String::from(gateway_forward_key(&GATEWAY.parse().unwrap()).unwrap());
     let discover_q = gw_host
         .session
         .native()
@@ -951,9 +954,8 @@ async fn r04_overlapping_reply_isolation() {
         .await
         .unwrap(),
     );
-    let overlap_route =
-        String::from(actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap());
-    let overlap_node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
+    let overlap_route = String::from(actor_key(&NODE.parse().unwrap(), PROTOCOL).unwrap());
+    let overlap_node_disc = String::from(node_key(&NODE.parse().unwrap()).unwrap());
     let overlap_q = overlap_host
         .session
         .native()
@@ -969,7 +971,7 @@ async fn r04_overlapping_reply_isolation() {
         send_overlapping_replies(&responder_node, overlap_q).await;
     });
 
-    let caller_a = RemoteCaller::new(Arc::clone(&overlap_caller), NODE.parse().unwrap(), PROTOCOL);
+    let caller_a = RemoteCaller::new(pooled(&overlap_caller), NODE.parse().unwrap(), PROTOCOL);
     let caller_b = caller_a.clone();
     let (res_a, res_b) = tokio::join!(
         caller_a.call::<_, u64>("increment", (101_u64,)),
@@ -1115,7 +1117,11 @@ struct StageActorFixture {
 }
 
 async fn r06_launch_stage_actor() -> StageActorFixture {
-    let local_builder = App::new().mailbox_capacity(MailboxCapacity::new(1).unwrap());
+    let local_builder = App::begin()
+        .mailbox_capacity(MailboxCapacity::new(1).unwrap())
+        .open()
+        .await
+        .unwrap();
     let gate = local_builder.external::<StageGateProtocol>().unwrap();
     let gate_recipient = gate.recipient();
     let mut prefilled = 0_usize;
@@ -1128,7 +1134,7 @@ async fn r06_launch_stage_actor() -> StageActorFixture {
     ));
     let done = local_builder.external::<StageCompletedProtocol>().unwrap();
     let done_recipient = done.recipient();
-    let mut app = local_builder.start().await.unwrap();
+    let mut app = local_builder.ready().await.unwrap();
     let stage_actor = app
         .launch(
             StageGatedActor {
@@ -1188,7 +1194,7 @@ async fn r06_assert_unverified_and_held_stages(
     assert_eq!(unverified_outcome, RawReplyOutcome::NoReply);
     assert_eq!(counts.snapshot(), [1, 0, 0]);
 
-    let caller_ref = RemoteCaller::new(Arc::clone(&meshes.caller), NODE.parse().unwrap(), PROTOCOL)
+    let caller_ref = RemoteCaller::new(pooled(&meshes.caller), NODE.parse().unwrap(), PROTOCOL)
         .with_timeout(SHORT_WAIT);
     let call_task =
         tokio::spawn(async move { caller_ref.call::<_, u64>("increment", (1_u64,)).await });
@@ -1220,9 +1226,9 @@ async fn r06_stage_separation() {
     let (admitted_tx, admitted_rx) = oneshot::channel();
     let fixture = r06_launch_stage_actor().await;
 
-    let route = actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap();
+    let route = actor_key(&NODE.parse().unwrap(), PROTOCOL).unwrap();
     let route_str = route.as_str().to_owned();
-    let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
+    let node_disc = String::from(node_key(&NODE.parse().unwrap()).unwrap());
     let Retaining {
         queryable,
         mut queue,
@@ -1323,15 +1329,15 @@ async fn r06_responder_error_no_leak() {
         .host
         .expose(
             PROTOCOL,
+            ExposureReach::Cluster,
             SecretErrorResponder {
                 calls: Arc::clone(&responder_calls),
             },
         )
         .await
         .unwrap();
-    let err_route =
-        String::from(actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap());
-    let err_node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
+    let err_route = String::from(actor_key(&NODE.parse().unwrap(), PROTOCOL).unwrap());
+    let err_node_disc = String::from(node_key(&NODE.parse().unwrap()).unwrap());
     let _signed = publish_counter_discovery(&err_meshes.host, ForwardingSupport::Disabled).await;
     await_route_ready(err_meshes.caller.session.native(), &err_node_disc).await;
     await_route_ready(err_meshes.caller.session.native(), &err_route).await;
@@ -1339,14 +1345,10 @@ async fn r06_responder_error_no_leak() {
     assert_raw_secret_error_no_leak(&err_meshes, &err_route).await;
     assert_eq!(responder_calls.load(Ordering::Acquire), 1);
 
-    let caller_err = RemoteCaller::new(
-        Arc::clone(&err_meshes.caller),
-        NODE.parse().unwrap(),
-        PROTOCOL,
-    )
-    .with_timeout(SHORT_WAIT)
-    .call::<_, u64>("increment", (1_u64,))
-    .await;
+    let caller_err = RemoteCaller::new(pooled(&err_meshes.caller), NODE.parse().unwrap(), PROTOCOL)
+        .with_timeout(SHORT_WAIT)
+        .call::<_, u64>("increment", (1_u64,))
+        .await;
     assert!(
         matches!(
             caller_err,
@@ -1361,16 +1363,23 @@ async fn r06_responder_error_no_leak() {
 
 async fn r06_send_raw_panic_query(
     raw_caller: &Node,
-    panic_caller_ref: &RemoteCaller<Double>,
+    panic_caller_ref: &RemoteCaller,
     panic_route: &str,
 ) {
-    let panic_host_runtime = panic_caller_ref.resolve_route().await.unwrap().host_runtime;
-    let panic_binding = panic_caller_ref
+    let panic_host_runtime = steps(raw_caller, panic_caller_ref)
+        .resolve_route(LocalDelivery::Preferred)
+        .await
+        .unwrap()
+        .host_runtime;
+    let panic_binding = steps(raw_caller, panic_caller_ref)
         .binding(
             "fail",
             OperationPermission::Send,
-            NODE.parse().unwrap(),
-            panic_host_runtime,
+            ActorHost {
+                node: NODE.parse().unwrap(),
+                runtime: panic_host_runtime,
+                generation: 0,
+            },
             None,
         )
         .unwrap();
@@ -1400,50 +1409,40 @@ async fn r06_panicking_actor_no_leak() {
     let addr = format!("localhost:{}", reserved.local_addr().unwrap().port());
     drop(reserved);
     let panic_attempts = Arc::new(AtomicUsize::new(0));
-    let panic_app = App::new()
+    let mut panic_app = App::begin()
         .test_identity(SimulatedMeshIdentity::new(
             NODE.parse().unwrap(),
             deployment(),
-            Network::peer(
-                Some(endpoints(&Holder::Recipient, vec![addr.clone()])),
-                None,
-                deployment_roots(),
-            ),
+            Network::peer(Some(ConnectionEndpoints::new(vec![addr.clone()])), None),
             7,
         ))
+        .open()
+        .await
+        .unwrap();
+    panic_app
         .actor(
             PanickingRemoteActor {
                 attempts: Arc::clone(&panic_attempts),
             }
             .expose(),
         )
-        .start()
         .await
         .unwrap();
+    let panic_app = panic_app.ready().await.unwrap();
     let raw_caller = open(
         CALLER,
-        Network::peer(
-            None,
-            Some(endpoints(&Holder::Caller, vec![addr])),
-            deployment_roots(),
-        ),
+        Network::peer(None, Some(ConnectionEndpoints::new(vec![addr]))),
         |double| double,
     )
     .await;
-    let panic_route = String::from(
-        actor_key(
-            &deployment(),
-            &NODE.parse().unwrap(),
-            "PanickingRemoteActor",
-        )
-        .unwrap(),
-    );
-    let panic_node_key = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
+    let panic_route =
+        String::from(actor_key(&NODE.parse().unwrap(), "PanickingRemoteActor").unwrap());
+    let panic_node_key = String::from(node_key(&NODE.parse().unwrap()).unwrap());
     await_route_ready(raw_caller.session.native(), &panic_node_key).await;
     await_route_ready(raw_caller.session.native(), &panic_route).await;
 
     let panic_caller_ref = RemoteCaller::new(
-        Arc::clone(&raw_caller),
+        pooled(&raw_caller),
         NODE.parse().unwrap(),
         "PanickingRemoteActor",
     )
@@ -1823,7 +1822,8 @@ async fn r11_build_held_supervisor_app() -> HeldSupervisorFixture {
     .build()
     .unwrap_or_else(|_| panic!("supervisor builds"));
 
-    let mut target_app = App::new().start().await.unwrap();
+    let target_app = App::begin().open().await.unwrap();
+    let mut target_app = target_app.ready().await.unwrap();
     let root = target_app
         .launch(supervisor.stop_on_shutdown())
         .await
@@ -1872,16 +1872,18 @@ async fn r11_assert_whitebox_misrouted(
     policy: fn(&str) -> Option<OperationPermission>,
 ) {
     let proto_name = ProtocolName::try_from(Box::<str>::from(protocol_str)).unwrap();
-    let binding = RemoteCaller::new(
-        Arc::clone(admin_caller),
-        NODE.parse().unwrap(),
-        protocol_str,
+    let binding = steps(
+        admin_caller,
+        &RemoteCaller::new(pooled(admin_caller), NODE.parse().unwrap(), protocol_str),
     )
     .binding(
         "stop",
         permission,
-        NODE.parse().unwrap(),
-        host.runtime.clone(),
+        ActorHost {
+            node: NODE.parse().unwrap(),
+            runtime: host.runtime.clone(),
+            generation: 0,
+        },
         None,
     )
     .unwrap();
@@ -1934,7 +1936,7 @@ async fn r11_assert_stop_misrouted_and_denied(
         (TARGET_LIFECYCLE_PROTOCOL, OperationPermission::Send),
         (SIBLING_PROTOCOL, OperationPermission::Stop),
     ] {
-        let outcome = RemoteCaller::new(Arc::clone(admin_caller), NODE.parse().unwrap(), proto)
+        let outcome = RemoteCaller::new(pooled(admin_caller), NODE.parse().unwrap(), proto)
             .with_timeout(SHORT_WAIT)
             .call_with_permission::<_, JoinedShutdownSummary>("stop", perm, ())
             .await;
@@ -1948,7 +1950,7 @@ async fn r11_assert_stop_misrouted_and_denied(
     }
 
     let denied_stop = RemoteCaller::new(
-        Arc::clone(unauthorized_caller),
+        pooled(unauthorized_caller),
         NODE.parse().unwrap(),
         TARGET_LIFECYCLE_PROTOCOL,
     )
@@ -1969,7 +1971,8 @@ async fn r11_assert_failing_actor_stop(
     target_key: &str,
     target_increments: &Arc<AtomicUsize>,
 ) {
-    let mut failing_app = App::new().start().await.unwrap();
+    let failing_app = App::begin().open().await.unwrap();
+    let mut failing_app = failing_app.ready().await.unwrap();
     let failing_actor = failing_app
         .launch(FailingLocalWorker.stop_on_shutdown())
         .await
@@ -1988,6 +1991,7 @@ async fn r11_assert_failing_actor_stop(
     let failing_exposure = host
         .expose(
             TARGET_LIFECYCLE_PROTOCOL,
+            ExposureReach::Cluster,
             TargetLifecycleResponder {
                 increments: Arc::clone(target_increments),
                 app: Mutex::new(Some(failing_app)),
@@ -1997,7 +2001,7 @@ async fn r11_assert_failing_actor_stop(
         .unwrap();
     await_route_ready(admin_caller.session.native(), target_key).await;
     let failing_stop_outcome = RemoteCaller::new(
-        Arc::clone(admin_caller),
+        pooled(admin_caller),
         NODE.parse().unwrap(),
         TARGET_LIFECYCLE_PROTOCOL,
     )
@@ -2047,17 +2051,10 @@ async fn r11_open_stop_policy_host() -> (Arc<Mesh<StopPolicyIdentity>>, String) 
 }
 
 async fn r11_await_policy_routes(unauthorized_caller: &Node, admin_caller: &Node) -> String {
-    let target_key = String::from(
-        actor_key(
-            &deployment(),
-            &NODE.parse().unwrap(),
-            TARGET_LIFECYCLE_PROTOCOL,
-        )
-        .unwrap(),
-    );
-    let sibling_key =
-        String::from(actor_key(&deployment(), &NODE.parse().unwrap(), SIBLING_PROTOCOL).unwrap());
-    let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
+    let target_key =
+        String::from(actor_key(&NODE.parse().unwrap(), TARGET_LIFECYCLE_PROTOCOL).unwrap());
+    let sibling_key = String::from(actor_key(&NODE.parse().unwrap(), SIBLING_PROTOCOL).unwrap());
+    let node_disc = String::from(node_key(&NODE.parse().unwrap()).unwrap());
     for caller_node in [unauthorized_caller, admin_caller] {
         await_route_ready(caller_node.session.native(), &node_disc).await;
         await_route_ready(caller_node.session.native(), &target_key).await;
@@ -2077,6 +2074,7 @@ async fn r11_authorized_remote_stop_waits_for_held_activation_while_sibling_prog
         let target_exposure = host
             .expose(
                 TARGET_LIFECYCLE_PROTOCOL,
+                ExposureReach::Cluster,
                 TargetLifecycleResponder {
                     increments: Arc::clone(&target_increments),
                     app: Mutex::new(Some(held.app)),
@@ -2087,6 +2085,7 @@ async fn r11_authorized_remote_stop_waits_for_held_activation_while_sibling_prog
         let sibling_exposure = host
             .expose(
                 SIBLING_PROTOCOL,
+                ExposureReach::Cluster,
                 SiblingIncrementResponder {
                     total: Arc::clone(&sibling_total),
                 },
@@ -2104,7 +2103,7 @@ async fn r11_authorized_remote_stop_waits_for_held_activation_while_sibling_prog
         assert_eq!(sibling_total.load(Ordering::Relaxed), 0);
 
         let target_send_ref = RemoteCaller::new(
-            Arc::clone(&unauthorized_caller),
+            pooled(&unauthorized_caller),
             NODE.parse().unwrap(),
             TARGET_LIFECYCLE_PROTOCOL,
         );
@@ -2116,7 +2115,7 @@ async fn r11_authorized_remote_stop_waits_for_held_activation_while_sibling_prog
         assert_eq!(target_increments.load(Ordering::Relaxed), 1);
 
         let authorized_stop_ref = RemoteCaller::new(
-            Arc::clone(&admin_caller),
+            pooled(&admin_caller),
             NODE.parse().unwrap(),
             TARGET_LIFECYCLE_PROTOCOL,
         );
@@ -2137,7 +2136,7 @@ async fn r11_authorized_remote_stop_waits_for_held_activation_while_sibling_prog
         assert_eq!(held.resource.available_permits(), 0);
 
         let sibling_ref = RemoteCaller::new(
-            Arc::clone(&unauthorized_caller),
+            pooled(&unauthorized_caller),
             NODE.parse().unwrap(),
             SIBLING_PROTOCOL,
         );
@@ -2181,11 +2180,7 @@ async fn r11_authorized_remote_stop_waits_for_held_activation_while_sibling_prog
 async fn open_router_with_retry(address: &str) -> Node {
     let mut attempt = 0_u8;
     loop {
-        let network = Network::router(
-            endpoints(&Holder::Router, vec![address.to_owned()]),
-            None,
-            deployment_roots(),
-        );
+        let network = Network::router(ConnectionEndpoints::new(vec![address.to_owned()]));
         let identity = Double {
             inner: SimulatedMeshIdentity::new(
                 ROUTER_AID.parse().unwrap(),
@@ -2268,8 +2263,8 @@ async fn r12_window_and_receiver_max() {
         ReplayRefusal::Replayed,
     );
 
-    let (_, ok64) = admit_seq(&meshes, &seq0, 64).await;
-    assert_admit_ok(&ok64);
+    let (_, ok128) = admit_seq(&meshes, &seq0, 128).await;
+    assert_admit_ok(&ok128);
     assert_admit_replay(&meshes.admitted(&seq0_sealed).await, ReplayRefusal::TooOld);
 
     let (seq1_sealed, ok1) = admit_seq(&meshes, &seq0, 1).await;
@@ -2279,12 +2274,12 @@ async fn r12_window_and_receiver_max() {
         ReplayRefusal::Replayed,
     );
 
-    let (seq66_sealed, ok66) = admit_seq(&meshes, &seq0, 66).await;
-    assert_admit_ok(&ok66);
+    let (seq130_sealed, ok130) = admit_seq(&meshes, &seq0, 130).await;
+    assert_admit_ok(&ok130);
     let (_, too_old2) = admit_seq(&meshes, &seq0, 2).await;
     assert_admit_replay(&too_old2, ReplayRefusal::TooOld);
 
-    r12_receiver_max_and_retired_retention(meshes, seq0, &seq66_sealed).await;
+    r12_receiver_max_and_retired_retention(meshes, seq0, &seq130_sealed).await;
 }
 
 async fn r12_receiver_max_and_retired_retention(
@@ -2328,11 +2323,11 @@ async fn r12_assert_sender_max_and_no_auto_resend(
     caller: &Node,
     host: &Node,
     calls: &Arc<Mutex<u64>>,
-    remote: &RemoteCaller<Double>,
+    remote: &RemoteCaller,
 ) {
     let seq_before_uncertain = caller.issue(&host.runtime).unwrap();
     let uncertain_outcome =
-        RemoteCaller::new(Arc::clone(caller), NODE.parse().unwrap(), "UnexposedRoute")
+        RemoteCaller::new(pooled(caller), NODE.parse().unwrap(), "UnexposedRoute")
             .with_timeout(SHORT_WAIT)
             .call::<_, u64>("increment", (1_u64,))
             .await;
@@ -2421,19 +2416,13 @@ async fn r12_open_routed_fixture() -> RoutedReplayFixture {
 
     let host = open(
         NODE,
-        Network::client(
-            endpoints(&Holder::Recipient, vec![router_addr.clone()]),
-            deployment_roots(),
-        ),
+        Network::client(ConnectionEndpoints::new(vec![router_addr.clone()])),
         |double| double,
     )
     .await;
     let caller = open(
         CALLER,
-        Network::client(
-            endpoints(&Holder::Caller, vec![router_addr.clone()]),
-            deployment_roots(),
-        ),
+        Network::client(ConnectionEndpoints::new(vec![router_addr.clone()])),
         |double| double,
     )
     .await;
@@ -2441,6 +2430,7 @@ async fn r12_open_routed_fixture() -> RoutedReplayFixture {
     let exposure = host
         .expose(
             PROTOCOL,
+            ExposureReach::Cluster,
             Counting {
                 calls: Arc::clone(&calls),
             },
@@ -2448,9 +2438,8 @@ async fn r12_open_routed_fixture() -> RoutedReplayFixture {
         .await
         .unwrap();
 
-    let route_key =
-        String::from(actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap());
-    let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
+    let route_key = String::from(actor_key(&NODE.parse().unwrap(), PROTOCOL).unwrap());
+    let node_disc = String::from(node_key(&NODE.parse().unwrap()).unwrap());
     let _signed = publish_protocols_discovery(
         &host,
         &[PROTOCOL, "UnexposedRoute"],
@@ -2513,7 +2502,7 @@ async fn r12_verify_replay_after_router_restart(
     assert_eq!(*fixture.calls.lock().unwrap(), 2);
 }
 
-async fn r12_await_live_call_after_restart(remote: &RemoteCaller<Double>) -> u64 {
+async fn r12_await_live_call_after_restart(remote: &RemoteCaller) -> u64 {
     loop {
         match remote.call::<_, u64>("increment", (1_u64,)).await {
             Ok(value) => return value,
@@ -2552,7 +2541,7 @@ async fn r12_router_reconnect_and_sender_max() {
 
     // Prove live connectivity through router_second first so the subsequent
     // replay rejection cannot pass vacuously on stale pre-reconnect state.
-    let remote = RemoteCaller::new(Arc::clone(&fixture.caller), NODE.parse().unwrap(), PROTOCOL);
+    let remote = RemoteCaller::new(pooled(&fixture.caller), NODE.parse().unwrap(), PROTOCOL);
     let post_restart_value = r12_await_live_call_after_restart(&remote).await;
     assert_eq!(post_restart_value, 5);
     assert_eq!(*fixture.calls.lock().unwrap(), 2);
@@ -2603,6 +2592,7 @@ fn close_error_tag(error: &MeshCloseError) -> &'static str {
         MeshCloseError::Serving(_) => "serving",
         MeshCloseError::Close(_) => "close",
         MeshCloseError::Multiple { .. } => "multiple",
+        MeshCloseError::Abandoned => "abandoned",
     }
 }
 
@@ -2697,9 +2687,9 @@ async fn r18_combine_unit_checks() {
 
 async fn r18_await_primary_and_sibling_routes(caller: &Node) {
     for key in [
-        String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap()),
-        String::from(actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap()),
-        String::from(actor_key(&deployment(), &NODE.parse().unwrap(), SIBLING_PROTOCOL).unwrap()),
+        String::from(node_key(&NODE.parse().unwrap()).unwrap()),
+        String::from(actor_key(&NODE.parse().unwrap(), PROTOCOL).unwrap()),
+        String::from(actor_key(&NODE.parse().unwrap(), SIBLING_PROTOCOL).unwrap()),
     ] {
         await_route_ready(caller.session.native(), &key).await;
     }
@@ -2709,8 +2699,7 @@ async fn r18_assert_sibling_live_and_new_primary_rejected(
     caller: &Node,
     sibling_calls: &Arc<Mutex<u64>>,
 ) {
-    let sibling_caller =
-        RemoteCaller::new(Arc::clone(caller), NODE.parse().unwrap(), SIBLING_PROTOCOL);
+    let sibling_caller = RemoteCaller::new(pooled(caller), NODE.parse().unwrap(), SIBLING_PROTOCOL);
     let sibling_result = sibling_caller
         .call::<_, u64>("increment", (1_u64,))
         .await
@@ -2718,7 +2707,7 @@ async fn r18_assert_sibling_live_and_new_primary_rejected(
     assert_eq!(sibling_result, 5);
     assert_eq!(*sibling_calls.lock().unwrap(), 1);
 
-    let rejected_new = RemoteCaller::new(Arc::clone(caller), NODE.parse().unwrap(), PROTOCOL)
+    let rejected_new = RemoteCaller::new(pooled(caller), NODE.parse().unwrap(), PROTOCOL)
         .with_timeout(SHORT_WAIT)
         .call::<_, u64>("increment", (2_u64,))
         .await;
@@ -2741,6 +2730,7 @@ async fn r18_sibling_progress_during_withdraw(meshes: &Meshes) {
         .host
         .expose(
             PROTOCOL,
+            ExposureReach::Cluster,
             Gated {
                 entered: Mutex::new(Some(entered)),
                 release: Arc::clone(&release),
@@ -2753,6 +2743,7 @@ async fn r18_sibling_progress_during_withdraw(meshes: &Meshes) {
         .host
         .expose(
             SIBLING_PROTOCOL,
+            ExposureReach::Cluster,
             Counting {
                 calls: Arc::clone(&sibling_calls),
             },
@@ -2762,8 +2753,7 @@ async fn r18_sibling_progress_during_withdraw(meshes: &Meshes) {
 
     r18_await_primary_and_sibling_routes(&meshes.caller).await;
 
-    let primary_caller =
-        RemoteCaller::new(Arc::clone(&meshes.caller), NODE.parse().unwrap(), PROTOCOL);
+    let primary_caller = RemoteCaller::new(pooled(&meshes.caller), NODE.parse().unwrap(), PROTOCOL);
     let in_flight =
         tokio::spawn(async move { primary_caller.call::<_, u64>("increment", (1_u64,)).await });
     accepted.await.unwrap();
@@ -2786,7 +2776,7 @@ async fn r18_make_failing_exposure(
     suffix: &'static str,
     joined_tasks: &Arc<AtomicUsize>,
 ) -> Exposure {
-    let key = actor_key(&deployment(), &NODE.parse().unwrap(), suffix).unwrap();
+    let key = actor_key(&NODE.parse().unwrap(), suffix).unwrap();
     let Retaining { queryable, .. } = retaining(&host.session, key, RouteCompleteness::Incomplete)
         .await
         .unwrap();
@@ -2882,9 +2872,8 @@ async fn c04_old_generation_sealed_replay_and_stale_reply_cannot_mutate_new_gene
         );
 
         // 2. Injecting gen-1 signed reply onto a gen-2 call yields Uncertain(Unverified).
-        let route =
-            String::from(actor_key(&deployment(), &NODE.parse().unwrap(), PROTOCOL).unwrap());
-        let node_disc = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
+        let route = String::from(actor_key(&NODE.parse().unwrap(), PROTOCOL).unwrap());
+        let node_disc = String::from(node_key(&NODE.parse().unwrap()).unwrap());
         let raw_q = gen2_host
             .session
             .native()
@@ -2905,7 +2894,7 @@ async fn c04_old_generation_sealed_replay_and_stale_reply_cannot_mutate_new_gene
             raw_q.undeclare().await.unwrap();
         });
         let stale_outcome =
-            RemoteCaller::new(Arc::clone(&gen2_caller), NODE.parse().unwrap(), PROTOCOL)
+            RemoteCaller::new(pooled(&gen2_caller), NODE.parse().unwrap(), PROTOCOL)
                 .with_timeout(Duration::from_secs(2))
                 .call::<_, u64>("increment", (1_u64,))
                 .await;
@@ -2924,6 +2913,7 @@ async fn c04_old_generation_sealed_replay_and_stale_reply_cannot_mutate_new_gene
         let gen2_exposure = gen2_host
             .expose(
                 PROTOCOL,
+                ExposureReach::Cluster,
                 Counting {
                     calls: Arc::clone(&calls),
                 },
@@ -2931,7 +2921,7 @@ async fn c04_old_generation_sealed_replay_and_stale_reply_cannot_mutate_new_gene
             .await
             .unwrap();
         await_route_ready(gen2_caller.session.native(), &route).await;
-        let genuine = RemoteCaller::new(Arc::clone(&gen2_caller), NODE.parse().unwrap(), PROTOCOL)
+        let genuine = RemoteCaller::new(pooled(&gen2_caller), NODE.parse().unwrap(), PROTOCOL)
             .call::<_, u64>("increment", (1_u64,))
             .await
             .unwrap();

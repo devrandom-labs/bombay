@@ -114,7 +114,7 @@ pub enum ParentDeathSignal {
     ///
     /// The kernel sends the signal when the *thread* that forked the child ends,
     /// and only to the leader. Bombay forks on a Tokio worker thread, so avoid
-    /// `tokio::task::block_in_place` in that runtime: it can retire the worker's
+    /// blocking a worker in place in that runtime: it can retire the worker's
     /// thread early.
     SigKillOnHostExit,
     /// The child outlives a host that dies without running its retirement.
@@ -244,6 +244,20 @@ impl ProcessIoError {
     }
 }
 
+/// What the port does with a child's `stderr`.
+///
+/// Every spawn states it: a child whose `stderr` is piped but never credited
+/// blocks on its own write once the operating system's pipe is full.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ChildStderr {
+    /// Piped, and read only under credit: `initial_stderr_credit`, then
+    /// [`ProcessPortCommand::GrantStderrCredit`].
+    Credited,
+    /// Connected to the null device. The child never blocks on it, and no
+    /// [`ProcessPortEvent::StderrChunk`] is sent. Stderr credit has no effect.
+    Discarded,
+}
+
 /// Spawn specification for one OS child process group (`env_clear()` enforced by default, `B7`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProcessSpawnSpec {
@@ -257,6 +271,8 @@ pub struct ProcessSpawnSpec {
     pub cleared_env_overrides: Vec<EnvOverride>,
     /// Framing codec for `stdin` writes and `stdout` reads.
     pub framing: FrameCodecKind,
+    /// Whether the child's `stderr` is read under credit or discarded.
+    pub stderr: ChildStderr,
     /// Session isolation and `-pgid` retirement policy.
     pub group_termination: ProcessIsolationSession,
     /// Kernel action on the child when the host dies.
@@ -271,7 +287,7 @@ pub struct ProcessSpawnSpec {
 /// Commands emitted by a pure actor into `FramedProcessPort` (`B7`).
 #[derive(Clone, Debug)]
 pub enum ProcessPortCommand<Id> {
-    /// Spawn a new child process group under `id` with bounded initial `stdout` read credit.
+    /// Spawn a new child process group under `id` with bounded initial output credit.
     Spawn {
         /// Actor-chosen logical child identifier.
         id: Id,
@@ -279,6 +295,8 @@ pub enum ProcessPortCommand<Id> {
         spec: ProcessSpawnSpec,
         /// Initial number of `stdout` frames the custodian may read and inject.
         initial_read_credit: NonZeroU32,
+        /// Initial number of `stderr` chunks the custodian may read and inject.
+        initial_stderr_credit: u32,
     },
     /// Write one framed message to the child's `stdin`.
     WriteFrame {
@@ -293,6 +311,13 @@ pub enum ProcessPortCommand<Id> {
         id: Id,
         /// Additional frames permitted to be read and injected.
         frames: NonZeroU32,
+    },
+    /// Allow `chunks` more [`ProcessPortEvent::StderrChunk`] events for child `id`.
+    GrantStderrCredit {
+        /// Target child identifier.
+        id: Id,
+        /// Additional chunks permitted to be read and injected.
+        chunks: u32,
     },
     /// Close the child's `stdin` pipe (sending EOF) after every accepted `WriteFrame`.
     CloseStdin {
@@ -328,7 +353,8 @@ pub enum ProcessPortEvent<Id> {
         /// Decoded frame bytes.
         bytes: Bytes,
     },
-    /// One bounded `stderr` chunk read from the child.
+    /// One `stderr` chunk of at most 4,096 bytes, delivered under actor-granted
+    /// stderr credit.
     StderrChunk {
         /// Logical child identifier.
         id: Id,
@@ -345,7 +371,9 @@ pub enum ProcessPortEvent<Id> {
     /// Child process exited and has been reaped (`waitpid`), and its group was killed.
     ///
     /// Output the group wrote arrives first: complete frames as read credit allows,
-    /// then an unfinished last line, which costs no credit. A descendant
+    /// then an unfinished last line, which costs no credit. Unread `stderr` waits
+    /// for credit only briefly, so an actor that grants none still gets this event;
+    /// what is left after that is dropped. A descendant
     /// that left the group and still holds the pipes silently does not delay this.
     Exited {
         /// Logical child identifier.

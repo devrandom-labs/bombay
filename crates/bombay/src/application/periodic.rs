@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use behavior::{
     Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, BirthMode, InitializationTurn,
-    InterpreterRequests, Never, NoBirths, Protocol, User,
+    InterpreterRequests, Never, NoBirths, Protocol, User, delegate_transition,
 };
 use behavior_actors::proxy::StableProxy;
 use behavior_actors::worker::{ImmediateStartup, RestartLimit};
@@ -14,12 +14,15 @@ use behavior_actors::{Periodic, StopOnShutdown};
 
 use super::Custody;
 use super::actor::{
-    MethodActor, MethodCalls, MethodEvent, ProtocolOf, RegisteredActor, fold_method_event,
+    MethodActor, MethodCalls, MethodEvent, ProtocolOf, RegisteredActor, takes_single_calls,
 };
 use super::answer::{ActorAnswer, Answer, IntoMethodAnswer};
 use super::inspect::ActorNodeKind;
-use super::registration::{StartRegistration, Started, StartupRefusal, register_behavior};
+use super::registration::{
+    ActorRegistration, StartRegistration, Started, StartupRefusal, register_behavior,
+};
 use super::root::{LaunchOn, Outermost, RootBehavior, ShutdownLane};
+use super::stash::StashingActor;
 use super::supervision::{
     MemberSource, RestartBudget, Restarts, Supervised, SupervisorCommand, SupervisorOf,
     start_supervised,
@@ -34,6 +37,10 @@ use crate::topology::AppSpaces;
 /// runs concurrently with a method or with itself. The timer rearms when a
 /// tick's fold returns; when `tick` returns an [`Answer::effect`] that runs
 /// longer than `interval`, the next tick runs as soon as that effect ends.
+///
+/// An actor with `#[bombay(stash_unless = ...)]` holds its calls until it is
+/// ready, as it does without a timer. A tick is no call: it runs whether or
+/// not the actor is ready, and it releases no held call.
 ///
 /// Supervised by default: a method or tick that panics stops the running
 /// actor, and the supervisor restarts it, with its timer, from a clone of the
@@ -104,7 +111,7 @@ impl<A, Tick> PeriodicActor<A, Tick> {
     /// replacement serves a call.
     ///
     /// An [`unsupervised`](Self::unsupervised) actor also holds
-    /// [`App::start`](crate::App::start) until that answer ended, and a first
+    /// [`OpenApp::actor`](crate::OpenApp::actor) until that answer ended, and a first
     /// tick that panics fails the start. A supervised actor, the default,
     /// starts once its supervisor bound it: a first tick that panics there is
     /// restarted within the restart limit like any later failure.
@@ -154,14 +161,14 @@ impl<A: MethodCalls, Tick: TickAction<A>> PeriodicActor<A, Tick> {
 }
 
 /// The method-actor behavior of a [`PeriodicActor`]: each call runs its
-/// method, and each tick runs `tick`.
-pub(crate) struct TickingMethodActor<A, Tick> {
-    state: A,
+/// method once the actor is ready for it, and each tick runs `tick`.
+pub(crate) struct TickingMethodActor<A: MethodCalls, Tick> {
+    calls: StashingActor<A>,
     tick: Tick,
     initial_tick: InitialTick,
 }
 
-impl<A, Tick> BehaviorBase for TickingMethodActor<A, Tick> {
+impl<A: MethodCalls, Tick> BehaviorBase for TickingMethodActor<A, Tick> {
     type Base = Self;
 
     fn base(&self) -> &Self {
@@ -186,10 +193,7 @@ impl<A: MethodCalls, Tick: TickAction<A>> Behavior for TickingMethodActor<A, Tic
     }
 
     fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
-        Ok(Actions::send(InterpreterRequests::one(fold_method_event(
-            &mut self.state,
-            event,
-        ))))
+        delegate_transition(&mut self.calls, event)
     }
 }
 
@@ -197,7 +201,9 @@ impl<A: MethodCalls, Tick: TickAction<A>> TickingMethodActor<A, Tick> {
     fn on_tick(
         actor: &mut Self,
     ) -> Actions<MailAddr, Never, InterpreterRequests<ActorAnswer<A>>, NoBirths> {
-        Actions::send(InterpreterRequests::one(actor.tick.tick(&mut actor.state)))
+        let Self { calls, tick, .. } = actor;
+        let ticked = calls.run_turn(|state| tick.tick(state));
+        Actions::send(InterpreterRequests::one(ticked))
     }
 }
 
@@ -216,7 +222,7 @@ pub(crate) struct Ticking<A, Tick> {
 impl<A: MethodCalls, Tick: TickAction<A>> Ticking<A, Tick> {
     fn into_member(self) -> PeriodicMember<A, Tick> {
         let actor = TickingMethodActor {
-            state: self.state,
+            calls: self.state.behind_stash(),
             tick: self.tick,
             initial_tick: self.initial_tick,
         };
@@ -241,7 +247,7 @@ where
     }
 }
 
-impl<A, Tick> StartRegistration for PeriodicActor<A, Tick>
+impl<A, Tick> ActorRegistration for PeriodicActor<A, Tick>
 where
     A: MethodCalls + RegisteredActor + Clone,
     Tick: TickAction<A>,
@@ -264,8 +270,32 @@ where
         Protocol<Addr = MailAddr, Msg = SupervisorCommand<A>>,
 {
     type Actor = A;
+}
 
+impl<A, Tick> StartRegistration for PeriodicActor<A, Tick>
+where
+    A: MethodCalls + RegisteredActor + Clone,
+    Tick: TickAction<A>,
+    ProtocolOf<A>: Protocol<Msg = A::Call>,
+    PeriodicMember<A, Tick>: RootBehavior
+        + Behavior<Protocol = ProtocolOf<A>>
+        + LaunchOn<AppSpaces>
+        + ShutdownLane<Outermost>,
+    StableProxy<PeriodicMember<A, Tick>, ImmediateStartup>: Behavior<
+            Protocol = ProtocolOf<A>,
+            Event: Send,
+            Sends: Send,
+            Error: Send,
+            Ph: Send,
+            Birth: BirthMode<Child: Send>,
+        >,
+    SupervisorOf<PeriodicMember<A, Tick>, Ticking<A, Tick>>:
+        LaunchOn<AppSpaces> + ShutdownLane<Outermost>,
+    <SupervisorOf<PeriodicMember<A, Tick>, Ticking<A, Tick>> as Behavior>::Protocol:
+        Protocol<Addr = MailAddr, Msg = SupervisorCommand<A>>,
+{
     async fn start(self, custody: &mut Custody) -> Result<Started<A>, StartupRefusal> {
+        const { takes_single_calls::<A>() };
         let Self { source, recovery } = self;
         match recovery {
             Some(budget) => {
@@ -301,11 +331,11 @@ where
     let host = Arc::clone(&custody.host().spaces);
     register_behavior::<A, _, _>(
         source.into_member(),
-        Box::new(|unread: &mut Vec<User<MailAddr, A::Call>>| {
+        |unread: &mut Vec<User<MailAddr, A::Call>>| {
             for unread in unread.iter_mut() {
                 <A as MethodCalls>::settle_unread(&mut unread.message);
             }
-        }),
+        },
         host,
         custody,
     )

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/devrandom-labs/bombay/compare/bombay-engine-v0.5.2...bombay-engine-v0.6.0) - 2026-12-30
+
+### Changed
+
+- **Breaking:** upgrade public `Driver` and `Environment` contracts to `bombay-behavior 0.37` and `bombay-communication 0.2.1` ([#1071](https://github.com/devrandom-labs/bombay/pull/1071))
+
 ## [0.5.2](https://github.com/devrandom-labs/bombay/compare/bombay-engine-v0.5.1...bombay-engine-v0.5.2) - 2026-12-26
 
 ### Other

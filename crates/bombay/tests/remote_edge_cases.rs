@@ -21,12 +21,12 @@ use bombay::ports::identity::{
 };
 use bombay::prelude::*;
 use bombay::remote::{
-    ConfiguredIdentity, ConnectionEndpoints, DEFAULT_MESH_WIRE_LIMITS, EnvelopeError, Exposed,
-    MeshIdentity, Network, RemoteRefusal, RemoteUncertainty, json,
+    ConnectionEndpoints, DEFAULT_MESH_WIRE_LIMITS, EnvelopeError, MeshIdentity, Network,
+    RemoteRefusal, RemoteUncertainty, json,
 };
 use bombay::testing::{SimulatedMeshIdentity, SimulatedProofError};
 use bombay::{ActorFailureAssessment, MailboxCapacity, RetirementAssessment, RunningApp};
-use network_support::certificates::{Holder, deployment_roots, endpoints};
+use network_support::network::endpoints;
 use network_support::network::reserve_localhost_addresses;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc, watch};
@@ -48,12 +48,6 @@ const ROUTER_DROP_TIMEOUT: Duration = Duration::from_secs(2);
 const READY_POLL: Duration = Duration::from_millis(10);
 const SIMULATED_PROOF_BYTES: usize = 64;
 const MAX_PAYLOAD_CHUNK_BYTES: usize = 512;
-
-type SimulatedMesh = ConfiguredIdentity<SimulatedMeshIdentity>;
-type TrackerApp = RunningApp<(Exposed<GenerationTracker>, ()), (), SimulatedMesh>;
-type RouterPingApp = RunningApp<(Exposed<RouterPing>, ()), (), SimulatedMesh>;
-type EmptyClientApp = RunningApp<(), (), SimulatedMesh>;
-type GatedWorkerApp = RunningApp<(Exposed<GatedWorker>, ()), (), SimulatedMesh>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct GenerationReply {
@@ -166,46 +160,49 @@ fn deployment() -> DeploymentId {
     DeploymentId::try_from(Box::<str>::from("remote-edge-cases")).expect("valid test deployment")
 }
 
-fn single_endpoint(holder: &Holder, address: String) -> ConnectionEndpoints {
-    endpoints(holder, vec![address])
+fn single_endpoint(address: String) -> ConnectionEndpoints {
+    endpoints(vec![address])
 }
 
 fn simulated_identity(node: &str, network: Network) -> SimulatedMeshIdentity {
     SimulatedMeshIdentity::new(aid(node), deployment(), network, SECRET)
 }
 
-async fn start_router(listen_addr: String) -> RouterPingApp {
-    let network = Network::router(
-        single_endpoint(&Holder::Router, listen_addr),
-        None,
-        deployment_roots(),
-    );
-    App::new()
+async fn start_router(listen_addr: String) -> RunningApp {
+    let network = Network::router(single_endpoint(listen_addr));
+    let mut app = App::begin()
         .test_identity(simulated_identity(ROUTER_AID, network))
-        .actor(RouterPing.expose())
-        .start()
+        .open()
         .await
-        .expect("router starts")
+        .expect("router starts");
+    app.actor(RouterPing.expose()).await.expect("router starts");
+    app.ready().await.expect("router starts")
 }
 
-async fn start_empty_client(node: &str, router_addr: String, holder: &Holder) -> EmptyClientApp {
-    let network = Network::client(single_endpoint(holder, router_addr), deployment_roots());
-    App::new()
+async fn start_empty_client(node: &str, router_addr: String) -> RunningApp {
+    let network = Network::client(single_endpoint(router_addr));
+    let app = App::begin()
         .test_identity(simulated_identity(node, network))
-        .start()
+        .open()
         .await
-        .expect("client starts")
+        .expect("client starts");
+    app.ready().await.expect("client starts")
 }
 
-async fn start_tracker_client(
-    node: &str,
-    router_addr: String,
-    holder: &Holder,
-    generation_tag: u64,
-) -> TrackerApp {
-    let network = Network::client(single_endpoint(holder, router_addr), deployment_roots());
-    App::new()
+/// A running node and the tracker it exposes.
+struct TrackerNode {
+    app: RunningApp,
+    tracker: ActorRef<GenerationTracker>,
+}
+
+async fn start_tracker_client(node: &str, router_addr: String, generation_tag: u64) -> TrackerNode {
+    let network = Network::client(single_endpoint(router_addr));
+    let mut app = App::begin()
         .test_identity(simulated_identity(node, network))
+        .open()
+        .await
+        .expect("tracker client starts");
+    let tracker = app
         .actor(
             GenerationTracker {
                 generation_tag,
@@ -213,33 +210,33 @@ async fn start_tracker_client(
             }
             .expose(),
         )
-        .start()
         .await
-        .expect("tracker client starts")
+        .expect("tracker client starts");
+    let app = app.ready().await.expect("tracker client starts");
+    TrackerNode { app, tracker }
 }
 
 async fn start_tracker_peer_dialer(
     node: &str,
     peer_addr: String,
     generation_tag: u64,
-) -> TrackerApp {
-    let network = Network::peer(
-        None,
-        Some(single_endpoint(&Holder::Caller, peer_addr)),
-        deployment_roots(),
-    );
-    App::new()
+) -> RunningApp {
+    let network = Network::peer(None, Some(single_endpoint(peer_addr)));
+    let mut app = App::begin()
         .test_identity(simulated_identity(node, network))
-        .actor(
-            GenerationTracker {
-                generation_tag,
-                calls: 0,
-            }
-            .expose(),
-        )
-        .start()
+        .open()
         .await
-        .expect("tracker peer dialer starts")
+        .expect("tracker peer dialer starts");
+    app.actor(
+        GenerationTracker {
+            generation_tag,
+            calls: 0,
+        }
+        .expose(),
+    )
+    .await
+    .expect("tracker peer dialer starts");
+    app.ready().await.expect("tracker peer dialer starts")
 }
 
 /// Wait for asynchronous `DeclareQueryable` propagation or failover convergence
@@ -252,7 +249,7 @@ async fn await_ready<Output, Probe, ProbeFuture>(
 ) where
     Output: Debug,
     Probe: FnMut() -> ProbeFuture,
-    ProbeFuture: Future<Output = Result<Output, RemoteCallError<SimulatedProofError>>>,
+    ProbeFuture: Future<Output = Result<Output, RemoteCallError>>,
 {
     loop {
         match probe().await {
@@ -268,10 +265,7 @@ async fn await_ready<Output, Probe, ProbeFuture>(
     }
 }
 
-async fn await_tracker_ready(
-    target: &RemoteRef<GenerationTracker, SimulatedMeshIdentity>,
-    expected_generation: u64,
-) {
+async fn await_tracker_ready(target: &RemoteRef<GenerationTracker>, expected_generation: u64) {
     let probe = target.clone().with_timeout(SHORT_TIMEOUT);
     await_ready(
         "GenerationTracker",
@@ -281,19 +275,19 @@ async fn await_tracker_ready(
     .await;
 }
 
-async fn await_router_ping(router: &RemoteRef<RouterPing, SimulatedMeshIdentity>) {
+async fn await_router_ping(router: &RemoteRef<RouterPing>) {
     let probe = router.clone().with_timeout(SHORT_TIMEOUT);
     await_ready("RouterPing", || probe.ping(), |reply| *reply == 1).await;
 }
 
-async fn await_worker_ready(worker: &RemoteRef<GatedWorker, SimulatedMeshIdentity>) {
+async fn await_worker_ready(worker: &RemoteRef<GatedWorker>) {
     let probe = worker.clone().with_timeout(SHORT_TIMEOUT);
     await_ready("GatedWorker", || probe.fast(0), |reply| *reply == 0).await;
 }
 
 async fn assert_downtime_transition(
-    host_ref: &RemoteRef<GenerationTracker, SimulatedMeshIdentity>,
-    cloned_ref: &RemoteRef<GenerationTracker, SimulatedMeshIdentity>,
+    host_ref: &RemoteRef<GenerationTracker>,
+    cloned_ref: &RemoteRef<GenerationTracker>,
 ) {
     // Under DISC-07, graceful host shutdown publishes a signed AdvertisementWithdrawal on the
     // targeted per-peer discovery channel. Calls converge deterministically to pre-send
@@ -326,8 +320,8 @@ async fn assert_downtime_transition(
 }
 
 async fn assert_generation_touches(
-    host_ref: &RemoteRef<GenerationTracker, SimulatedMeshIdentity>,
-    cloned_ref: &RemoteRef<GenerationTracker, SimulatedMeshIdentity>,
+    host_ref: &RemoteRef<GenerationTracker>,
+    cloned_ref: &RemoteRef<GenerationTracker>,
     expected_generation: u64,
 ) {
     let first = host_ref
@@ -354,10 +348,7 @@ async fn assert_generation_touches(
     );
 }
 
-async fn assert_clean_shutdown<Actors: Registrations, Id: MeshIdentity>(
-    app: RunningApp<Actors, (), ConfiguredIdentity<Id>>,
-    label: &str,
-) {
+async fn assert_clean_shutdown(app: RunningApp, label: &str) {
     let report = timeout(BOUND, app.shutdown_with_report())
         .await
         .unwrap_or_else(|_| panic!("{label} shutdown completes within bound"))
@@ -379,9 +370,8 @@ async fn held_and_cloned_remote_ref_recovers_after_peer_restart_via_router() {
     timeout(BOUND, async {
         let [router_addr] = reserve_localhost_addresses::<1>();
         let router = start_router(router_addr.clone()).await;
-        let caller = start_empty_client(CALLER_AID, router_addr.clone(), &Holder::Caller).await;
-        let host_v1 =
-            start_tracker_client(HOST_AID, router_addr.clone(), &Holder::Recipient, 1).await;
+        let caller = start_empty_client(CALLER_AID, router_addr.clone()).await;
+        let host_v1 = start_tracker_client(HOST_AID, router_addr.clone(), 1).await;
 
         let host_aid = aid(HOST_AID);
         let host_ref = caller.remote::<GenerationTracker>(host_aid.clone());
@@ -391,12 +381,11 @@ async fn held_and_cloned_remote_ref_recovers_after_peer_restart_via_router() {
         assert_generation_touches(&host_ref, &cloned_ref, 1).await;
 
         // Downtime transition: graceful shutdown withdraws discovery to Refused(Unreachable).
-        host_v1.shutdown().await.expect("host_v1 shuts down");
+        host_v1.app.shutdown().await.expect("host_v1 shuts down");
         assert_downtime_transition(&host_ref, &cloned_ref).await;
 
         // Recovery on host_v2 (same NodeAid, fresh RuntimeSessionId).
-        let host_v2 =
-            start_tracker_client(HOST_AID, router_addr.clone(), &Holder::Recipient, 2).await;
+        let host_v2 = start_tracker_client(HOST_AID, router_addr.clone(), 2).await;
         await_tracker_ready(&host_ref, 2).await;
         assert_generation_touches(&host_ref, &cloned_ref, 2).await;
 
@@ -404,15 +393,14 @@ async fn held_and_cloned_remote_ref_recovers_after_peer_restart_via_router() {
         // under #475 shared Mesh RouteCache (Joel Decision 3a), once host_v2 withdraws and
         // fresh_probe discovers host_v3, held host_ref and cloned_ref route directly to host_v3
         // with zero reconnect ceremony.
-        host_v2.shutdown().await.expect("host_v2 shuts down");
-        let host_v3 =
-            start_tracker_client(HOST_AID, router_addr.clone(), &Holder::Recipient, 3).await;
+        host_v2.app.shutdown().await.expect("host_v2 shuts down");
+        let host_v3 = start_tracker_client(HOST_AID, router_addr.clone(), 3).await;
         let fresh_probe = caller.remote::<GenerationTracker>(host_aid);
         await_tracker_ready(&fresh_probe, 3).await;
 
         assert_generation_touches(&host_ref, &cloned_ref, 3).await;
 
-        host_v3.shutdown().await.expect("host_v3 shuts down");
+        host_v3.app.shutdown().await.expect("host_v3 shuts down");
         caller.shutdown().await.expect("caller shuts down");
         router.shutdown().await.expect("router shuts down");
     })
@@ -424,16 +412,13 @@ async fn held_and_cloned_remote_ref_recovers_after_peer_restart_via_router() {
 async fn held_and_cloned_remote_ref_recovers_after_peer_restart_direct_peer() {
     timeout(BOUND, async {
         let [caller_addr] = reserve_localhost_addresses::<1>();
-        let caller_network = Network::peer(
-            Some(single_endpoint(&Holder::Recipient, caller_addr.clone())),
-            None,
-            deployment_roots(),
-        );
-        let caller = App::new()
+        let caller_network = Network::peer(Some(single_endpoint(caller_addr.clone())), None);
+        let caller = App::begin()
             .test_identity(simulated_identity(CALLER_AID, caller_network))
-            .start()
+            .open()
             .await
             .expect("listening peer caller starts");
+        let caller = caller.ready().await.expect("listening peer caller starts");
 
         let host_v1 = start_tracker_peer_dialer(HOST_AID, caller_addr.clone(), 1).await;
         let host_ref = caller.remote::<GenerationTracker>(aid(HOST_AID));
@@ -462,7 +447,7 @@ async fn router_drop_during_inflight_call_resolves_uncertain_and_orphaned_client
     timeout(BOUND, async {
         let [router_addr] = reserve_localhost_addresses::<1>();
         let router = start_router(router_addr.clone()).await;
-        let client_a = start_empty_client(CALLER_AID, router_addr.clone(), &Holder::Caller).await;
+        let client_a = start_empty_client(CALLER_AID, router_addr.clone()).await;
 
         let (entered_tx, mut entered_rx) = mpsc::channel(4);
         let (release_tx, release_rx) = watch::channel(GateState::Held);
@@ -470,21 +455,15 @@ async fn router_drop_during_inflight_call_resolves_uncertain_and_orphaned_client
             release: release_tx,
         };
         let client_b_network = Network::client(
-            single_endpoint(&Holder::Recipient, router_addr),
-            deployment_roots(),
+            single_endpoint(router_addr),
         );
-        let client_b: GatedWorkerApp = App::new()
-            .test_identity(simulated_identity(HOST_AID, client_b_network))
-            .actor(
-                GatedWorker {
+        let mut client_b = App::begin().test_identity(simulated_identity(HOST_AID, client_b_network)).open().await.expect("client_b starts");
+        client_b.actor(GatedWorker {
                     entered: entered_tx,
                     release: release_rx,
                 }
-                .expose(),
-            )
-            .start()
-            .await
-            .expect("client_b starts");
+                .expose()).await.expect("client_b starts");
+        let client_b: RunningApp = client_b.ready().await.expect("client_b starts");
 
         let worker_ref = client_a.remote::<GatedWorker>(aid(HOST_AID));
         await_worker_ready(&worker_ref).await;
@@ -524,19 +503,18 @@ async fn duplicate_node_aid_collision_isolates_runtimes_and_recovers_on_failover
     timeout(BOUND, async {
         let [router_addr] = reserve_localhost_addresses::<1>();
         let router = start_router(router_addr.clone()).await;
-        let caller = start_empty_client(CALLER_AID, router_addr.clone(), &Holder::Caller).await;
+        let caller = start_empty_client(CALLER_AID, router_addr.clone()).await;
         let router_aid = aid(ROUTER_AID);
         let collision_aid = aid(COLLISION_AID);
 
-        let host_a =
-            start_tracker_client(COLLISION_AID, router_addr.clone(), &Holder::Recipient, 1).await;
-        await_router_ping(&host_a.remote::<RouterPing>(router_aid.clone())).await;
+        let host_a = start_tracker_client(COLLISION_AID, router_addr.clone(), 1).await;
+        await_router_ping(&host_a.app.remote::<RouterPing>(router_aid.clone())).await;
 
         let target = caller.remote::<GenerationTracker>(collision_aid);
         await_tracker_ready(&target, 1).await;
 
-        let host_b = start_tracker_client(COLLISION_AID, router_addr, &Holder::Recipient, 2).await;
-        await_router_ping(&host_b.remote::<RouterPing>(router_aid)).await;
+        let host_b = start_tracker_client(COLLISION_AID, router_addr, 2).await;
+        await_router_ping(&host_b.app.remote::<RouterPing>(router_aid)).await;
 
         for expected_calls in 1..=10_u64 {
             let reply = target
@@ -553,12 +531,12 @@ async fn duplicate_node_aid_collision_isolates_runtimes_and_recovers_on_failover
         }
 
         let local_a = host_a
-            .actor::<GenerationTracker, _>()
+            .tracker
             .inspect()
             .await
             .expect("host_a local inspect");
         let local_b = host_b
-            .actor::<GenerationTracker, _>()
+            .tracker
             .inspect()
             .await
             .expect("host_b local inspect");
@@ -577,7 +555,7 @@ async fn duplicate_node_aid_collision_isolates_runtimes_and_recovers_on_failover
             }
         );
 
-        host_a.shutdown().await.expect("host_a shuts down");
+        host_a.app.shutdown().await.expect("host_a shuts down");
         // Under DISC-07, host_a's graceful shutdown publishes a signed AdvertisementWithdrawal
         // that retires host_a's runtime and lets the caller cleanly fail over to host_b.
         await_tracker_ready(&target, 2).await;
@@ -593,7 +571,7 @@ async fn duplicate_node_aid_collision_isolates_runtimes_and_recovers_on_failover
             }
         );
 
-        host_b.shutdown().await.expect("host_b shuts down");
+        host_b.app.shutdown().await.expect("host_b shuts down");
         caller.shutdown().await.expect("caller shuts down");
         router.shutdown().await.expect("router shuts down");
     })
@@ -622,27 +600,35 @@ impl CrossfireCounter {
     }
 }
 
-type CrossfireApp = RunningApp<(Exposed<CrossfireCounter>, ()), (), SimulatedMesh>;
+/// A running node and the counter it exposes.
+struct CrossfireNode {
+    app: RunningApp,
+    counter: ActorRef<CrossfireCounter>,
+}
 
 async fn start_crossfire_node(
     node: &str,
     router_addr: String,
-    holder: &Holder,
     capacity: MailboxCapacity,
-) -> CrossfireApp {
-    let network = Network::client(single_endpoint(holder, router_addr), deployment_roots());
-    App::new()
+) -> CrossfireNode {
+    let network = Network::client(single_endpoint(router_addr));
+    let mut app = App::begin()
         .mailbox_capacity(capacity)
         .test_identity(simulated_identity(node, network))
-        .actor(CrossfireCounter::default().expose())
-        .start()
+        .open()
         .await
-        .expect("crossfire node starts")
+        .expect("crossfire node starts");
+    let counter = app
+        .actor(CrossfireCounter::default().expose())
+        .await
+        .expect("crossfire node starts");
+    let app = app.ready().await.expect("crossfire node starts");
+    CrossfireNode { app, counter }
 }
 
 async fn run_crossfire_wave(
-    a_to_b: &RemoteRef<CrossfireCounter, SimulatedMeshIdentity>,
-    b_to_a: &RemoteRef<CrossfireCounter, SimulatedMeshIdentity>,
+    a_to_b: &RemoteRef<CrossfireCounter>,
+    b_to_a: &RemoteRef<CrossfireCounter>,
     start_delta: u64,
     per_direction: u64,
 ) {
@@ -676,18 +662,11 @@ async fn bidirectional_crossfire_under_minimum_mailbox_capacity() {
 
         let [router_addr] = reserve_localhost_addresses::<1>();
         let router = start_router(router_addr.clone()).await;
-        let node_a = start_crossfire_node(
-            CALLER_AID,
-            router_addr.clone(),
-            &Holder::Caller,
-            min_capacity,
-        )
-        .await;
-        let node_b =
-            start_crossfire_node(HOST_AID, router_addr, &Holder::Recipient, min_capacity).await;
+        let node_a = start_crossfire_node(CALLER_AID, router_addr.clone(), min_capacity).await;
+        let node_b = start_crossfire_node(HOST_AID, router_addr, min_capacity).await;
 
-        let a_to_b = node_a.remote::<CrossfireCounter>(aid(HOST_AID));
-        let b_to_a = node_b.remote::<CrossfireCounter>(aid(CALLER_AID));
+        let a_to_b = node_a.app.remote::<CrossfireCounter>(aid(HOST_AID));
+        let b_to_a = node_b.app.remote::<CrossfireCounter>(aid(CALLER_AID));
 
         let probe_ab = a_to_b.clone().with_timeout(SHORT_TIMEOUT);
         await_ready("CrossfireCounter A->B", || probe_ab.total(), |t| *t == 0).await;
@@ -699,21 +678,13 @@ async fn bidirectional_crossfire_under_minimum_mailbox_capacity() {
         run_crossfire_wave(&a_to_b, &b_to_a, 13, 12).await;
 
         let expected_sum: u64 = (1..=24).sum();
-        let total_a = node_a
-            .actor::<CrossfireCounter, _>()
-            .total()
-            .await
-            .expect("node_a local total");
-        let total_b = node_b
-            .actor::<CrossfireCounter, _>()
-            .total()
-            .await
-            .expect("node_b local total");
+        let total_a = node_a.counter.total().await.expect("node_a local total");
+        let total_b = node_b.counter.total().await.expect("node_b local total");
         assert_eq!(total_a, expected_sum);
         assert_eq!(total_b, expected_sum);
 
-        assert_clean_shutdown(node_a, "crossfire node_a").await;
-        assert_clean_shutdown(node_b, "crossfire node_b").await;
+        assert_clean_shutdown(node_a.app, "crossfire node_a").await;
+        assert_clean_shutdown(node_b.app, "crossfire node_b").await;
         assert_clean_shutdown(router, "crossfire router").await;
     })
     .await
@@ -732,7 +703,7 @@ enum CycleOutcome {
 }
 
 struct Alpha {
-    beta: Arc<OnceLock<RemoteRef<Beta, SimulatedMeshIdentity>>>,
+    beta: Arc<OnceLock<RemoteRef<Beta>>>,
     reenter_count: u64,
 }
 
@@ -793,8 +764,8 @@ impl Gamma {
 }
 
 struct Beta {
-    gamma: Arc<OnceLock<RemoteRef<Gamma, SimulatedMeshIdentity>>>,
-    alpha: Arc<OnceLock<RemoteRef<Alpha, SimulatedMeshIdentity>>>,
+    gamma: Arc<OnceLock<RemoteRef<Gamma>>>,
+    alpha: Arc<OnceLock<RemoteRef<Alpha>>>,
 }
 
 #[bombay::actor(remote = "Beta")]
@@ -854,107 +825,115 @@ impl Beta {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn reentrant_sibling_succeeds_and_self_cycle_times_out_cleanly() {
-    timeout(BOUND, async {
-        let [router_addr] = reserve_localhost_addresses::<1>();
-        let router = start_router(router_addr.clone()).await;
+    timeout(
+        BOUND,
+        Box::pin(async {
+            let [router_addr] = reserve_localhost_addresses::<1>();
+            let router = start_router(router_addr.clone()).await;
 
-        let alpha_beta_slot = Arc::new(OnceLock::new());
-        let beta_gamma_slot = Arc::new(OnceLock::new());
-        let beta_alpha_slot = Arc::new(OnceLock::new());
+            let alpha_beta_slot = Arc::new(OnceLock::new());
+            let beta_gamma_slot = Arc::new(OnceLock::new());
+            let beta_alpha_slot = Arc::new(OnceLock::new());
 
-        let alpha_network = Network::client(
-            single_endpoint(&Holder::Caller, router_addr.clone()),
-            deployment_roots(),
-        );
-        let node_a = App::new()
-            .test_identity(simulated_identity(CALLER_AID, alpha_network))
-            .actor(
-                Alpha {
-                    beta: Arc::clone(&alpha_beta_slot),
-                    reenter_count: 0,
-                }
-                .expose(),
-            )
-            .actor(Gamma { bonus: 100 }.expose())
-            .start()
-            .await
-            .expect("node_a starts");
+            let alpha_network = Network::client(single_endpoint(router_addr.clone()));
+            let mut node_a = App::begin()
+                .test_identity(simulated_identity(CALLER_AID, alpha_network))
+                .open()
+                .await
+                .expect("node_a starts");
+            node_a
+                .actor(
+                    Alpha {
+                        beta: Arc::clone(&alpha_beta_slot),
+                        reenter_count: 0,
+                    }
+                    .expose(),
+                )
+                .await
+                .expect("node_a starts");
+            node_a
+                .actor(Gamma { bonus: 100 }.expose())
+                .await
+                .expect("node_a starts");
+            let node_a = node_a.ready().await.expect("node_a starts");
 
-        let beta_network = Network::client(
-            single_endpoint(&Holder::Recipient, router_addr),
-            deployment_roots(),
-        );
-        let node_b = App::new()
-            .test_identity(simulated_identity(HOST_AID, beta_network))
-            .actor(
-                Beta {
-                    gamma: Arc::clone(&beta_gamma_slot),
-                    alpha: Arc::clone(&beta_alpha_slot),
-                }
-                .expose(),
-            )
-            .start()
-            .await
-            .expect("node_b starts");
+            let beta_network = Network::client(single_endpoint(router_addr));
+            let mut node_b = App::begin()
+                .test_identity(simulated_identity(HOST_AID, beta_network))
+                .open()
+                .await
+                .expect("node_b starts");
+            node_b
+                .actor(
+                    Beta {
+                        gamma: Arc::clone(&beta_gamma_slot),
+                        alpha: Arc::clone(&beta_alpha_slot),
+                    }
+                    .expose(),
+                )
+                .await
+                .expect("node_b starts");
+            let node_b = node_b.ready().await.expect("node_b starts");
 
-        let alpha_to_beta = node_a.remote::<Beta>(aid(HOST_AID));
-        let beta_to_gamma = node_b.remote::<Gamma>(aid(CALLER_AID));
-        let beta_to_alpha = node_b.remote::<Alpha>(aid(CALLER_AID));
+            let alpha_to_beta = node_a.remote::<Beta>(aid(HOST_AID));
+            let beta_to_gamma = node_b.remote::<Gamma>(aid(CALLER_AID));
+            let beta_to_alpha = node_b.remote::<Alpha>(aid(CALLER_AID));
 
-        // Pre-warm all three internal RemoteRefs so Case 2b never races discovery inside CYCLE_TIMEOUT.
-        let p_beta = alpha_to_beta.clone().with_timeout(SHORT_TIMEOUT);
-        await_ready("Beta", || p_beta.ping(), |v| *v == 1).await;
-        let p_gamma = beta_to_gamma.clone().with_timeout(SHORT_TIMEOUT);
-        await_ready("Gamma", || p_gamma.echo_and_add(0), |v| *v == 100).await;
-        let p_alpha = beta_to_alpha.clone().with_timeout(SHORT_TIMEOUT);
-        await_ready("Alpha", || p_alpha.ping(), |v| *v == 0).await;
+            // Pre-warm all three internal RemoteRefs so Case 2b never races discovery inside CYCLE_TIMEOUT.
+            let p_beta = alpha_to_beta.clone().with_timeout(SHORT_TIMEOUT);
+            await_ready("Beta", || p_beta.ping(), |v| *v == 1).await;
+            let p_gamma = beta_to_gamma.clone().with_timeout(SHORT_TIMEOUT);
+            await_ready("Gamma", || p_gamma.echo_and_add(0), |v| *v == 100).await;
+            let p_alpha = beta_to_alpha.clone().with_timeout(SHORT_TIMEOUT);
+            await_ready("Alpha", || p_alpha.ping(), |v| *v == 0).await;
 
-        alpha_beta_slot
-            .set(alpha_to_beta.clone())
-            .expect("set alpha->beta once");
-        beta_gamma_slot
-            .set(beta_to_gamma.clone())
-            .expect("set beta->gamma once");
-        beta_alpha_slot
-            .set(beta_to_alpha.clone())
-            .expect("set beta->alpha once");
+            alpha_beta_slot
+                .set(alpha_to_beta.clone())
+                .expect("set alpha->beta once");
+            beta_gamma_slot
+                .set(beta_to_gamma.clone())
+                .expect("set beta->gamma once");
+            beta_alpha_slot
+                .set(beta_to_alpha.clone())
+                .expect("set beta->alpha once");
 
-        // Case 2a: Alpha -> Beta -> Gamma (sibling on Node A) succeeds cleanly.
-        let sibling_reply = beta_to_alpha
-            .clone()
-            .with_timeout(BOUND)
-            .relay_via_sibling(7)
-            .await
-            .expect("Case 2a outer call succeeds");
-        assert_eq!(sibling_reply, Ok(117));
+            // Case 2a: Alpha -> Beta -> Gamma (sibling on Node A) succeeds cleanly.
+            let sibling_reply = beta_to_alpha
+                .clone()
+                .with_timeout(BOUND)
+                .relay_via_sibling(7)
+                .await
+                .expect("Case 2a outer call succeeds");
+            assert_eq!(sibling_reply, Ok(117));
 
-        // Case 2b: Alpha -> Beta -> Alpha (true self-cycle) times out cleanly as Uncertain(NoReply | Transport).
-        let cycle_reply = beta_to_alpha
-            .clone()
-            .with_timeout(BOUND)
-            .relay_into_self_cycle()
-            .await
-            .expect("Case 2b outer call succeeds");
-        assert_eq!(cycle_reply, Ok(CycleOutcome::InnerTimedOut));
+            // Case 2b: Alpha -> Beta -> Alpha (true self-cycle) times out cleanly as Uncertain(NoReply | Transport).
+            let cycle_reply = beta_to_alpha
+                .clone()
+                .with_timeout(BOUND)
+                .relay_into_self_cycle()
+                .await
+                .expect("Case 2b outer call succeeds");
+            assert_eq!(cycle_reply, Ok(CycleOutcome::InnerTimedOut));
 
-        // Post-cycle liveness & Law 2 proof: queued reenter() drained once Alpha unblocked.
-        let alpha_reenters = beta_to_alpha.ping().await.expect("Alpha stays live");
-        assert_eq!(
-            alpha_reenters, 1,
-            "Law 2 proof: timed-out inner reenter() drained from Alpha's mailbox after unblock"
-        );
-        let gamma_reply = beta_to_gamma
-            .echo_and_add(1)
-            .await
-            .expect("Gamma stays live");
-        assert_eq!(gamma_reply, 101);
-        let beta_reply = alpha_to_beta.ping().await.expect("Beta stays live");
-        assert_eq!(beta_reply, 1);
+            // Post-cycle liveness & Law 2 proof: queued reenter() drained once Alpha unblocked.
+            let alpha_reenters = beta_to_alpha.ping().await.expect("Alpha stays live");
+            assert_eq!(
+                alpha_reenters, 1,
+                "Law 2 proof: timed-out inner reenter() drained from Alpha's mailbox after unblock"
+            );
+            let gamma_reply = beta_to_gamma
+                .echo_and_add(1)
+                .await
+                .expect("Gamma stays live");
+            assert_eq!(gamma_reply, 101);
+            let beta_reply = alpha_to_beta.ping().await.expect("Beta stays live");
+            assert_eq!(beta_reply, 1);
 
-        assert_clean_shutdown(node_a, "reentrancy node_a").await;
-        assert_clean_shutdown(node_b, "reentrancy node_b").await;
-        assert_clean_shutdown(router, "reentrancy router").await;
-    })
+            assert_clean_shutdown(node_a, "reentrancy node_a").await;
+            assert_clean_shutdown(node_b, "reentrancy node_b").await;
+            assert_clean_shutdown(router, "reentrancy router").await;
+        }),
+    )
     .await
     .expect("reentrant callback cycles complete within bound");
 }
@@ -1187,7 +1166,7 @@ impl WireProbeActor {
 }
 
 async fn assert_request_input_bytes_edge(
-    probe_ref: &RemoteRef<WireProbeActor, WireProbeIdentity>,
+    probe_ref: &RemoteRef<WireProbeActor>,
     caller_control: &WireProbeControl,
 ) {
     let _ = probe_ref
@@ -1238,7 +1217,7 @@ async fn assert_request_input_bytes_edge(
 }
 
 async fn assert_reply_input_bytes_edge(
-    probe_ref: &RemoteRef<WireProbeActor, WireProbeIdentity>,
+    probe_ref: &RemoteRef<WireProbeActor>,
     host_control: &WireProbeControl,
 ) {
     let empty_reply = probe_ref
@@ -1286,7 +1265,7 @@ async fn assert_reply_input_bytes_edge(
 }
 
 async fn assert_proof_bytes_edges(
-    probe_ref: &RemoteRef<WireProbeActor, WireProbeIdentity>,
+    probe_ref: &RemoteRef<WireProbeActor>,
     caller_control: &WireProbeControl,
     host_control: &WireProbeControl,
 ) {
@@ -1342,35 +1321,32 @@ async fn assert_proof_bytes_edges(
     assert_eq!(recovered_reply, reply_exact);
 }
 
-type WireProbeHostApp =
-    RunningApp<(Exposed<WireProbeActor>, ()), (), ConfiguredIdentity<WireProbeIdentity>>;
-
-async fn assert_asymmetric_ingress_limit_drop(router_addr: String, host: &WireProbeHostApp) {
+async fn assert_asymmetric_ingress_limit_drop(
+    router_addr: String,
+    host: &ActorRef<WireProbeActor>,
+) {
     let wide_control = Arc::new(WireProbeControl::new());
     let wide_limits = json::Limits {
         input_bytes: NonZeroUsize::new(32_768).expect("positive wide limit"),
         ..DEFAULT_MESH_WIRE_LIMITS
     };
-    let wide_net = Network::client(
-        single_endpoint(&Holder::Caller, router_addr),
-        deployment_roots(),
-    );
-    let wide_caller = App::new()
+    let wide_net = Network::client(single_endpoint(router_addr));
+    let wide_caller = App::begin()
         .test_identity(WireProbeIdentity::new(
             WIDE_CALLER_AID,
             wide_net,
             wide_limits,
             wide_control,
         ))
-        .start()
+        .open()
         .await
         .expect("wide caller starts");
+    let wide_caller = wide_caller.ready().await.expect("wide caller starts");
     let wide_ref = wide_caller.remote::<WireProbeActor>(aid(HOST_AID));
     let wide_ready = wide_ref.clone().with_timeout(SHORT_TIMEOUT);
     await_ready("WireProbeActor wide", || wide_ready.echo_count(), |_| true).await;
 
     let count_before = host
-        .actor::<WireProbeActor, _>()
         .echo_count()
         .await
         .expect("local echo_count before asymmetric send");
@@ -1387,7 +1363,6 @@ async fn assert_asymmetric_ingress_limit_drop(router_addr: String, host: &WirePr
         "host must drop asymmetric 10 KiB request at answer() ingress as Uncertain(NoReply): {dropped:?}"
     );
     let count_after_drop = host
-        .actor::<WireProbeActor, _>()
         .echo_count()
         .await
         .expect("local echo_count after asymmetric drop");
@@ -1401,7 +1376,6 @@ async fn assert_asymmetric_ingress_limit_drop(router_addr: String, host: &WirePr
         .expect("small call succeeds after asymmetric drop");
     assert_eq!(recovered, 5);
     let count_after_small = host
-        .actor::<WireProbeActor, _>()
         .echo_count()
         .await
         .expect("local echo_count after small recovery");
@@ -1419,36 +1393,35 @@ async fn wire_limits_exact_and_plus_one_request_reply_and_proof() {
         let caller_control = Arc::new(WireProbeControl::new());
         let host_control = Arc::new(WireProbeControl::new());
 
-        let caller_net = Network::client(
-            single_endpoint(&Holder::Caller, router_addr.clone()),
-            deployment_roots(),
-        );
-        let caller = App::new()
+        let caller_net = Network::client(single_endpoint(router_addr.clone()));
+        let caller = App::begin()
             .test_identity(WireProbeIdentity::new(
                 CALLER_AID,
                 caller_net,
                 DEFAULT_MESH_WIRE_LIMITS,
                 Arc::clone(&caller_control),
             ))
-            .start()
+            .open()
             .await
             .expect("wire probe caller starts");
+        let caller = caller.ready().await.expect("wire probe caller starts");
 
-        let host_net = Network::client(
-            single_endpoint(&Holder::Recipient, router_addr.clone()),
-            deployment_roots(),
-        );
-        let host: WireProbeHostApp = App::new()
+        let host_net = Network::client(single_endpoint(router_addr.clone()));
+        let mut host = App::begin()
             .test_identity(WireProbeIdentity::new(
                 HOST_AID,
                 host_net,
                 DEFAULT_MESH_WIRE_LIMITS,
                 Arc::clone(&host_control),
             ))
-            .actor(WireProbeActor::default().expose())
-            .start()
+            .open()
             .await
             .expect("wire probe host starts");
+        let probe = host
+            .actor(WireProbeActor::default().expose())
+            .await
+            .expect("wire probe host starts");
+        let host = host.ready().await.expect("wire probe host starts");
 
         let probe_ref = caller.remote::<WireProbeActor>(aid(HOST_AID));
         let ready_probe = probe_ref.clone().with_timeout(SHORT_TIMEOUT);
@@ -1463,7 +1436,7 @@ async fn wire_limits_exact_and_plus_one_request_reply_and_proof() {
         assert_request_input_bytes_edge(&probe_ref, &caller_control).await;
         assert_reply_input_bytes_edge(&probe_ref, &host_control).await;
         assert_proof_bytes_edges(&probe_ref, &caller_control, &host_control).await;
-        assert_asymmetric_ingress_limit_drop(router_addr, &host).await;
+        assert_asymmetric_ingress_limit_drop(router_addr, &probe).await;
 
         assert_clean_shutdown(caller, "wire probe caller").await;
         assert_clean_shutdown(host, "wire probe host").await;
@@ -1568,18 +1541,19 @@ async fn protocol_version_and_schema_skew_stays_bounded_and_healthy() {
     timeout(BOUND, async {
         let [router_addr] = reserve_localhost_addresses::<1>();
         let router = start_router(router_addr.clone()).await;
-        let caller = start_empty_client(CALLER_AID, router_addr.clone(), &Holder::Caller).await;
+        let caller = start_empty_client(CALLER_AID, router_addr.clone()).await;
 
-        let host_net = Network::client(
-            single_endpoint(&Holder::Recipient, router_addr),
-            deployment_roots(),
-        );
-        let host = App::new()
+        let host_net = Network::client(single_endpoint(router_addr));
+        let mut host = App::begin()
             .test_identity(simulated_identity(HOST_AID, host_net))
-            .actor(proto_v2::SharedProto { state: 42 }.expose())
-            .start()
+            .open()
             .await
             .expect("v2 host starts");
+        let shared_proto = host
+            .actor(proto_v2::SharedProto { state: 42 }.expose())
+            .await
+            .expect("v2 host starts");
+        let host = host.ready().await.expect("v2 host starts");
 
         let skew_ref = caller.remote::<proto_v1::SharedProto>(aid(HOST_AID));
         let ready_probe = skew_ref.clone().with_timeout(SHORT_TIMEOUT);
@@ -1612,8 +1586,7 @@ async fn protocol_version_and_schema_skew_stays_bounded_and_healthy() {
             ),
             "mismatched argument fields must resolve Uncertain(NoReply): {bad_args:?}"
         );
-        let local_health = host
-            .actor::<proto_v2::SharedProto, _>()
+        let local_health = shared_proto
             .health()
             .await
             .expect("host local health after bad args");
@@ -1652,32 +1625,36 @@ enum LoadPhase {
     Stopping,
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn verify_midflight_caller_future_drop() {
     let [router_addr] = reserve_localhost_addresses::<1>();
     let router = start_router(router_addr.clone()).await;
-    let caller = start_empty_client(CALLER_AID, router_addr.clone(), &Holder::Caller).await;
+    let caller = start_empty_client(CALLER_AID, router_addr.clone()).await;
 
     let (entered_tx, mut entered_rx) = mpsc::channel(4);
     let (release_tx, release_rx) = watch::channel(GateState::Held);
     let gate_guard = GateReleaseGuard {
         release: release_tx,
     };
-    let host_net = Network::client(
-        single_endpoint(&Holder::Recipient, router_addr),
-        deployment_roots(),
-    );
-    let host: GatedWorkerApp = App::new()
+    let host_net = Network::client(single_endpoint(router_addr));
+    let mut host = App::begin()
         .test_identity(simulated_identity(HOST_AID, host_net))
-        .actor(
-            GatedWorker {
-                entered: entered_tx,
-                release: release_rx,
-            }
-            .expose(),
-        )
-        .start()
+        .open()
         .await
         .expect("cancellation host starts");
+    host.actor(
+        GatedWorker {
+            entered: entered_tx,
+            release: release_rx,
+        }
+        .expose(),
+    )
+    .await
+    .expect("cancellation host starts");
+    let host = host.ready().await.expect("cancellation host starts");
 
     let worker_ref = caller.remote::<GatedWorker>(aid(HOST_AID));
     await_worker_ready(&worker_ref).await;
@@ -1713,7 +1690,7 @@ async fn verify_midflight_caller_future_drop() {
 }
 
 fn spawn_shutdown_race_workers(
-    target: &RemoteRef<CrossfireCounter, SimulatedMeshIdentity>,
+    target: &RemoteRef<CrossfireCounter>,
     phase_rx: &watch::Receiver<LoadPhase>,
     first_ok: &Arc<Notify>,
     count: usize,
@@ -1744,14 +1721,8 @@ fn spawn_shutdown_race_workers(
 async fn verify_simultaneous_shutdown_race_under_load() {
     let [router_addr] = reserve_localhost_addresses::<1>();
     let router = start_router(router_addr.clone()).await;
-    let caller = start_empty_client(CALLER_AID, router_addr.clone(), &Holder::Caller).await;
-    let host = start_crossfire_node(
-        HOST_AID,
-        router_addr,
-        &Holder::Recipient,
-        MailboxCapacity::default(),
-    )
-    .await;
+    let caller = start_empty_client(CALLER_AID, router_addr.clone()).await;
+    let host = start_crossfire_node(HOST_AID, router_addr, MailboxCapacity::default()).await;
 
     let target = caller.remote::<CrossfireCounter>(aid(HOST_AID));
     let ready_probe = target.clone().with_timeout(SHORT_TIMEOUT);
@@ -1768,7 +1739,10 @@ async fn verify_simultaneous_shutdown_race_under_load() {
         .expect("load workers observe stopping phase");
 
     let (caller_res, host_res) = timeout(BOUND, async {
-        tokio::join!(caller.shutdown_with_report(), host.shutdown_with_report())
+        tokio::join!(
+            caller.shutdown_with_report(),
+            host.app.shutdown_with_report()
+        )
     })
     .await
     .expect("simultaneous caller+host shutdown completes within bound");

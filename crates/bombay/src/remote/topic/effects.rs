@@ -253,6 +253,14 @@ fn map_publish_error<ProviderError: Error + 'static>(
             operation,
             reason: TopicPublishRefusal::Revoked(refusal),
         },
+        TopicPublishError::NotReady => Outcome::Rejected {
+            operation,
+            reason: TopicPublishRefusal::NotReady,
+        },
+        TopicPublishError::UnknownOwner { .. } => Outcome::Rejected {
+            operation,
+            reason: TopicPublishRefusal::UnknownOwner,
+        },
         TopicPublishError::OwnerRetired => Outcome::Rejected {
             operation,
             reason: TopicPublishRefusal::OwnerRetired,
@@ -304,6 +312,10 @@ where
             operation,
             reason: TopicSubscribeRefusal::Revoked(refusal),
         },
+        TopicSubscribeError::UnknownOwner { .. } => Outcome::Rejected {
+            operation,
+            reason: TopicSubscribeRefusal::UnknownOwner,
+        },
         TopicSubscribeError::OwnerRetired => Outcome::Rejected {
             operation,
             reason: TopicSubscribeRefusal::OwnerRetired,
@@ -328,16 +340,24 @@ where
                 reason: TopicSubscribeUncertainty::Checkpoint(Box::new(cause)),
             }
         }
-        TopicSubscribeError::CheckpointLoad(_) => Outcome::Rejected {
-            operation,
-            reason: TopicSubscribeRefusal::CheckpointLoadFailed,
-        },
-        TopicSubscribeError::Declaration(_) | TopicSubscribeError::Provider(_) => {
-            Outcome::Rejected {
+        TopicSubscribeError::CheckpointLoad(silent @ TopicCheckpointError::TimedOut { .. }) => {
+            Outcome::Uncertain {
                 operation,
-                reason: TopicSubscribeRefusal::TransportUnavailable,
+                reason: TopicSubscribeUncertainty::Checkpoint(Box::new(silent)),
             }
         }
+        TopicSubscribeError::CheckpointLoad(cause) => Outcome::Rejected {
+            operation,
+            reason: TopicSubscribeRefusal::CheckpointLoadFailed(Arc::new(cause)),
+        },
+        TopicSubscribeError::Provider(cause) => Outcome::Rejected {
+            operation,
+            reason: TopicSubscribeRefusal::Provider(Arc::new(cause)),
+        },
+        TopicSubscribeError::Declaration(_) => Outcome::Rejected {
+            operation,
+            reason: TopicSubscribeRefusal::TransportUnavailable,
+        },
     }
 }
 
@@ -379,10 +399,9 @@ where
                 | json::Error::ProofBytes
                 | json::Error::TokenBytes
                 | json::Error::Nesting => TopicPublishRefusal::WireLimits,
-                json::Error::Syntax(_)
-                | json::Error::NoEvent
-                | json::Error::OuterObject
-                | json::Error::MetadataObject => TopicPublishRefusal::InvalidPayload,
+                json::Error::Syntax(_) | json::Error::OuterObject | json::Error::MetadataObject => {
+                    TopicPublishRefusal::InvalidPayload
+                }
             };
             return Outcome::Rejected { operation, reason };
         }
@@ -537,6 +556,9 @@ fn widen_infallible_checkpoint_error<Cause: Error + Send + Sync + 'static>(
         TopicCheckpointError::Regression => TopicCheckpointError::Regression,
         TopicCheckpointError::RevisionExhausted => TopicCheckpointError::RevisionExhausted,
         TopicCheckpointError::CapacityExhausted => TopicCheckpointError::CapacityExhausted,
+        TopicCheckpointError::TimedOut { within } => {
+            TopicCheckpointError::TimedOut { within: *within }
+        }
         TopicCheckpointError::Unavailable(infallible)
         | TopicCheckpointError::Uncertain(infallible) => match *infallible {},
     }
@@ -766,5 +788,55 @@ where
                 reason: TopicUnsubscribeUncertainty::Teardown(Box::new(error)),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::error::Error;
+    use std::io;
+
+    use super::{
+        Outcome, SubscribeTopicEffect, TopicSubscribeError, TopicSubscribeRefusal,
+        map_subscribe_error,
+    };
+    use crate::ports::topic::{
+        TopicCheckpointError, TopicContract, TopicName, TopicSubscriberConfig,
+    };
+
+    fn refusal(error: TopicSubscribeError<io::Error, io::Error>) -> TopicSubscribeRefusal {
+        let operation = SubscribeTopicEffect {
+            topic: TopicName::try_from(Box::<str>::from("orders")).expect("a topic name"),
+            contract: TopicContract::Ephemeral,
+            config: TopicSubscriberConfig::standard(),
+        };
+        match map_subscribe_error(error, operation) {
+            Outcome::Rejected { reason, .. } => reason,
+            Outcome::Completed(_) | Outcome::Uncertain { .. } => {
+                panic!("the subscription is refused")
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_subscription_keeps_what_the_provider_or_the_store_said() {
+        let TopicSubscribeRefusal::Provider(provider) =
+            refusal(TopicSubscribeError::Provider(io::Error::other("no quorum")))
+        else {
+            panic!("the provider failed");
+        };
+        assert_eq!(provider.to_string(), "no quorum");
+
+        let TopicSubscribeRefusal::CheckpointLoadFailed(store) =
+            refusal(TopicSubscribeError::CheckpointLoad(
+                TopicCheckpointError::Unavailable(io::Error::other("disk full")),
+            ))
+        else {
+            panic!("the store failed");
+        };
+        assert_eq!(
+            store.source().map(ToString::to_string).as_deref(),
+            Some("disk full")
+        );
     }
 }

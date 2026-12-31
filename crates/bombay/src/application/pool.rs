@@ -1,16 +1,17 @@
 //! Several copies of one method actor behind a bounded FIFO queue.
 
 use core::convert::Infallible;
-use core::fmt;
+use core::future::Future;
+use core::hash::{BuildHasher, Hash};
 use core::marker::PhantomData;
+use core::num::NonZeroUsize;
 use core::time::Duration;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+use std::time::Instant;
 
 use behavior::{
-    Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EstablishedRecipient, EventLayer,
-    InterpreterRequests, MessageProtocol, Never, NoBirths, Protocol, ReportToParent, SendLayer,
-    User,
+    Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase, EstablishedRecipient,
+    InterpreterRequests, MessageProtocol, Never, NoBirths, Protocol, User,
 };
 use behavior_actors::StopOnShutdown;
 use behavior_actors::composition::replies::ExactReplies;
@@ -18,34 +19,41 @@ use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue::{self, FifoCommand, FifoOutcome, FifoOutcomeKind, FifoPool};
 use behavior_actors::pool::{
-    Assignment, BacklogCapacity, Completion, Interruption, PoolFailureReaction, PoolRecovery,
-    RecoveryPolicy, SubmissionId,
+    Admission, BacklogCapacity, FailOnInterruption, FlowId, PoolFailureReaction, PoolRecovery,
+    QueueDwell, RecoveryPolicy, SubmissionId, ZeroDwell,
 };
+use behavior_actors::routing::RatePolicy;
 use behavior_actors::worker::{
-    ImmediateStartup, OrderedRoles, RestartLimit, RestartRelease, StartupLimit, WorkerSource,
-    WorkerSubmission,
+    ImmediateStartup, OrderedRoles, RestartLimit, RestartRelease, StartupLimit, WorkerSubmission,
 };
-use communication::TrySendError;
+use communication::{TrySendError, UserPriority};
+use foldhash::fast::RandomState;
 
 use super::actor::{
-    LocalCallError, LocalClient, LocalTrySendError, MethodCalls, ProtocolOf, RegisteredActor,
-    closed,
+    FlowCalls, LocalCallError, LocalClient, LocalTrySendError, MessageOf, MethodCalls, ProtocolOf,
+    RegisteredActor, takes_single_calls,
 };
-use super::answer::{ActorAnswer, ActorContinuation, Answer, SyncPublish};
+use super::answer::{Answer, SyncPublish};
 use super::custody::NodeVitalSigns;
 use super::inspect::ActorNodeKind;
+use super::pool_job::{
+    PoolJob, PoolRefusal, PoolTicket, PoolWorker, RestartPoolWorker, settle_each,
+};
 use super::pool_lifecycle::{RecordedPool, WorkerLifecycleRoute, unrouted_worker_lifecycle};
-use super::registration::{StartRegistration, Started, StartupRefusal};
+use super::rate_limited::{FlowOf, RateLimited};
+use super::registration::{ActorRegistration, StartRegistration, Started, StartupRefusal};
 use super::root::{LaunchOn, Outermost, RootHost, ShutdownLane, start_root_with_host};
+use super::routed::{AttemptTarget, CallSubmission, RoutedSubmission, RoutedTarget};
 use super::supervision::{SettledSupervisor, Supervised};
 use super::vital_signs::PoolVitalSigns;
 use super::{Custody, actor_name};
 use crate::address::MailAddr;
-use crate::interface::{ExternalTarget, try_send_from};
+use crate::interface::exact_endpoint;
 use crate::local::mailbox::MailboxCapacity;
 use crate::local::reply::Reply;
+use crate::observe::Observation;
+use crate::termination::Termination;
 use crate::topology::AppSpaces;
-use crate::worker_preparation::{WorkerPreparationSource, WorkerPreparationStart};
 
 /// What a pooled actor does with a call it has no room for.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -131,6 +139,7 @@ pub struct Pooled<A> {
     backlog: Option<usize>,
     recovery: Option<RestartLimit>,
     overload: OverloadPolicy,
+    max_queue_dwell: Option<Duration>,
 }
 
 impl<A> Pooled<A> {
@@ -145,6 +154,7 @@ impl<A> Pooled<A> {
             backlog: None,
             recovery: Some(Self::DEFAULT_RESTART_LIMIT),
             overload: OverloadPolicy::WaitForMailbox,
+            max_queue_dwell: None,
         }
     }
 
@@ -185,6 +195,23 @@ impl<A> Pooled<A> {
         self
     }
 
+    pub(crate) const fn overload_policy(&self) -> OverloadPolicy {
+        self.overload
+    }
+
+    /// Return a call that waited in the pool longer than `limit` instead of
+    /// running it.
+    ///
+    /// The wait counts from the caller's submission, so it includes the
+    /// pool's own mailbox. The call fails with [`LocalCallError::Returned`]
+    /// (`DwellExceeded`), which proves its method never ran and is an
+    /// overload. A zero `limit` is refused when the application starts.
+    #[must_use]
+    pub const fn max_queue_dwell(mut self, limit: Duration) -> Self {
+        self.max_queue_dwell = Some(limit);
+        self
+    }
+
     /// Restart failed workers from a clone of the registered state using
     /// [`Self::DEFAULT_RESTART_LIMIT`], the default. If a worker exhausts its
     /// restart limit, the pool stops (`PoolFailureReaction::StopPool`) and
@@ -213,285 +240,38 @@ impl<A> Pooled<A> {
     }
 }
 
-/// One call on its way through the pool to exactly one worker.
-///
-/// Every copy the pool makes shares one slot, so cloning moves nothing:
-/// the worker takes the call out of the slot, and whoever settles the
-/// call's outcome publishes from the slot outside every transition.
-pub(crate) struct PoolJob<Call> {
-    slot: Arc<Mutex<PoolSlot<Call>>>,
-}
-
-/// The call and its pool-refusal token.
-///
-/// `refusal` is a raw [`Reply`]: dropping it publishes nothing, so no copy
-/// of the job publishes when the pool drops it inside a transition.
-struct PoolSlot<Call> {
-    call: Option<Call>,
-    refusal: Option<Reply<LocalCallError>>,
-}
-
-impl<Call> Clone for PoolJob<Call> {
-    fn clone(&self) -> Self {
-        Self {
-            slot: Arc::clone(&self.slot),
-        }
-    }
-}
-
-impl<Call> fmt::Debug for PoolJob<Call> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("PoolJob").finish_non_exhaustive()
-    }
-}
-
-impl<Call> PoolJob<Call> {
-    pub(crate) fn new(call: Call, refusal: Reply<LocalCallError>) -> Self {
-        Self {
-            slot: Arc::new(Mutex::new(PoolSlot {
-                call: Some(call),
-                refusal: Some(refusal),
-            })),
-        }
-    }
-
-    // A panic never happens while the slot is held, so a poisoned slot
-    // still holds consistent values.
-    fn slot(&self) -> MutexGuard<'_, PoolSlot<Call>> {
-        self.slot.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn take_call(&self) -> Option<Call> {
-        self.slot().call.take()
-    }
-
-    /// Recover the call of a submission the pool's mailbox refused.
-    ///
-    /// The refused command never left the caller, so no worker or outcome
-    /// can have taken its call.
-    pub(crate) fn recover<Command>(
-        &self,
-        refused: &TrySendError<Command>,
-    ) -> LocalTrySendError<Call> {
-        let Some(call) = self.take_call() else {
-            unreachable!("a refused submission still holds its call")
-        };
-        match refused {
-            TrySendError::Full(_) => LocalTrySendError::Full(call),
-            TrySendError::Closed(_) => LocalTrySendError::Closed(call),
-        }
-    }
-
-    /// Publish the pool's refusal, then release the call it never ran.
-    pub(crate) fn refuse(&self, error: LocalCallError) {
-        let mut slot = self.slot();
-        let refusal = slot.refusal.take();
-        let call = slot.call.take();
-        drop(slot);
-        if let Some(refusal) = refusal {
-            refusal.respond(error).publish();
-        }
-        drop(call);
-    }
-
-    /// Settle a call the pool returned after assigning it. A worker that
-    /// stopped before taking `call` never ran it, so `LocalCallError::Unread`
-    /// is published; a worker that already took `call` answers it directly
-    /// through its own interpreter lane (or declines on panic).
-    pub(crate) fn settle_returned_assignment(&self) {
-        let mut slot = self.slot();
-        let Some(call) = slot.call.take() else {
-            return;
-        };
-        let refusal = slot.refusal.take();
-        drop(slot);
-        if let Some(refusal) = refusal {
-            refusal.respond(LocalCallError::Unread).publish();
-        }
-        drop(call);
-    }
-}
-
-impl<Call: Send + 'static> PoolJob<Call> {
-    /// Answer a submission the pool retired without reading as unread.
-    fn settle_unread<A: MethodCalls<Call = Call>>(&self) {
-        if let Some(mut call) = self.take_call() {
-            A::settle_unread(&mut call);
-        }
-    }
-}
-
-/// One pool worker: its own copy of the actor state.
-///
-/// Each worker publishes its method's [`ActorAnswer`] on its own interpreter
-/// lane, so a call the worker ran during shutdown is always answered before
-/// the worker stops.
-///
-/// The worker reports its assignment complete in the turn whose answer no
-/// longer returns to it, ahead of that answer's publications. While any
-/// continuation-producing step remains pending (an `async fn` method, an
-/// [`Answer::effect`], an [`Answer::then`], or an [`Answer::pipe`]) the pool
-/// counts the worker busy; a non-blocking [`Answer::pipe`] method may wake
-/// its caller immediately (`-> ()` / early `ReplyHandle::respond`) while the
-/// worker stays occupied until every piped continuation settles.
-pub(crate) struct PoolWorker<A: MethodCalls> {
-    state: A,
-    in_flight: Option<Assignment<PoolJob<A::Call>>>,
-    pending_continuations: usize,
-}
-
-impl<A: MethodCalls> PoolWorker<A> {
-    pub(crate) const fn new(state: A) -> Self {
-        Self {
-            state,
-            in_flight: None,
-            pending_continuations: 0,
-        }
-    }
-}
-
-/// Rebuilds a failed pool worker from a clone of the registered initial state.
-pub(crate) struct RestartPoolWorker<A> {
-    state: A,
-}
-
-impl<A> RestartPoolWorker<A> {
-    pub(crate) const fn new(state: A) -> Self {
-        Self { state }
-    }
-}
-
-impl<A: MethodCalls + Clone> RestartPoolWorker<A> {
-    fn submission(&self) -> WorkerSubmission<PoolWorker<A>, ImmediateStartup> {
-        WorkerSubmission::immediate(PoolWorker::new(self.state.clone()))
-    }
-}
-
-impl<A: MethodCalls + Clone> WorkerSource<usize, PoolWorker<A>, ImmediateStartup>
-    for RestartPoolWorker<A>
-{
-    type WorkerRejection = Never;
-    type SourceRejection = Never;
-}
-
-impl<A: MethodCalls + Clone> WorkerPreparationSource<usize, PoolWorker<A>, ImmediateStartup>
-    for RestartPoolWorker<A>
-{
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "Clone the registered state only when the preparation future is polled."
-    )]
-    async fn prepare_first(
-        &mut self,
-        _role: &usize,
-    ) -> WorkerPreparationStart<PoolWorker<A>, ImmediateStartup, Never, Never> {
-        WorkerPreparationStart::Submitted(self.submission())
-    }
-
-    #[expect(
-        clippy::unused_async_trait_impl,
-        reason = "Clone the registered state only when the preparation future is polled."
-    )]
-    async fn prepare_next(
-        &mut self,
-        _role: &usize,
-    ) -> Result<WorkerSubmission<PoolWorker<A>, ImmediateStartup>, Never> {
-        Ok(self.submission())
-    }
-}
-
-/// What a [`PoolWorker`] sends in one turn: its answer, in front of the
-/// completion report. The runtime interprets the inner lane first, so the
-/// completion reaches the pool before the answer publishes.
-type PoolWorkerSends<A> = SendLayer<
-    InterpreterRequests<ActorAnswer<A>>,
-    InterpreterRequests<ReportToParent<Completion<()>>>,
->;
-
-impl<A: MethodCalls> BehaviorBase for PoolWorker<A> {
-    type Base = Self;
-
-    fn base(&self) -> &Self {
-        self
-    }
-}
-
-impl<A: MethodCalls> Behavior for PoolWorker<A> {
-    type Protocol = MessageProtocol<MailAddr, Assignment<PoolJob<A::Call>>>;
-    type Event = EventLayer<ActorContinuation<A>, User<MailAddr, Assignment<PoolJob<A::Call>>>>;
-    type Sends = PoolWorkerSends<A>;
-    type Ph = Never;
-    type Error = Never;
-    type Birth = NoBirths;
-
-    fn transition(&mut self, _: ActiveTurn, event: Self::Event) -> BehaviorActed<Self> {
-        let answer = match event {
-            EventLayer::Owned(continuation) => {
-                debug_assert!(
-                    self.pending_continuations > 0,
-                    "pool continuation arrived with zero pending continuations"
-                );
-                self.pending_continuations = self.pending_continuations.saturating_sub(1);
-                continuation.apply(&mut self.state)
-            }
-            EventLayer::Inner(assigned) => {
-                debug_assert!(
-                    self.in_flight.is_none(),
-                    "pool worker received a new assignment while an assignment was in flight"
-                );
-                debug_assert_eq!(
-                    self.pending_continuations, 0,
-                    "pool worker received a new assignment with unfinished continuations"
-                );
-                let assignment = assigned.message;
-                let answer = assignment
-                    .payload()
-                    .take_call()
-                    .map_or_else(ActorAnswer::deferred, |call| self.state.answer(call));
-                self.in_flight = Some(assignment);
-                self.pending_continuations = 0;
-                answer
-            }
-        };
-        self.pending_continuations = self
-            .pending_continuations
-            .saturating_add(answer.spawned_continuations());
-        let mut actions = Actions::cont();
-        if self.pending_continuations == 0
-            && let Some(assignment) = self.in_flight.take()
-        {
-            actions = actions.with_send(assignment.complete(()));
-        }
-        Ok(actions.with_send(answer))
-    }
-}
-
-type PoolOutcome<Call> = FifoOutcome<usize, PoolJob<Call>, ()>;
-type PoolCommand<Call> = FifoCommand<MailAddr, usize, PoolJob<Call>, (), ExactReplies>;
-type PoolOf<A> = RecordedPool<
+type PoolOutcome<Call, Ticket> = FifoOutcome<usize, PoolJob<Call, Ticket>, ()>;
+type PoolCommand<Call, Ticket> =
+    FifoCommand<MailAddr, usize, PoolJob<Call, Ticket>, (), ExactReplies>;
+/// The pool that runs `A`'s calls, each accompanied by a `Ticket`.
+pub(crate) type PoolOf<A, Ticket> = RecordedPool<
     FifoPool<
         usize,
-        PoolWorker<A>,
+        PoolWorker<A, Ticket>,
         ImmediateStartup,
         RestartPoolWorker<A>,
         Infallible,
-        PoolJob<<A as MethodCalls>::Call>,
+        PoolJob<<A as MethodCalls>::Call, Ticket>,
         (),
         ExactReplies,
+        FailOnInterruption,
         WorkerLifecycleRoute,
     >,
 >;
+
+/// The protocol [`PoolOf`] receives.
+pub(crate) type PoolProtocol<Call, Ticket> = MessageProtocol<MailAddr, PoolCommand<Call, Ticket>>;
 
 /// The pool's one customer: settles the call each outcome names.
 ///
 /// One long-lived customer outlives every caller, so a caller that leaves
 /// mid-call never leaves the pool an outcome it cannot deliver.
-pub(crate) struct PoolOutcomes<Call> {
+pub(crate) struct PoolOutcomes<Call, Ticket> {
     signs: Arc<PoolVitalSigns>,
-    calls: PhantomData<fn(Call)>,
+    calls: PhantomData<fn(Call, Ticket)>,
 }
 
-impl<Call> PoolOutcomes<Call> {
+impl<Call, Ticket> PoolOutcomes<Call, Ticket> {
     const fn new(signs: Arc<PoolVitalSigns>) -> Self {
         Self {
             signs,
@@ -500,7 +280,7 @@ impl<Call> PoolOutcomes<Call> {
     }
 }
 
-impl<Call: Send + 'static> BehaviorBase for PoolOutcomes<Call> {
+impl<Call: Send + 'static, Ticket: PoolTicket> BehaviorBase for PoolOutcomes<Call, Ticket> {
     type Base = Self;
 
     fn base(&self) -> &Self {
@@ -508,10 +288,10 @@ impl<Call: Send + 'static> BehaviorBase for PoolOutcomes<Call> {
     }
 }
 
-impl<Call: Send + 'static> Behavior for PoolOutcomes<Call> {
+impl<Call: Send + 'static, Ticket: PoolTicket> Behavior for PoolOutcomes<Call, Ticket> {
     // The pool addresses its customer by this exact protocol.
-    type Protocol = MessageProtocol<MailAddr, PoolOutcome<Call>>;
-    type Event = User<MailAddr, PoolOutcome<Call>>;
+    type Protocol = MessageProtocol<MailAddr, PoolOutcome<Call, Ticket>>;
+    type Event = User<MailAddr, PoolOutcome<Call, Ticket>>;
     type Sends = InterpreterRequests<Answer>;
     type Ph = Never;
     type Error = Never;
@@ -528,87 +308,71 @@ impl<Call: Send + 'static> Behavior for PoolOutcomes<Call> {
 }
 
 /// One outcome whose call the interpreter settles outside the transition.
-struct Settlement<Call> {
-    outcome: PoolOutcome<Call>,
+struct Settlement<Call, Ticket: PoolTicket> {
+    outcome: PoolOutcome<Call, Ticket>,
     signs: Arc<PoolVitalSigns>,
 }
 
-impl<Call: Send + 'static> SyncPublish for Settlement<Call> {
+impl<Call: Send + 'static, Ticket: PoolTicket> SyncPublish for Settlement<Call, Ticket> {
     fn publish(self) {
         settle(self.outcome, &self.signs);
     }
 }
 
 /// Publish the refusal or unread release one outcome names, and count it.
-fn settle<Call: Send + 'static>(outcome: PoolOutcome<Call>, signs: &PoolVitalSigns) {
+fn settle<Call: Send + 'static, Ticket: PoolTicket>(
+    outcome: PoolOutcome<Call, Ticket>,
+    signs: &PoolVitalSigns,
+) {
     match outcome.kind() {
-        // Queued: nothing to settle yet. Completed: the worker already
+        // Accepted: nothing to settle yet. Completed: the worker already
         // published the method's answer on its own interpreter lane.
-        FifoOutcomeKind::Accepted | FifoOutcomeKind::Completed => {}
+        // AssignedFailed: the call was in the worker's hands and dropped with
+        // it, which answered its caller as unanswered.
+        FifoOutcomeKind::Accepted
+        | FifoOutcomeKind::Completed
+        | FifoOutcomeKind::AssignedFailed => {}
         FifoOutcomeKind::Rejected => {
             signs.rejected.record();
             if let Ok((_submission, job, reason)) = outcome.into_rejected() {
-                job.refuse(LocalCallError::Refused(reason));
+                job.refuse(PoolRefusal::Refused(reason));
             }
         }
         FifoOutcomeKind::ReturnedQueued => {
             signs.returned.record();
             if let Ok((_id, job, reason)) = outcome.into_returned_queued() {
-                job.refuse(LocalCallError::Returned(reason));
+                job.refuse(PoolRefusal::Returned(reason));
             }
         }
         FifoOutcomeKind::ReturnedAssigned => {
             signs.returned.record();
             if let Ok((_id, job, _reason)) = outcome.into_returned_assigned() {
-                job.settle_returned_assignment();
+                job.refuse(PoolRefusal::Unread);
             }
         }
     }
 }
 
-/// Settle the outcomes the customer retired without reading, so a call the
-/// stopping pool returned still reports why.
-fn settle_unread_outcomes<Call: Send + 'static>(
-    unread: &mut Vec<User<MailAddr, PoolOutcome<Call>>>,
-    signs: &PoolVitalSigns,
-) {
-    let mut first_panic = None;
-    for outcome in unread.drain(..) {
-        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| settle(outcome.message, signs)))
-            && first_panic.is_none()
-        {
-            first_panic = Some(panic);
-        }
+/// The job of a submission the pool's mailbox gave back.
+fn submitted_job<Call, Ticket: PoolTicket>(
+    command: PoolCommand<Call, Ticket>,
+) -> PoolJob<Call, Ticket> {
+    match command {
+        FifoCommand::Submit { payload, .. } => Some(payload),
+        _ => None,
     }
-    if let Some(panic) = first_panic {
-        resume_unwind(panic);
-    }
-}
-
-/// Answer every submission the pool retired without reading as unread.
-#[expect(
-    clippy::ptr_arg,
-    reason = "every unread-mailbox hook shares one signature; the outcome settler drains its vector"
-)]
-fn settle_unread_submissions<A: MethodCalls>(
-    unread: &mut Vec<User<MailAddr, PoolCommand<A::Call>>>,
-) {
-    for command in unread.iter() {
-        if let FifoCommand::Submit { payload, .. } = &command.message {
-            payload.settle_unread::<A>();
-        }
-    }
+    .expect("a mailbox returns the submission it was given")
 }
 
 /// Where a pooled actor's client submits its calls.
-pub(crate) struct PoolRoute<Call> {
-    pool: EstablishedRecipient<MessageProtocol<MailAddr, PoolCommand<Call>>>,
-    outcomes: EstablishedRecipient<MessageProtocol<MailAddr, PoolOutcome<Call>>>,
+pub(crate) struct PoolRoute<Call, Ticket: PoolTicket = Reply<LocalCallError>> {
+    pool: EstablishedRecipient<PoolProtocol<Call, Ticket>>,
+    outcomes: EstablishedRecipient<MessageProtocol<MailAddr, PoolOutcome<Call, Ticket>>>,
     overload: OverloadPolicy,
     signs: Arc<PoolVitalSigns>,
 }
 
-impl<Call> Clone for PoolRoute<Call> {
+impl<Call, Ticket: PoolTicket> Clone for PoolRoute<Call, Ticket> {
     fn clone(&self) -> Self {
         Self {
             pool: self.pool.clone(),
@@ -619,107 +383,189 @@ impl<Call> Clone for PoolRoute<Call> {
     }
 }
 
-impl<Call: Send + 'static> PoolRoute<Call> {
-    /// Admit `call` into the pool's mailbox, waiting for room unless the
-    /// pool sheds on overload.
-    ///
-    /// `refusal` is answered when the pool returns the call unrun.
-    pub(crate) async fn submit(
-        &self,
-        origin: MailAddr,
-        call: Call,
-        refusal: Reply<LocalCallError>,
-    ) -> Result<(), LocalCallError> {
-        match self.overload {
-            OverloadPolicy::Shed => self
-                .try_submit(origin, call, refusal)
-                .map_err(LocalTrySendError::shed),
-            OverloadPolicy::WaitForMailbox => {
-                let job = PoolJob::new(call, refusal);
-                let submission =
-                    FifoCommand::submit(SubmissionId::new(0), job, self.outcomes.clone());
-                self.pool
-                    .send_from(origin, submission)
-                    .await
-                    .map_err(closed)
-            }
-        }
+/// Where and as what one job enters the pool's mailbox.
+#[derive(Clone, Copy)]
+pub(crate) struct PoolEntry {
+    pub(crate) origin: MailAddr,
+    pub(crate) priority: UserPriority,
+    /// The jobs it takes turns with; one flow keeps its own order.
+    pub(crate) flow: FlowId,
+}
+
+impl<Call: Send + 'static, Ticket: PoolTicket> PoolRoute<Call, Ticket> {
+    fn command(&self, job: PoolJob<Call, Ticket>, flow: FlowId) -> PoolCommand<Call, Ticket> {
+        // The pool subtracts this from the clock its own reports are stamped
+        // with, which is the standard monotonic clock.
+        let admission = Admission {
+            submitted_at: Instant::now(),
+            flow,
+        };
+        FifoCommand::submit(SubmissionId::new(0), job, self.outcomes.clone(), admission)
     }
 
-    /// Admit `call` into the pool's mailbox only if it has room now.
-    pub(crate) fn try_submit(
+    /// Admit `job` into the pool's mailbox, waiting for room unless the pool
+    /// sheds on overload. A job the mailbox refused is refused here.
+    ///
+    /// Returns why the mailbox refused the job, if it did.
+    pub(crate) async fn admit(
         &self,
-        origin: MailAddr,
-        call: Call,
-        refusal: Reply<LocalCallError>,
+        entry: PoolEntry,
+        job: PoolJob<Call, Ticket>,
+    ) -> Result<(), PoolRefusal> {
+        let command = self.command(job, entry.flow);
+        let pool = exact_endpoint(&self.pool);
+        let (refused, refusal) = match self.overload {
+            OverloadPolicy::WaitForMailbox => {
+                match pool.send_at(entry.priority, entry.origin, command).await {
+                    Ok(()) => return Ok(()),
+                    Err(refused) => (refused.into_message(), PoolRefusal::Closed),
+                }
+            }
+            OverloadPolicy::Shed => match pool.try_send_at(entry.priority, entry.origin, command) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Closed(refused)) => (refused, PoolRefusal::Closed),
+                Err(TrySendError::Full(refused)) => {
+                    self.signs.rejected.record();
+                    (refused, PoolRefusal::Full)
+                }
+            },
+        };
+        submitted_job(refused).refuse(refusal);
+        Err(refusal)
+    }
+
+    /// Admit `job` into the pool's mailbox only if it has room now.
+    fn try_admit(
+        &self,
+        entry: PoolEntry,
+        job: PoolJob<Call, Ticket>,
     ) -> Result<(), LocalTrySendError<Call>> {
-        let job = PoolJob::new(call, refusal);
-        let submission =
-            FifoCommand::submit(SubmissionId::new(0), job.clone(), self.outcomes.clone());
-        try_send_from(&self.pool, origin, submission)
-            .map_err(|refused| job.recover(&refused))
+        let command = self.command(job, entry.flow);
+        exact_endpoint(&self.pool)
+            .try_send_at(entry.priority, entry.origin, command)
+            .map_err(|refused| {
+                LocalTrySendError::from(refused)
+                    .map_message(|command| submitted_job(command).into_call())
+            })
             .inspect_err(|refused| self.signs.count_full(refused))
     }
 }
 
-impl<A> StartRegistration for Pooled<A>
-where
-    A: MethodCalls + RegisteredActor + Clone,
-    ProtocolOf<A>: Protocol<Msg = A::Call>,
-    PoolOf<A>: LaunchOn<AppSpaces>
-        + ShutdownLane<Outermost>
-        + Behavior<Protocol = MessageProtocol<MailAddr, PoolCommand<A::Call>>>,
-    MessageProtocol<MailAddr, PoolCommand<A::Call>>: Protocol<Msg = PoolCommand<A::Call>>,
-{
-    type Actor = A;
-
-    fn check(&self) -> Result<(), StartupRefusal> {
-        if self.workers == 0 {
-            return Err(StartupRefusal::NoWorkers {
-                actor: actor_name::<A>(),
-            });
-        }
-        Ok(())
+impl<Call: Send + 'static> PoolRoute<Call> {
+    /// Admit a call into the pool's mailbox, waiting for room unless the
+    /// pool sheds on overload.
+    pub(crate) async fn submit(
+        &self,
+        submission: CallSubmission<Call>,
+    ) -> Result<(), LocalCallError> {
+        self.submit_in(FlowId::SHARED, submission).await
     }
 
-    async fn start(self, custody: &mut Custody) -> Result<Started<A>, StartupRefusal> {
+    /// Admit a call into the pool's mailbox only if it has room now.
+    pub(crate) fn try_submit(
+        &self,
+        submission: CallSubmission<Call>,
+    ) -> Result<(), LocalTrySendError<Call>> {
+        self.try_submit_in(FlowId::SHARED, submission)
+    }
+
+    /// Submit a call that takes turns with the calls of other flows.
+    async fn submit_in(
+        &self,
+        flow: FlowId,
+        submission: CallSubmission<Call>,
+    ) -> Result<(), LocalCallError> {
+        let (entry, job) = enter(flow, submission);
+        self.admit(entry, job).await.map_err(LocalCallError::from)
+    }
+
+    fn try_submit_in(
+        &self,
+        flow: FlowId,
+        submission: CallSubmission<Call>,
+    ) -> Result<(), LocalTrySendError<Call>> {
+        let (entry, job) = enter(flow, submission);
+        self.try_admit(entry, job)
+    }
+}
+
+fn enter<Call>(
+    flow: FlowId,
+    submission: CallSubmission<Call>,
+) -> (PoolEntry, PoolJob<Call, Reply<LocalCallError>>) {
+    let CallSubmission {
+        origin,
+        priority,
+        call,
+        refusal,
+    } = submission;
+    (
+        PoolEntry {
+            origin,
+            priority,
+            flow,
+        },
+        PoolJob::new(call, refusal),
+    )
+}
+
+/// One started pool: where its calls go and when it ends.
+pub(crate) struct StartedPool<Call, Ticket: PoolTicket> {
+    pub(crate) route: PoolRoute<Call, Ticket>,
+    pub(crate) termination: Observation<Termination<MailAddr>>,
+}
+
+/// The pools `Ticket` can accompany `A`'s calls through.
+pub(crate) trait LaunchPool<Ticket: PoolTicket>:
+    MethodCalls + RegisteredActor + Clone
+{
+    /// Start the pool `plan` describes and the actor that settles its
+    /// outcomes.
+    fn launch(
+        plan: Pooled<Self>,
+        custody: &mut Custody,
+    ) -> impl Future<Output = Result<StartedPool<Self::Call, Ticket>, StartupRefusal>> + Send + '_;
+}
+
+impl<A, Ticket> LaunchPool<Ticket> for A
+where
+    A: MethodCalls + RegisteredActor + Clone,
+    Ticket: PoolTicket,
+    PoolOf<A, Ticket>: LaunchOn<AppSpaces>
+        + ShutdownLane<Outermost>
+        + Behavior<Protocol = PoolProtocol<A::Call, Ticket>>,
+    PoolProtocol<A::Call, Ticket>: Protocol<Msg = PoolCommand<A::Call, Ticket>>,
+{
+    async fn launch(
+        plan: Pooled<A>,
+        custody: &mut Custody,
+    ) -> Result<StartedPool<A::Call, Ticket>, StartupRefusal> {
         let actor = actor_name::<A>();
-        let Self {
+        let worker_count = plan.worker_count()?;
+        let dwell = plan.dwell()?;
+        let Pooled {
             state,
             workers,
             backlog,
             recovery,
             overload,
-        } = self;
+            max_queue_dwell: _,
+        } = plan;
         let startup =
             StartupLimit::new(workers).map_err(|_zero| StartupRefusal::NoWorkers { actor })?;
-        let Ok(roles) = OrderedRoles::new(0, 1..workers) else {
-            unreachable!("consecutive integers are distinct worker roles")
-        };
         let backlog = overload.backlog(backlog, workers, custody.host());
         let host = overload.host(custody.host(), workers.checked_add(backlog));
-        let recovery = match recovery {
-            Some(limit) => PoolRecovery::permanent(
-                RestartPoolWorker::new(state.clone()),
-                RecoveryPolicy {
-                    limit,
-                    delay: RestartRelease::immediate(),
-                    failure: PoolFailureReaction::StopPool,
-                },
-            ),
-            None => PoolRecovery::Temporary {
-                failure: PoolFailureReaction::RetireRole,
-            },
-        };
+        let recovery = pool_recovery(recovery, &state);
         let built = queue::new(
             move |_role: &usize| WorkerSubmission::immediate(PoolWorker::new(state.clone())),
-            roles,
+            OrderedRoles::consecutive(worker_count),
             queue::Config {
                 startup,
                 recovery,
                 backlog: BacklogCapacity::new(backlog),
+                dwell,
                 // A call is answered at most once: never run it twice.
-                interruption: Interruption::Fail,
+                interruption: FailOnInterruption,
                 shutdown: ActorDrainPolicy::WaitForActorGraph,
                 diagnostics: DiagnosticDisposition::terminate(),
             },
@@ -727,7 +573,7 @@ where
         .publish_lifecycle(unrouted_worker_lifecycle())
         .build();
         let signs = Arc::new(PoolVitalSigns::default());
-        let pool: PoolOf<A> = match built {
+        let pool: PoolOf<A, Ticket> = match built {
             Ok(pool) => SettledSupervisor::new(pool, Arc::clone(&signs)),
             Err(rejected) => match rejected.workers.reason {},
         };
@@ -735,10 +581,14 @@ where
         // The customer starts first so it retires after the pool and
         // settles the calls the stopping pool returns.
         let outcomes = start_root_with_host::<_, _, Outermost>(
-            actor_name::<PoolOutcomes<A::Call>>(),
+            actor_name::<PoolOutcomes<A::Call, Ticket>>(),
             StopOnShutdown::new(PoolOutcomes::new(Arc::clone(&signs))),
             Arc::clone(&host.spaces),
-            Box::new(move |unread| settle_unread_outcomes::<A::Call>(unread, &unread_signs)),
+            move |unread| {
+                settle_each(unread.drain(..), |outcome| {
+                    settle::<A::Call, Ticket>(outcome.message, &unread_signs);
+                });
+            },
             &host,
         )
         .await
@@ -753,8 +603,8 @@ where
             actor,
             pool,
             Arc::clone(&host.spaces),
-            Box::new(settle_unread_submissions::<A>),
-            &host,
+            settle_unread_submissions::<A::Call, Ticket>,
+            &host.with_lanes(A::MAILBOX_LANES),
         )
         .await
         .map_err(|refusal| refusal.of(actor))?;
@@ -764,15 +614,243 @@ where
             overload,
             signs: Arc::clone(&signs),
         };
-        let client = LocalClient::<A>::pooled(route, custody.host().allocations.clone());
         let termination = root.endpoint.termination_observation();
         custody.track(root.running.reported_as(NodeVitalSigns::Pool {
             kind: ActorNodeKind::Pool { workers, backlog },
             signs,
         }));
+        Ok(StartedPool { route, termination })
+    }
+}
+
+/// Answer every submission the pool retired without reading as unread.
+fn settle_unread_submissions<Call, Ticket: PoolTicket>(
+    unread: &mut Vec<User<MailAddr, PoolCommand<Call, Ticket>>>,
+) {
+    settle_each(unread.drain(..), |command| {
+        if let FifoCommand::Submit { payload, .. } = command.message {
+            payload.refuse(PoolRefusal::Unread);
+        }
+    });
+}
+
+/// Restart workers from a clone of `state` within `limit`, or let a failed
+/// worker retire.
+pub(crate) fn pool_recovery<A: Clone>(
+    limit: Option<RestartLimit>,
+    state: &A,
+) -> PoolRecovery<RestartPoolWorker<A>> {
+    match limit {
+        Some(limit) => PoolRecovery::permanent(
+            RestartPoolWorker::new(state.clone()),
+            RecoveryPolicy {
+                limit,
+                delay: RestartRelease::immediate(),
+                failure: PoolFailureReaction::StopPool,
+            },
+        ),
+        None => PoolRecovery::Temporary {
+            failure: PoolFailureReaction::RetireRole,
+        },
+    }
+}
+
+/// The pool's dwell limit, or the refusal of a zero one.
+pub(crate) fn queue_dwell(
+    limit: Option<Duration>,
+    actor: &'static str,
+) -> Result<Option<QueueDwell>, StartupRefusal> {
+    limit
+        .map(QueueDwell::new)
+        .transpose()
+        .map_err(|ZeroDwell| StartupRefusal::ZeroQueueDwell { actor })
+}
+
+impl<A: 'static> Pooled<A> {
+    fn worker_count(&self) -> Result<NonZeroUsize, StartupRefusal> {
+        NonZeroUsize::new(self.workers).ok_or_else(|| StartupRefusal::NoWorkers {
+            actor: actor_name::<A>(),
+        })
+    }
+
+    fn dwell(&self) -> Result<Option<QueueDwell>, StartupRefusal> {
+        queue_dwell(self.max_queue_dwell, actor_name::<A>())
+    }
+
+    /// Refuse a pool that cannot start, before anything starts.
+    pub(crate) fn check_startable(&self) -> Result<(), StartupRefusal> {
+        self.worker_count()?;
+        self.dwell().map(|_limit| ())
+    }
+}
+
+impl<A> ActorRegistration for Pooled<A>
+where
+    A: LaunchPool<Reply<LocalCallError>>,
+    ProtocolOf<A>: Protocol<Msg = A::Call>,
+{
+    type Actor = A;
+}
+
+impl<A> StartRegistration for Pooled<A>
+where
+    A: LaunchPool<Reply<LocalCallError>>,
+    ProtocolOf<A>: Protocol<Msg = A::Call>,
+{
+    fn check(&self) -> Result<(), StartupRefusal> {
+        self.check_startable()
+    }
+
+    async fn start(self, custody: &mut Custody) -> Result<Started<A>, StartupRefusal> {
+        const { takes_single_calls::<A>() };
+        let StartedPool { route, termination } = A::launch(self, custody).await?;
+        let client = LocalClient::<A>::pooled(route, custody.host().allocations.clone());
         Ok(Started {
             client: client.into(),
             termination,
         })
+    }
+}
+
+/// A [`Pooled`] actor whose waiting calls take turns by flow, built by
+/// [`Pooled::fair`] and [`Pooled::fair_by`].
+///
+/// Calls of one flow stay in order. A flow with many waiting calls delays
+/// another flow by at most one of its calls per turn.
+#[derive(Clone, Debug)]
+pub struct FairPooled<Actor, Select> {
+    pool: Pooled<Actor>,
+    flow: Select,
+}
+
+impl<Actor> Pooled<Actor> {
+    /// Serve callers round-robin by flow instead of strict arrival order.
+    /// Calls of one flow stay in order.
+    ///
+    /// `flow` names the flow of each call: a tenant, a session, a user.
+    /// Two flows whose hashes collide share one turn.
+    #[must_use]
+    pub const fn fair_by<Flow, Select>(self, flow: Select) -> FairPooled<Actor, Select>
+    where
+        Actor: RegisteredActor,
+        Flow: Hash + 'static,
+        Select: Fn(&MessageOf<Actor>) -> Flow + Send + Sync + 'static,
+    {
+        FairPooled { pool: self, flow }
+    }
+
+    /// Serve callers round-robin by the flow their calls name; see
+    /// [`FlowCalls`] and [`fair_by`](Self::fair_by).
+    #[must_use]
+    pub const fn fair(self) -> FairPooled<Actor, FlowOf<Actor>>
+    where
+        Actor: FlowCalls,
+    {
+        self.fair_by(Actor::flow)
+    }
+
+    /// Admit at most `policy` calls per partition of `partition` and refuse
+    /// the rest at once; see [`RateLimited`].
+    #[must_use]
+    pub const fn rate_limited_by<Part, Select>(
+        self,
+        policy: RatePolicy,
+        partition: Select,
+    ) -> RateLimited<Self, Select>
+    where
+        Actor: RegisteredActor,
+        Part: Clone + Eq + Hash + Send + 'static,
+        Select: Fn(&MessageOf<Actor>) -> Part + Send + Sync + 'static,
+    {
+        RateLimited::new(self, policy, partition)
+    }
+
+    /// Admit at most `policy` calls per flow of the actor and refuse the rest
+    /// at once; see [`FlowCalls`] and [`RateLimited`].
+    #[must_use]
+    pub const fn rate_limited(self, policy: RatePolicy) -> RateLimited<Self, FlowOf<Actor>>
+    where
+        Actor: FlowCalls,
+    {
+        self.rate_limited_by(policy, Actor::flow)
+    }
+}
+
+impl<A, Flow, Select> ActorRegistration for FairPooled<A, Select>
+where
+    A: LaunchPool<Reply<LocalCallError>>,
+    ProtocolOf<A>: Protocol<Msg = A::Call>,
+    Flow: Hash + 'static,
+    Select: Fn(&A::Call) -> Flow + Send + Sync + 'static,
+{
+    type Actor = A;
+}
+
+impl<A, Flow, Select> StartRegistration for FairPooled<A, Select>
+where
+    A: LaunchPool<Reply<LocalCallError>>,
+    ProtocolOf<A>: Protocol<Msg = A::Call>,
+    Flow: Hash + 'static,
+    Select: Fn(&A::Call) -> Flow + Send + Sync + 'static,
+{
+    fn check(&self) -> Result<(), StartupRefusal> {
+        self.pool.check_startable()
+    }
+
+    async fn start(self, custody: &mut Custody) -> Result<Started<A>, StartupRefusal> {
+        const { takes_single_calls::<A>() };
+        let Self { pool, flow } = self;
+        let StartedPool { route, termination } = A::launch(pool, custody).await?;
+        let route = FairRoute {
+            route,
+            flow,
+            hasher: RandomState::default(),
+        };
+        let client = LocalClient::<A>::routed(route, custody.host().allocations.clone());
+        Ok(Started {
+            client: client.into(),
+            termination,
+        })
+    }
+}
+
+/// A [`PoolRoute`] that names each call's flow as it submits it.
+struct FairRoute<Call, Select> {
+    route: PoolRoute<Call>,
+    flow: Select,
+    // Seeded per pool: whoever chooses flow values cannot choose collisions.
+    hasher: RandomState,
+}
+
+impl<Call, Select> FairRoute<Call, Select> {
+    fn flow<Flow: Hash>(&self, call: &Call) -> FlowId
+    where
+        Select: Fn(&Call) -> Flow,
+    {
+        FlowId::new(self.hasher.hash_one((self.flow)(call)))
+    }
+}
+
+impl<Call, Flow, Select> RoutedTarget<Call> for FairRoute<Call, Select>
+where
+    Call: Send + 'static,
+    Flow: Hash,
+    Select: Fn(&Call) -> Flow + Send + Sync + 'static,
+{
+    fn submit(&self, submission: CallSubmission<Call>) -> RoutedSubmission<'_> {
+        let flow = self.flow(&submission.call);
+        Box::pin(self.route.submit_in(flow, submission))
+    }
+}
+
+impl<Call, Flow, Select> AttemptTarget<Call> for FairRoute<Call, Select>
+where
+    Call: Send + 'static,
+    Flow: Hash,
+    Select: Fn(&Call) -> Flow + Send + Sync + 'static,
+{
+    fn try_submit(&self, submission: CallSubmission<Call>) -> Result<(), LocalTrySendError<Call>> {
+        let flow = self.flow(&submission.call);
+        self.route.try_submit_in(flow, submission)
     }
 }

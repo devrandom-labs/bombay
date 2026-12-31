@@ -10,11 +10,9 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 #[cfg(windows)]
 use tokio::signal::windows::{CtrlC, CtrlShutdown, ctrl_c, ctrl_shutdown};
 
-use super::identity::AppIdentity;
-use super::registration::StartRegistrations;
 use super::runtime::{RuntimeUnavailable, current_runtime};
-use super::{AppLifecycle, RunningApp, ShutdownError};
-use crate::terminal::ShutdownReport;
+use super::{RunningApp, ShutdownError};
+use crate::terminal::{ShutdownReport, ShutdownStanding};
 
 /// A request by the operating system or a user to stop this process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +31,20 @@ pub enum ShutdownTrigger {
     /// A [`StopHandle`](super::StopHandle) requested the stop or a registered
     /// actor terminated.
     ApplicationStopped,
+}
+
+impl ShutdownTrigger {
+    /// Judge the shutdown this trigger began.
+    ///
+    /// An operating-system signal also accepts failures that supervision had already
+    /// contained: the operator stopped a working application. A stop from inside the
+    /// application, which a terminated actor also causes, accepts a clean retirement only.
+    pub(super) fn accept(self, report: ShutdownReport) -> Result<(), ShutdownError> {
+        match (self, report.standing()) {
+            (Self::Signal(_), ShutdownStanding::RecoveredSupervisionFailuresOnly) => Ok(()),
+            (Self::Signal(_) | Self::ApplicationStopped, _) => ShutdownError::unless_clean(report),
+        }
+    }
 }
 
 /// Why the process cannot listen for operating-system signals.
@@ -114,11 +126,27 @@ impl OsSignalListener {
     }
 
     /// Wait for the first of `stopped` and a signal, preferring `stopped`.
-    pub(super) async fn trigger(&mut self, stopped: impl Future<Output = ()>) -> ShutdownTrigger {
+    pub async fn trigger(&mut self, stopped: impl Future<Output = ()>) -> ShutdownTrigger {
         select! {
             biased;
             () = stopped => ShutdownTrigger::ApplicationStopped,
             signal = self.recv() => ShutdownTrigger::Signal(signal),
+        }
+    }
+
+    /// Run `future` until it resolves or an [`OsSignal`] arrives first.
+    ///
+    /// Bind the listener before opening storage or starting the application so
+    /// signals arriving during startup cancel `future` cleanly instead of
+    /// terminating the process abruptly.
+    ///
+    /// # Errors
+    /// Returns the [`OsSignal`] that arrived before `future` completed.
+    pub async fn run_until_signal<F: Future>(&mut self, future: F) -> Result<F::Output, OsSignal> {
+        select! {
+            biased;
+            signal = self.recv() => Err(signal),
+            output = future => Ok(output),
         }
     }
 }
@@ -182,11 +210,7 @@ impl<Report> SignalShutdown<Report> {
     }
 }
 
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
+impl RunningApp {
     /// Wait for an operating-system signal or for [`stopped`](Self::stopped).
     ///
     /// # Errors
@@ -198,14 +222,21 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
 
     /// Run until [`wait_for_shutdown_signal`](Self::wait_for_shutdown_signal)
     /// resolves, latch [`StopHandle::stop`](super::StopHandle::stop) for every
-    /// other waiter, and shut down like [`shutdown`](Self::shutdown).
+    /// other waiter, and shut down.
+    ///
+    /// After an operating-system signal the shutdown succeeds when its
+    /// [`ShutdownReport::standing`] is [`ShutdownStanding::Clean`] or
+    /// [`ShutdownStanding::RecoveredSupervisionFailuresOnly`]: a supervisor that restarted
+    /// a failed child does not make an operator's stop an error. A stop from inside the
+    /// application succeeds on [`ShutdownStanding::Clean`] only, as
+    /// [`shutdown`](Self::shutdown) does.
     ///
     /// ```no_run
     /// use bombay::prelude::*;
     ///
     /// #[bombay::main]
     /// async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    ///     let app = App::new().start().await?;
+    ///     let app = App::begin().open().await?.ready().await?;
     ///     let trigger = app.run_until_shutdown_signal().await?;
     ///     println!("stopped by {trigger:?}");
     ///     Ok(())
@@ -216,13 +247,26 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
     /// Returns [`SignalShutdownError`]. The application was shut down even
     /// when the process could not listen for signals.
     pub async fn run_until_shutdown_signal(self) -> Result<ShutdownTrigger, SignalShutdownError> {
-        let waited = self.wait_for_shutdown_signal().await;
-        self.stop_handle().stop();
-        SignalShutdown::settle(waited, self.shutdown().await).map(|settled| settled.trigger)
+        match self.run_until_shutdown_signal_with_report().await {
+            Ok(SignalShutdown { trigger, report }) => match trigger.accept(report) {
+                Ok(()) => Ok(trigger),
+                Err(error) => Err(SignalShutdownError::Shutdown { trigger, error }),
+            },
+            Err(SignalShutdownError::Signal { error, shutdown }) => {
+                Err(SignalShutdownError::Signal {
+                    error,
+                    shutdown: shutdown.and_then(ShutdownError::unless_clean),
+                })
+            }
+            Err(SignalShutdownError::Shutdown { trigger, error }) => {
+                Err(SignalShutdownError::Shutdown { trigger, error })
+            }
+        }
     }
 
     /// Run like [`run_until_shutdown_signal`](Self::run_until_shutdown_signal)
-    /// and shut down like [`shutdown_with_report`](Self::shutdown_with_report).
+    /// and shut down like [`shutdown_with_report`](Self::shutdown_with_report):
+    /// the report is returned whatever its [`ShutdownReport::standing`].
     ///
     /// # Errors
     /// Returns [`SignalShutdownError`], which carries the report when only the
@@ -234,44 +278,37 @@ impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors
         self.stop_handle().stop();
         SignalShutdown::settle(waited, self.shutdown_with_report().await)
     }
-}
 
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Identity: AppIdentity> AppLifecycle<Identity> {
-    /// Wait for an operating-system signal or for [`stopped`](Self::stopped).
+    /// Run using an already-bound [`OsSignalListener`] until a signal arrives
+    /// or [`stopped`](Self::stopped) resolves, latch
+    /// [`StopHandle::stop`](super::StopHandle::stop), and shut down, judged as
+    /// [`run_until_shutdown_signal`](Self::run_until_shutdown_signal) judges it.
     ///
     /// # Errors
-    /// Returns [`OsSignalError`] when the process cannot listen for signals.
-    /// The application keeps running.
-    pub async fn wait_for_shutdown_signal(&self) -> Result<ShutdownTrigger, OsSignalError> {
-        Ok(OsSignalListener::bind()?.trigger(self.stopped()).await)
-    }
-
-    /// Run like [`RunningApp::run_until_shutdown_signal`].
-    ///
-    /// # Errors
-    /// Returns [`SignalShutdownError`]. The application was shut down even
-    /// when the process could not listen for signals.
-    pub async fn run_until_shutdown_signal(self) -> Result<ShutdownTrigger, SignalShutdownError> {
-        let waited = self.wait_for_shutdown_signal().await;
-        self.stop_handle().stop();
-        SignalShutdown::settle(waited, self.shutdown().await).map(|settled| settled.trigger)
-    }
-
-    /// Run like [`RunningApp::run_until_shutdown_signal_with_report`].
-    ///
-    /// # Errors
-    /// Returns [`SignalShutdownError`], which carries the report when only the
-    /// signal listener failed.
-    pub async fn run_until_shutdown_signal_with_report(
+    /// Returns [`ShutdownError`] when the application does not retire cleanly, or
+    /// retires with recovered supervision failures after a stop from inside it.
+    pub async fn run_until_signal(
         self,
-    ) -> Result<SignalShutdown<ShutdownReport>, SignalShutdownError<ShutdownReport>> {
-        let waited = self.wait_for_shutdown_signal().await;
+        signals: &mut OsSignalListener,
+    ) -> Result<ShutdownTrigger, ShutdownError> {
+        let SignalShutdown { trigger, report } = self.run_until_signal_with_report(signals).await?;
+        trigger.accept(report)?;
+        Ok(trigger)
+    }
+
+    /// Run like [`run_until_signal`](Self::run_until_signal) and shut down like
+    /// [`shutdown_with_report`](Self::shutdown_with_report).
+    ///
+    /// # Errors
+    /// Returns [`ShutdownError`] when an actor's join or the mesh's close was lost.
+    pub async fn run_until_signal_with_report(
+        self,
+        signals: &mut OsSignalListener,
+    ) -> Result<SignalShutdown<ShutdownReport>, ShutdownError> {
+        let trigger = signals.trigger(self.stopped()).await;
         self.stop_handle().stop();
-        SignalShutdown::settle(waited, self.shutdown_with_report().await)
+        let report = self.shutdown_with_report().await?;
+        Ok(SignalShutdown { trigger, report })
     }
 }
 
@@ -290,9 +327,10 @@ mod tests {
 
     #[bombay::test]
     async fn an_actor_fault_latches_the_stop_for_every_other_waiter() {
-        let app = App::new().actor(Faulting).start().await.expect("start");
-        let requested = app.custody.stop.subscribe();
-        let actor: ActorRef<Faulting> = app.actor();
+        let mut app = App::begin().open().await.expect("open");
+        let actor = app.actor(Faulting).await.expect("start");
+        let app = app.ready().await.expect("ready");
+        let requested = app.started.custody.stop.subscribe();
         let faulted = actor.fault().await;
         assert!(faulted.is_err());
         assert!(!*requested.borrow(), "a fault alone requests no stop");

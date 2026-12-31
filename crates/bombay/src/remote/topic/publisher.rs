@@ -1,6 +1,7 @@
 //! Authorized, actor-scoped Zenoh topic publisher (`TOPIC-01`, `TOPIC-02`, `TOPIC-04`).
 
 mod open;
+pub(super) mod replay;
 
 pub(crate) use open::DeferredTopicGate;
 
@@ -12,14 +13,17 @@ use core::num::NonZeroU64;
 use core::time::Duration;
 use std::sync::Arc;
 
-use parking_lot::Mutex;
 use serde::Serialize;
-use tokio::sync::{RwLock, mpsc, watch};
+use tokio::sync::{RwLock, watch};
+use tokio::time::timeout;
 use zenoh::pubsub::Publisher;
 
+use self::replay::{IssuedSequence, ReplayRing};
 use super::super::mesh::{Mesh, MeshCloseError, MeshIdentity};
-use super::admission::TopicReplayedFrame;
-use super::{bounded_deadline, build_topic_authority_request, join_topic_entry};
+use super::{
+    TopicSequenceTurn, TopicTurnPermit, bounded_deadline, build_topic_authority_request,
+    join_topic_entry,
+};
 use crate::address::MailAddr;
 use crate::domain::wire::json;
 use crate::domain::wire::topic as wire_topic;
@@ -43,7 +47,27 @@ enum TopicPublisherLifecycle {
 
 enum TopicPublisherState {
     Active(Publisher<'static>),
-    Closed,
+    Closed {
+        /// Why the transport publisher was not undeclared cleanly, until a
+        /// caller that reports it takes it.
+        undeclared: Option<MeshCloseError>,
+    },
+}
+
+/// The sequence one publication goes out under, and the replay slot its frame
+/// is due in.
+enum PublicationSequence {
+    Replayable(IssuedSequence),
+    Unbuffered(u64),
+}
+
+impl PublicationSequence {
+    const fn get(&self) -> u64 {
+        match self {
+            Self::Replayable(issued) => issued.sequence(),
+            Self::Unbuffered(sequence) => *sequence,
+        }
+    }
 }
 
 enum MatchingAcquisition {
@@ -102,6 +126,16 @@ pub enum TopicPublishError<ProviderError: Error + 'static> {
     /// Topic key failed single-segment concrete key construction.
     #[error("topic route key was refused")]
     InvalidKey(#[source] wire_topic::TopicKeyError),
+    /// The application is still starting, so a verified admission gate cannot answer peers
+    /// yet. Open it with `OpenApp::topic_publisher`, or once the application runs.
+    #[error("the application is not ready to open a verified topic publisher")]
+    NotReady,
+    /// The owning actor was not started by this application.
+    #[error("actor `{actor}` owns no topic handle: this application did not start it")]
+    UnknownOwner {
+        /// The actor's type name.
+        actor: &'static str,
+    },
     /// Resolved actor name failed identity-name validation.
     #[error("topic publisher actor name is invalid: {0:?}")]
     InvalidActorName(crate::ports::identity::IdentityNameError),
@@ -120,7 +154,8 @@ pub enum TopicPublishError<ProviderError: Error + 'static> {
     /// Transport refused to declare the Zenoh publisher.
     #[error("transport refused topic publisher declaration")]
     Declaration(#[source] Box<dyn Error + Send + Sync>),
-    /// Transport `put` failed after sequence allocation; remote delivery is uncertain (Law 2).
+    /// Transport `put` failed or was still pending at its bound after sequence
+    /// allocation; remote delivery is uncertain (Law 2).
     #[error("topic publication transport submission outcome is uncertain")]
     Uncertain(#[source] TopicPublishUncertainty),
 }
@@ -133,10 +168,36 @@ pub(super) struct TopicPublisherInner {
     owner_termination: Observation<Termination<MailAddr>>,
     lifecycle_tx: watch::Sender<TopicPublisherLifecycle>,
     state: RwLock<TopicPublisherState>,
-    teardown_error: Mutex<Option<MeshCloseError>>,
+    put_within: Duration,
+    replay: Option<ReplayRing>,
 }
 
+/// The sequence slot of the session metadata an admission reply carries: a
+/// reply describes the session, and each replayed frame names its own
+/// sequence.
+const SESSION_SEQUENCE: u64 = 0;
+
 impl TopicPublisherInner {
+    pub(super) const fn actor(&self) -> &ScopedActorId {
+        &self.actor
+    }
+
+    pub(super) const fn replay(&self) -> Option<&ReplayRing> {
+        self.replay.as_ref()
+    }
+
+    /// Whether this publisher is open on `topic` and keeps a replay history.
+    pub(super) fn replays(&self, topic: &TopicName) -> bool {
+        self.replay.is_some()
+            && self.topic == *topic
+            && self.lifecycle() == TopicPublisherLifecycle::Active
+    }
+
+    /// The signed metadata of the session this publisher emits on `mesh`.
+    pub(super) fn session<Id: MeshIdentity>(&self, mesh: &Mesh<Id>) -> TopicPublicationBinding {
+        self.binding(mesh, SESSION_SEQUENCE)
+    }
+
     /// The signed metadata of what this publisher emits on `mesh` as `sequence`.
     pub(super) fn binding<Id: MeshIdentity>(
         &self,
@@ -186,14 +247,12 @@ impl TopicPublisherInner {
         *self.lifecycle_tx.borrow()
     }
 
-    fn record_teardown_error(&self, error: MeshCloseError) {
-        let mut slot = self.teardown_error.lock();
-        MeshCloseError::combine(&mut slot, error);
-    }
-
-    fn take_teardown_error(&self) -> Option<MeshCloseError> {
-        let mut slot = self.teardown_error.lock();
-        slot.take()
+    async fn take_teardown_error(&self) -> Option<MeshCloseError> {
+        let mut state = self.state.write().await;
+        match &mut *state {
+            TopicPublisherState::Active(_) => None,
+            TopicPublisherState::Closed { undeclared } => undeclared.take(),
+        }
     }
 
     /// Deterministically latch the first terminal lifecycle reason, drain any
@@ -204,22 +263,27 @@ impl TopicPublisherInner {
     async fn perform_teardown(&self, reason: TopicPublisherLifecycle) {
         let _latched = self.latch_lifecycle(reason);
         let mut guard = self.state.write().await;
-        let previous = core::mem::replace(&mut *guard, TopicPublisherState::Closed);
-        if let TopicPublisherState::Active(publisher) = previous
+        if matches!(*guard, TopicPublisherState::Closed { .. }) {
+            return;
+        }
+        let closed = TopicPublisherState::Closed { undeclared: None };
+        if let TopicPublisherState::Active(publisher) = core::mem::replace(&mut *guard, closed)
             && let Err(cause) = publisher.undeclare().await
         {
-            self.record_teardown_error(MeshCloseError::Withdraw(cause));
+            *guard = TopicPublisherState::Closed {
+                undeclared: Some(MeshCloseError::Withdraw(cause)),
+            };
         }
     }
 
     async fn teardown_with(&self, reason: TopicPublisherLifecycle) -> Result<(), MeshCloseError> {
         self.perform_teardown(reason).await;
-        self.take_teardown_error().map_or(Ok(()), Err)
+        self.take_teardown_error().await.map_or(Ok(()), Err)
     }
 
     /// Synchronous teardown helper called from `publish()` / `recheck_authority()`,
-    /// preserving any `undeclare()` error inside `teardown_error` for the monitor
-    /// or `close()` to surface.
+    /// preserving any `undeclare()` error in the closed state for the monitor or
+    /// `close()` to surface.
     async fn teardown_preserving_error(&self, reason: TopicPublisherLifecycle) {
         self.perform_teardown(reason).await;
     }
@@ -230,7 +294,6 @@ pub struct TopicPublisher<Payload, Id: MeshIdentity> {
     mesh: Arc<Mesh<Id>>,
     registration_id: Option<u64>,
     inner: Arc<TopicPublisherInner>,
-    replay_tx: Option<mpsc::Sender<TopicReplayedFrame>>,
     _payload: PhantomData<fn(&Payload)>,
 }
 
@@ -394,7 +457,7 @@ impl<Payload, Id: MeshIdentity> TopicPublisher<Payload, Id> {
         {
             MeshCloseError::combine(&mut failure, error);
         }
-        if let Some(error) = self.inner.take_teardown_error() {
+        if let Some(error) = self.inner.take_teardown_error().await {
             MeshCloseError::combine(&mut failure, error);
         }
         failure.map_or(Ok(()), Err)
@@ -450,6 +513,22 @@ impl<Payload, Id: MeshIdentity> TopicPublisher<Payload, Id> {
                 }
             }
         }
+    }
+
+    /// Issue the sequence of `turn`, reserving its place in the replay history
+    /// when there is one while returning `turn`'s serialization permit to hold
+    /// across transport handoff.
+    fn issue_sequence(
+        &self,
+        turn: TopicSequenceTurn,
+    ) -> Result<(PublicationSequence, TopicTurnPermit), SequenceExhausted> {
+        let (claim, permit) = turn.into_claim_and_permit();
+        let issue = || self.mesh.topic_sequences_ref().issue(claim);
+        let issued = match &self.inner.replay {
+            Some(ring) => ring.issue(issue).map(PublicationSequence::Replayable)?,
+            None => issue().map(PublicationSequence::Unbuffered)?,
+        };
+        Ok((issued, permit))
     }
 
     async fn check_live_authority(&self) -> Result<(), TopicPublishError<Id::Error>> {
@@ -518,20 +597,32 @@ impl<Payload: Serialize, Id: MeshIdentity> TopicPublisher<Payload, Id> {
     /// Returns a definitive pre-submission refusal (`Revoked`, `OwnerRetired`,
     /// `MeshClosed`, `Assurance`, `Encode`, `WireLimits`, `SequenceExhausted`,
     /// `Protection`) or [`TopicPublishError::Uncertain`] if transport `put()`
-    /// failed after sequence allocation.
+    /// failed, or was still pending at the configured bound, after sequence
+    /// allocation. A publication refused before submission consumes no sequence:
+    /// the next one goes out under it, so subscribers see no gap.
+    ///
+    /// Publications of one `(topic, actor)` serialize signing, replay
+    /// buffering, and transport handoff (`put_within`) under one per-topic
+    /// turn so wire submission preserves issued sequence order. Waiting for an
+    /// earlier in-flight publication's turn is unbounded unless the caller
+    /// bounds `publish` externally; cancelling while waiting consumes no
+    /// sequence.
     pub async fn publish(
         &self,
         payload: &Payload,
     ) -> Result<TopicPublishReceipt, TopicPublishError<Id::Error>> {
         self.check_live_authority().await?;
-        let sequence = self
+        let payload_json = serde_json::to_string(payload).map_err(TopicPublishError::Encode)?;
+        let turn = self
             .mesh
-            .issue_topic_sequence(&self.inner.topic, &self.inner.actor)
+            .topic_sequences_ref()
+            .turn(&self.inner.topic, &self.inner.actor)
+            .await
             .map_err(|SequenceExhausted| TopicPublishError::SequenceExhausted)?;
         let identity = self.mesh.identity_ref();
-        let binding = self.inner.binding(&self.mesh, sequence);
+        let binding = self.inner.binding(&self.mesh, turn.next());
         let epoch = binding.epoch;
-        let protected = wire_topic::encode_topic_publication(&binding, payload)
+        let protected = wire_topic::frame_topic_publication(&binding, &payload_json)
             .map_err(TopicPublishError::Encode)?;
         let limits = self.mesh.limits_ref();
         if protected.len() > limits.input_bytes.get() {
@@ -555,24 +646,27 @@ impl<Payload: Serialize, Id: MeshIdentity> TopicPublisher<Payload, Id> {
             drop(guard);
             return Err(self.lifecycle_publish_error());
         };
+        let (issued, turn_permit) = self
+            .issue_sequence(turn)
+            .map_err(|SequenceExhausted| TopicPublishError::SequenceExhausted)?;
+        let sequence = issued.get();
         // Buffered before it is sent: a replay page answered once this
-        // publication went out always holds it. One whose transport handoff
-        // then fails stays buffered, as uncertain as its error says.
-        if let Some(replay_tx) = &self.replay_tx
-            && let Ok(payload_json) = serde_json::to_string(payload)
-        {
-            let _buffered = replay_tx.try_send(TopicReplayedFrame {
-                sequence,
-                payload_json: payload_json.into_boxed_str(),
-            });
+        // publication went out and those before it settled holds it. One whose
+        // transport handoff then fails stays buffered, as uncertain as its
+        // error says.
+        if let PublicationSequence::Replayable(slot) = issued {
+            slot.store(payload_json.into_boxed_str());
         }
-        publisher
-            .put(protected)
-            .attachment(proof.into_vec())
-            .await
-            .map_err(|cause| {
-                TopicPublishError::Uncertain(TopicPublishUncertainty::Transport(cause))
-            })?;
+        hand_over(
+            publisher
+                .put(protected)
+                .attachment(proof.into_vec())
+                .into_future(),
+            self.inner.put_within,
+            turn_permit,
+        )
+        .await
+        .map_err(TopicPublishError::Uncertain)?;
         Ok(TopicPublishReceipt {
             topic: self.inner.topic.clone(),
             epoch,
@@ -581,10 +675,115 @@ impl<Payload: Serialize, Id: MeshIdentity> TopicPublisher<Payload, Id> {
     }
 }
 
+/// Wait at most `within` for the transport to take one publication while
+/// retaining `turn_permit` so no later sequence can overtake `put` on the wire.
+async fn hand_over<Put>(
+    put: Put,
+    within: Duration,
+    turn_permit: TopicTurnPermit,
+) -> Result<(), TopicPublishUncertainty>
+where
+    Put: Future<Output = Result<(), Box<dyn Error + Send + Sync>>>,
+{
+    let outcome = match timeout(within, put).await {
+        Ok(taken) => taken.map_err(TopicPublishUncertainty::Transport),
+        Err(_elapsed) => Err(TopicPublishUncertainty::PutTimedOut { within }),
+    };
+    drop(turn_permit);
+    outcome
+}
+
 impl<Payload, Id: MeshIdentity> Drop for TopicPublisher<Payload, Id> {
     fn drop(&mut self) {
         if let Some(id) = self.registration_id.take() {
             self.mesh.retire_topic_task_nonblocking(id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::future::{pending, poll_fn, ready};
+    use core::pin::pin;
+    use core::task::Poll;
+
+    use tokio::sync::oneshot;
+
+    use super::super::TopicSequences;
+    use super::super::tests::session;
+    use super::*;
+
+    const WITHIN: Duration = Duration::from_millis(10);
+
+    async fn test_turn_permit(table: &TopicSequences) -> TopicTurnPermit {
+        let binding = session();
+        let turn = table
+            .turn(&binding.topic, &binding.publisher.actor)
+            .await
+            .expect("turn acquired");
+        let (claim, permit) = turn.into_claim_and_permit();
+        let _issued = table.issue(claim).expect("sequence issued");
+        permit
+    }
+
+    #[tokio::test]
+    async fn a_transport_that_never_takes_a_publication_leaves_it_uncertain_at_the_bound() {
+        let table = TopicSequences::default();
+        let permit = test_turn_permit(&table).await;
+        let outcome = hand_over(pending(), WITHIN, permit).await;
+        assert!(matches!(
+            outcome,
+            Err(TopicPublishUncertainty::PutTimedOut { within }) if within == WITHIN
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_transport_answer_within_the_bound_is_kept() {
+        let table = TopicSequences::default();
+        let ok = hand_over(ready(Ok(())), WITHIN, test_turn_permit(&table).await).await;
+        assert!(matches!(ok, Ok(())));
+        let err = hand_over(
+            ready(Err(Box::from("refused"))),
+            WITHIN,
+            test_turn_permit(&table).await,
+        )
+        .await;
+        assert!(matches!(
+            err,
+            Err(TopicPublishUncertainty::Transport(cause)) if cause.to_string() == "refused"
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn hand_over_holds_turn_permit_until_pending_put_resolves() {
+        let table = TopicSequences::default();
+        let binding = session();
+        let permit = test_turn_permit(&table).await;
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+
+        let mut in_flight_put = pin!(hand_over(
+            async move {
+                let _released = release_rx.await;
+                Ok(())
+            },
+            Duration::from_secs(5),
+            permit,
+        ));
+        let put_polled = poll_fn(|cx| Poll::Ready(in_flight_put.as_mut().poll(cx))).await;
+        assert!(put_polled.is_pending());
+
+        let mut second_turn = pin!(table.turn(&binding.topic, &binding.publisher.actor));
+        let second_polled = poll_fn(|cx| Poll::Ready(second_turn.as_mut().poll(cx))).await;
+        assert!(
+            second_polled.is_pending(),
+            "second turn must stay blocked while hand_over awaits put()"
+        );
+
+        let _sent = release_tx.send(());
+        let put_done = in_flight_put.await;
+        assert!(matches!(put_done, Ok(())));
+
+        let unblocked = second_turn.await.expect("second turn unblocks after put");
+        assert_eq!(unblocked.next(), 1);
     }
 }

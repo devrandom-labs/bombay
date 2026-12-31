@@ -2,7 +2,7 @@
   "schema": 3,
   "owner": {
     "package": "bombay-behavior-actors",
-    "version": "0.36.0",
+    "version": "0.37.0",
     "revision": "cc3864245d66c1a9e58e90be635b69f8e8a63e8b"
   },
   "engine_contract": "universal Behavior execution only",

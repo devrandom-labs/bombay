@@ -2,37 +2,39 @@
 
 use mnesis::Version;
 use mnesis_store::StreamKey;
-use mnesis_store::inbox::{CommandLookup, PolicyInbox, PolicyRevision};
-
-use crate::entity::EntityId;
+use mnesis_store::inbox::{CommandLookup, CommandReceipt, PolicyRevision};
+use mnesis_store::store::RawEventStore;
 
 use super::super::command::record::{self, RecordedLookup};
-use super::super::command::{self, OutboxPrepareContext, PrepareInput};
+use super::super::command::{self, PrepareError, PrepareInput};
 use super::super::family_port::ErasedCommand;
-use super::super::ledger::{self, Fence, Submission};
-use super::super::placement::Assignments;
+use super::super::ledger::{self, Fence, Unconfirmed};
 use super::super::replay::SnapshotPolicy;
-use super::super::{CommandOffer, DeduplicationStop, EventCodec, Hosted};
-use super::{
-    Cache, Claim, Execution, IdOf, Mnesis, ProgressOf, RecordError, Resolution, Run, RunOf, Writer,
+use super::super::{
+    CommandOffer, DeduplicationStop, DurableStoreBackend, EventCodec, Hosted, HostingEpoch,
 };
+use super::{Cache, Execution, Mnesis, ProgressOf, RecordError, Resolution, Run, RunOf, Writer};
 
 const MAX_STALE_POLICY_RETRIES: usize = 4;
 
+/// What the store answered to a submitted command.
+type Submitted<Backend> = Result<
+    CommandReceipt<<Backend as RawEventStore>::AllPosition>,
+    Unconfirmed<<Backend as RawEventStore>::AllPosition>,
+>;
+
 struct SubmitFence<'a> {
-    claim: &'a mut Claim,
+    epoch: HostingEpoch,
     floor: &'a mut Option<Version>,
     writer_revision: &'a mut PolicyRevision,
 }
 
-impl<Backend, A, Codec, Authority, Snap, Mig> Mnesis<Backend, A, Codec, Authority, Snap, Mig>
+impl<Backend, A, Codec, Snap> Mnesis<Backend, A, Codec, Snap>
 where
-    Backend: PolicyInbox + 'static,
+    Backend: DurableStoreBackend,
     A: Hosted,
     Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
-    Mig: 'static,
 {
     async fn submit_prepared(
         &self,
@@ -40,10 +42,10 @@ where
         prepared: &command::Prepared<'_, A>,
         execution: &mut Execution<'_, '_>,
         progress: &mut ProgressOf<A>,
-    ) -> Result<Submission<Backend::AllPosition>, RunOf<A>> {
-        let epoch = fence_state.claim.epoch();
+    ) -> Result<Submitted<Backend>, RunOf<A>> {
+        let epoch = fence_state.epoch;
         let expected = prepared.write().expected;
-        let mut stale_policy_retries = 0usize;
+        let mut stale_policy_retries = 0..MAX_STALE_POLICY_RETRIES;
         loop {
             let write = prepared.write();
             let fence = Fence {
@@ -54,49 +56,40 @@ where
             progress.submitted();
             let submission =
                 ledger::submit(self.family.store.raw(), execution.stream, fence, write).await;
-            let Submission::StalePolicy(point) = submission else {
+            let Err(Unconfirmed::StalePolicy(point)) = submission else {
                 return Ok(submission);
             };
             if execution.offer.command.retention_generation().is_some()
-                || stale_policy_retries >= MAX_STALE_POLICY_RETRIES
+                || stale_policy_retries.next().is_none()
             {
-                return Ok(Submission::StalePolicy(point));
+                return Ok(Err(Unconfirmed::StalePolicy(point)));
             }
             Self::check_writer_parts(epoch, fence_state.floor, point.epoch, point.head)?;
             Self::check_revision_parts(fence_state.writer_revision, &point).map_err(Run::Done)?;
             let fresh =
                 Self::classify(execution.stream, execution.offer, point).map_err(Run::Done)?;
             if fresh.head != expected {
-                return Ok(Submission::Conflict { actual: fresh.head });
+                return Ok(Err(Unconfirmed::Conflict { actual: fresh.head }));
             }
             execution.revision = fresh.revision;
-            stale_policy_retries += 1;
-            self.admit(fence_state.claim).await?;
         }
     }
 
     pub(in crate::durable) async fn attempt(
         &self,
-        id: &EntityId<IdOf<A>>,
         writer: &mut Writer<A>,
         mut execution: Execution<'_, '_>,
         command: ErasedCommand<A>,
         progress: &mut ProgressOf<A>,
     ) -> RunOf<A> {
-        let epoch = writer.claim.epoch();
-        let origin_scope = execution
-            .offer
-            .command
-            .has_event_metadata()
-            .then(|| self.outbox_scope(id));
         let Writer {
-            claim,
+            epoch,
             floor,
             revision: writer_revision,
             cache,
         } = writer;
         let Cache::Ready(root) = cache else {
-            unreachable!("attempt requires the verified root");
+            return Run::Done(Resolution::Prepare(PrepareError::Unloaded));
         };
         let prepared = match command::prepare(PrepareInput {
             root,
@@ -104,29 +97,22 @@ where
             offer: execution.offer.command,
             command,
             receipts: self.receipts,
-            outbox: origin_scope.as_ref().map(|scope| OutboxPrepareContext {
-                origin_scope: scope,
-                epoch,
-            }),
         }) {
             Ok(Ok(prepared)) => prepared,
             Ok(Err(cause)) => return Run::Done(Resolution::Rejected(cause)),
             Err(cause) => return Run::Done(Resolution::Prepare(cause)),
         };
-        if let Err(run) = self.admit(claim).await {
-            return run;
-        }
         let expected = prepared.write().expected;
         let mut fence_state = SubmitFence {
-            claim,
+            epoch: *epoch,
             floor,
             writer_revision,
         };
-        let result = match self
+        let submitted = match self
             .submit_prepared(&mut fence_state, &prepared, &mut execution, progress)
             .await
         {
-            Ok(submission) => submission,
+            Ok(submitted) => submitted,
             Err(run) => {
                 let discarded = prepared.discard();
                 let settled = self.settle_refusal(run, progress);
@@ -135,41 +121,40 @@ where
                 return settled;
             }
         };
-        if let Submission::Committed(receipt) = result {
-            let command::Confirmed { answer, cache } = prepared.confirm(receipt);
-            let receipt_check = cache.as_ref().map(drop).map_err(|cause| *cause);
-            if receipt_check.is_err() {
-                self.escalate_fatal_fault();
+        let receipt = match submitted {
+            Ok(receipt) => receipt,
+            Err(unconfirmed) => {
+                let discarded = prepared.discard();
+                let settled =
+                    self.settle_unconfirmed(writer, execution, expected, unconfirmed, progress);
+                drop(discarded);
+                return settled;
             }
-            let version = answer.receipt.version;
-            progress.settle(Resolution::Committed {
-                accepted: answer.accepted,
-                version,
-                receipt_check,
-            });
-            match cache {
-                Ok(cache) => {
-                    writer.floor = version;
-                    if cache.apply().is_err() {
-                        writer.cache = Cache::Reload;
-                    } else {
-                        self.maybe_commit_snapshot(
-                            execution.stream,
-                            expected,
-                            version,
-                            &writer.cache,
-                        )
-                        .await;
-                    }
-                }
-                Err(_) => writer.cache = Cache::Reload,
-            }
-            return Run::Settled;
+        };
+        let command::Confirmed { answer, cache } = prepared.confirm(receipt);
+        let receipt_check = cache.as_ref().map(drop).map_err(|cause| *cause);
+        if receipt_check.is_err() {
+            self.report_store_fault();
         }
-        let discarded = prepared.discard();
-        let settled = self.settle_unconfirmed(writer, execution, expected, result, progress);
-        drop(discarded);
-        settled
+        let version = answer.receipt.version;
+        progress.settle(Resolution::Committed {
+            accepted: answer.accepted,
+            version,
+            receipt_check,
+        });
+        match cache {
+            Ok(cache) => {
+                writer.floor = version;
+                if cache.apply().is_err() {
+                    writer.cache = Cache::Reload;
+                } else {
+                    self.maybe_commit_snapshot(execution.stream, expected, version, &writer.cache)
+                        .await;
+                }
+            }
+            Err(_) => writer.cache = Cache::Reload,
+        }
+        Run::Settled
     }
 
     fn settle_unconfirmed(
@@ -177,17 +162,19 @@ where
         writer: &mut Writer<A>,
         execution: Execution<'_, '_>,
         expected: Option<Version>,
-        result: Submission<Backend::AllPosition>,
+        result: Unconfirmed<Backend::AllPosition>,
         progress: &mut ProgressOf<A>,
     ) -> RunOf<A> {
         let replacement = match &result {
-            Submission::StaleAuthority { .. } | Submission::StalePolicy(_) => None,
+            Unconfirmed::StaleAuthority { .. }
+            | Unconfirmed::StalePolicy(_)
+            | Unconfirmed::NotApplied(_) => None,
             _ => Some(Cache::Reload),
         };
         // The saga cursor resubmits an uncertain reaction under the same receipt key until the
         // store resolves it, so that uncertainty is recovered rather than escalated.
         let resubmitted = execution.offer.command.is_saga_reaction()
-            && matches!(result, Submission::Uncertain(_));
+            && matches!(result, Unconfirmed::Uncertain(_));
         let run = Self::refused(writer, execution, expected, result);
         let settled = if resubmitted {
             Self::settle_resubmitted(run, progress)
@@ -243,14 +230,14 @@ where
         match run {
             Run::Done(result) => {
                 if result.is_fatal_store_fault() {
-                    self.escalate_fatal_fault();
+                    self.report_store_fault();
                 }
                 progress.settle(result);
                 Run::Settled
             }
             Run::Drain(result) => {
                 if result.is_fatal_store_fault() {
-                    self.escalate_fatal_fault();
+                    self.report_store_fault();
                 }
                 progress.settle(result);
                 Run::SettledDrain
@@ -263,7 +250,7 @@ where
         writer: &mut Writer<A>,
         execution: Execution<'_, '_>,
         expected: Option<Version>,
-        submission: Submission<Backend::AllPosition>,
+        submission: Unconfirmed<Backend::AllPosition>,
     ) -> RunOf<A> {
         let Execution {
             offer,
@@ -271,24 +258,25 @@ where
             revision,
         } = execution;
         let result = match submission {
-            Submission::Conflict { actual } => {
+            Unconfirmed::Conflict { actual } => {
                 writer.floor = writer.floor.max(actual);
                 Resolution::Conflict { expected, actual }
             }
-            Submission::StaleAuthority { current } => {
-                let offered = writer.claim.epoch();
+            Unconfirmed::StaleAuthority { current } => {
+                let offered = writer.epoch;
                 let run = Self::check_epoch(offered, current).expect_err("native epoch differs");
                 return run;
             }
-            Submission::Regressed { actual } => Resolution::Regressed {
+            Unconfirmed::Regressed { actual } => Resolution::Regressed {
                 floor: expected,
                 actual,
             },
-            Submission::Invalid(cause) => {
+            Unconfirmed::Invalid(cause) => {
                 return Run::Drain(Resolution::Inbox(cause));
             }
-            Submission::Uncertain(cause) => Resolution::Uncertain(cause),
-            Submission::StalePolicy(point) => {
+            Unconfirmed::NotApplied(cause) => Resolution::NotApplied(cause),
+            Unconfirmed::Uncertain(cause) => Resolution::Uncertain(cause),
+            Unconfirmed::StalePolicy(point) => {
                 if let Err(run) = Self::check_writer(writer, point.epoch, point.head) {
                     return run;
                 }
@@ -303,13 +291,12 @@ where
                     },
                 }
             }
-            Submission::Replayed(record) => {
+            Unconfirmed::Replayed(record) => {
                 Self::replayed(offer.command, CommandLookup::Recorded(record))
             }
-            Submission::ConflictingPayload => {
+            Unconfirmed::ConflictingPayload => {
                 Resolution::Retention(DeduplicationStop::ConflictingPayload)
             }
-            Submission::Committed(_) => unreachable!("confirmation consumes the prepared command"),
         };
         Run::Done(result)
     }
@@ -326,7 +313,7 @@ where
             RecordedLookup::ConflictingPayload => {
                 Resolution::Retention(DeduplicationStop::ConflictingPayload)
             }
-            RecordedLookup::Missing => unreachable!("replay returns an original record"),
+            RecordedLookup::Missing => Resolution::Missing,
         }
     }
 }

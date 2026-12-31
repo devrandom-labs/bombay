@@ -4,7 +4,7 @@
 use core::convert::Infallible;
 use core::error::Error;
 use core::fmt;
-use core::future::ready;
+use core::future::{Future, ready};
 use core::marker::PhantomData;
 use core::mem;
 use core::num::{NonZeroU32, NonZeroUsize};
@@ -22,14 +22,14 @@ use behavior_actors::worker::{ImmediateStartup, RestartLimit};
 use serde::de::DeserializeOwned;
 
 use super::Custody;
-use super::actor::{MethodActor, MethodCalls, ProtocolOf, RegisteredActor};
-use super::answer::{ActorAnswer, ActorContinuation, Answer, IntoMethodAnswer};
+use super::actor::{ActorRef, MethodActor, MethodCalls, ProtocolOf, RegisteredActor};
+use super::answer::{ActorAnswer, ActorContinuation, Answer, IntoMethodAnswer, PipeRefusal};
 use super::inspect::ActorNodeKind;
+use super::mesh_identity::{HasIdentity, OpenedMesh};
 use super::registration::{
-    Registration, RegistrationSlot, Standalone, StartEntry, Started, StartupRefusal,
-    register_behavior,
+    ActorRegistration, EntryKey, StartEntry, StartupRefusal, register_behavior,
 };
-use super::remote::{Meshed, resolve_topic_actor};
+use super::remote::resolve_topic_actor;
 use super::root::{InterpretedHost, LaunchOn, Outermost, RootBehavior, ShutdownLane};
 use super::supervision::{
     MemberSource, RestartBudget, Restarts, Supervised, SupervisorCommand, SupervisorOf,
@@ -140,7 +140,8 @@ where
 /// its subscription's bounded buffer.
 ///
 /// A replayable topic actor stores each publisher's checkpoint after that
-/// answer ended, never before: an `on_message` or continuation that panics
+/// answer ended, never before, and pulls the next publication once it is
+/// stored. Calls run meanwhile: an `on_message` or continuation that panics
 /// leaves the checkpoint where it was, and that publication is delivered
 /// again. What the actor missed is fetched from its publisher's replay
 /// buffer and delivered first, in sequence, within [`TopicHealingLimits`]:
@@ -182,7 +183,7 @@ where
 /// again after the next start.
 ///
 /// A subscription that the application's identity refuses fails
-/// [`App::start`](crate::App::start). One that ends later, or does not open
+/// [`OpenApp::actor`](crate::OpenApp::actor). One that ends later, or does not open
 /// after a restart, reaches [`Self::on_notice`] and leaves the actor
 /// serving its calls.
 pub struct TopicActor<
@@ -355,6 +356,8 @@ struct Checkpointing<Checkpoints> {
     /// here is reloaded before its next commit.
     revisions: BTreeMap<PublisherKey, TopicCheckpointRevisionState>,
     max_publishers: NonZeroUsize,
+    /// The longest one commit may hold back the next publication.
+    commit_within: Duration,
 }
 
 impl<Checkpoints> Checkpointing<Checkpoints> {
@@ -375,6 +378,75 @@ type TopicPull<Payload, Id, Checkpoints> =
 enum PullTurn {
     None,
     Resumed,
+}
+
+/// Counts the continuations of one pull's answer that have not resumed. The
+/// next publication is pulled only once none is left.
+///
+/// A fold cannot fail, so a broken count is kept until the transition that
+/// broke it ends, and fails the actor and its subscription there.
+#[derive(Default)]
+struct PullContinuations {
+    pending: usize,
+    broken: Option<TopicPullAccountingError>,
+}
+
+impl PullContinuations {
+    fn spawned(&mut self, continuations: usize) {
+        match self.pending.checked_add(continuations) {
+            Some(pending) => self.pending = pending,
+            None => self.broken = Some(TopicPullAccountingError::Overflow),
+        }
+    }
+
+    fn resumed(&mut self) {
+        match self.pending.checked_sub(1) {
+            Some(pending) => self.pending = pending,
+            None => self.broken = Some(TopicPullAccountingError::Unspawned),
+        }
+    }
+
+    /// Account for a new publication, which nothing may precede: `staged`
+    /// stages of the last one have not run.
+    fn pulled(&mut self, staged: usize) {
+        if self.pending > 0 || staged > 0 {
+            self.broken = Some(TopicPullAccountingError::Early {
+                pending: self.pending,
+                staged,
+            });
+        }
+    }
+
+    const fn settled(&self) -> bool {
+        self.pending == 0
+    }
+
+    fn check(&mut self) -> Result<(), TopicPullAccountingError> {
+        self.broken.take().map_or(Ok(()), Err)
+    }
+}
+
+/// The runtime lost count of what one publication's answer still runs, so it
+/// can no longer tell when that publication is done.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub(crate) enum TopicPullAccountingError {
+    /// A continuation resumed that no answer spawned.
+    #[error("a topic pull continuation resumed that no answer spawned")]
+    Unspawned,
+    /// More continuations are pending than can be counted.
+    #[error("the pending topic pull continuations cannot be counted")]
+    Overflow,
+    /// A publication arrived while the one before it was still being folded.
+    #[error(
+        "a publication arrived before the last one ended: {pending} continuations pending, \
+         {staged} stages unrun"
+    )]
+    Early {
+        /// Continuations that have not resumed.
+        pending: usize,
+        /// Stages that have not run.
+        staged: usize,
+    },
 }
 
 /// The method-actor behavior of a [`TopicActor`]: each call runs its
@@ -399,7 +471,7 @@ pub(crate) struct TopicMethodActor<
     checkpointing: Option<Checkpointing<Checkpoints>>,
     credit: Credit,
     pull_turn: PullTurn,
-    pull_continuations: usize,
+    pull_continuations: PullContinuations,
     after_pull: VecDeque<ActorAnswer<Self>>,
 }
 
@@ -434,7 +506,7 @@ where
         InterpreterRequests<ActorAnswer<Self>>,
     >;
     type Ph = Never;
-    type Error = Never;
+    type Error = TopicPullAccountingError;
     type Birth = NoBirths;
 
     fn init(&mut self, _: InitializationTurn) -> BehaviorActed<Self> {
@@ -467,6 +539,7 @@ where
                 self.state.answer(call.message).within(Self::state)
             }
         };
+        self.pull_continuations.check()?;
         let actions = Actions::cont().with_send(answer);
         Ok(match mem::replace(&mut self.credit, Credit::Spent) {
             Credit::Due => actions.with_send(StreamCommand::GrantCredit {
@@ -493,19 +566,15 @@ where
     }
 
     fn mark_pull_resumed(&mut self) {
-        debug_assert!(
-            self.pull_continuations > 0,
-            "topic pull continuation resumed with zero pending pull continuations"
-        );
-        self.pull_continuations = self.pull_continuations.saturating_sub(1);
+        self.pull_continuations.resumed();
         self.pull_turn = PullTurn::Resumed;
     }
 
     fn advance_pull_stage(&mut self, mut answer: ActorAnswer<Self>) -> ActorAnswer<Self> {
         loop {
-            let spawned = answer.spawned_continuations();
-            self.pull_continuations = self.pull_continuations.saturating_add(spawned);
-            if self.pull_continuations > 0 {
+            self.pull_continuations
+                .spawned(answer.spawned_continuations());
+            if !self.pull_continuations.settled() {
                 return answer;
             }
             let Some(next_stage) = self.after_pull.pop_front() else {
@@ -516,14 +585,7 @@ where
     }
 
     fn pulled(&mut self, item: TopicPull<Payload, Id, Checkpoints>) -> ActorAnswer<Self> {
-        debug_assert_eq!(
-            self.pull_continuations, 0,
-            "topic actor received a new stream item before prior pull continuations settled"
-        );
-        debug_assert!(
-            self.after_pull.is_empty(),
-            "topic actor received a new stream item with unrun pull stages"
-        );
+        self.pull_continuations.pulled(self.after_pull.len());
         let answer = match item {
             Ok(TopicRecv::Delivered(delivery)) => {
                 let commit = delivery
@@ -579,42 +641,81 @@ where
     }
 
     /// The step that stores `binding`'s checkpoint. Staged after the
-    /// delivery's own answer, it runs once every step of that answer ended.
+    /// delivery's own answer, it starts once every step of that answer ended.
+    ///
+    /// It runs beside the actor's turns: a slow store holds back the next
+    /// publication, never a call.
     fn commit_after(&self, binding: &TopicPublicationBinding) -> Option<ActorAnswer<Self>> {
+        let commit = self.checkpoint_commit(binding)?;
+        let binding = binding.clone();
+        Some(match commit {
+            Ok(commit) => Answer::pipe_runtime(commit, move |actor: &mut Self, outcome| {
+                actor.mark_pull_resumed();
+                match outcome {
+                    Ok(commit) => actor.committed(binding, commit),
+                    // The actor's task table is full, and the commit never
+                    // started. A commit in the actor's own turn needs no slot.
+                    Err(PipeRefusal::ActorTasksFull { .. } | PipeRefusal::LimitReached { .. }) => {
+                        actor.commit_in_turn(binding)
+                    }
+                }
+            }),
+            Err(SequenceExhausted) => Answer::then(ready(()), move |actor: &mut Self, ()| {
+                actor.mark_pull_resumed();
+                actor.sequence_exhausted(binding)
+            }),
+        })
+    }
+
+    fn commit_in_turn(&mut self, binding: TopicPublicationBinding) -> ActorAnswer<Self> {
+        match self.checkpoint_commit(&binding) {
+            Some(Ok(commit)) => Answer::then(commit, move |actor: &mut Self, commit| {
+                actor.mark_pull_resumed();
+                actor.committed(binding, commit)
+            }),
+            Some(Err(SequenceExhausted)) => self.sequence_exhausted(binding),
+            None => ActorAnswer::deferred(),
+        }
+    }
+
+    /// Store `binding`'s place, or `None` when this actor keeps no checkpoints.
+    fn checkpoint_commit(
+        &self,
+        binding: &TopicPublicationBinding,
+    ) -> Option<
+        Result<
+            impl Future<Output = CheckpointCommit<Checkpoints::Error>> + Send + 'static,
+            SequenceExhausted,
+        >,
+    > {
         let checkpointing = self.checkpointing.as_ref()?;
         let publisher = binding.publisher.key();
+        let store = Arc::clone(&checkpointing.store);
+        let known = checkpointing.revisions.get(&publisher).copied();
+        let within = checkpointing.commit_within;
         let advance = TopicCheckpointAdvance::new(
             TopicCheckpointKey {
                 deployment: binding.deployment.clone(),
                 tenant: binding.tenant.clone(),
                 subscriber: checkpointing.subscriber.clone(),
                 topic: binding.topic.clone(),
-                publisher: publisher.clone(),
+                publisher,
             },
             binding.epoch,
             binding.publisher.runtime.clone(),
             binding.sequence,
         );
-        let binding = binding.clone();
-        Some(match advance {
-            Ok(advance) => {
-                let store = Arc::clone(&checkpointing.store);
-                let known = checkpointing.revisions.get(&publisher).copied();
-                Answer::then(
-                    async move { commit_advance(&*store, known, advance).await },
-                    move |actor: &mut Self, commit| {
-                        actor.mark_pull_resumed();
-                        actor.committed(binding, commit)
-                    },
-                )
-            }
-            Err(SequenceExhausted) => Answer::then(ready(()), move |actor: &mut Self, ()| {
-                actor.mark_pull_resumed();
-                actor.notify(TopicNotice::CheckpointCommitFailed {
-                    binding,
-                    error: TopicCheckpointCommitError::SequenceExhausted,
-                })
-            }),
+        Some(
+            advance.map(
+                |advance| async move { commit_advance(&*store, known, advance, within).await },
+            ),
+        )
+    }
+
+    fn sequence_exhausted(&mut self, binding: TopicPublicationBinding) -> ActorAnswer<Self> {
+        self.notify(TopicNotice::CheckpointCommitFailed {
+            binding,
+            error: TopicCheckpointCommitError::SequenceExhausted,
         })
     }
 
@@ -698,11 +799,13 @@ where
             subscriber,
         } = self;
         let max_publishers = subscribing.config.provenance().max_tracked_publishers;
+        let commit_within = subscribing.config.checkpoint_commit_within();
         let checkpointing = subscribing.checkpoints.as_ref().map(|store| Checkpointing {
             store: Arc::clone(store),
             subscriber,
             revisions: BTreeMap::new(),
             max_publishers,
+            commit_within,
         });
         StopOnShutdown::new(TopicMethodActor {
             state: subscribing.state,
@@ -717,7 +820,7 @@ where
             checkpointing,
             credit: Credit::Spent,
             pull_turn: PullTurn::None,
-            pull_continuations: 0,
+            pull_continuations: PullContinuations::default(),
             after_pull: VecDeque::new(),
         })
     }
@@ -741,39 +844,16 @@ where
     }
 }
 
-impl<A, Payload, OnMessage, Checkpoints, OnNotice> RegistrationSlot
+impl<A, Payload, OnMessage, Checkpoints, OnNotice> ActorRegistration
     for TopicActor<A, Payload, OnMessage, Checkpoints, OnNotice>
 where
     A: RegisteredActor,
-    Payload: 'static,
-    OnMessage: Send + 'static,
     Checkpoints: TopicCheckpointPort,
-    OnNotice: Send + 'static,
 {
-    type Key = A;
-    type Started = Started<A>;
-    type Start = Standalone;
+    type Actor = A;
 }
 
-/// [`Registration`] kind of a [`TopicActor`].
-pub enum TopicActorRegistration {}
-
-impl<A, Payload, OnMessage, Checkpoints, OnNotice, Store, Identity>
-    Registration<Store, Identity, TopicActorRegistration>
-    for TopicActor<A, Payload, OnMessage, Checkpoints, OnNotice>
-where
-    Checkpoints: TopicCheckpointPort,
-    Identity: Meshed,
-    Self: StartEntry<Identity> + RegistrationSlot<Start = Standalone>,
-{
-    type Entry = Self;
-
-    fn entry(self, _store: &Store) -> Self {
-        self
-    }
-}
-
-impl<A, Payload, OnMessage, Checkpoints, OnNotice, Identity> StartEntry<Identity>
+impl<A, Payload, OnMessage, Checkpoints, OnNotice, Id> StartEntry<HasIdentity<Id>>
     for TopicActor<A, Payload, OnMessage, Checkpoints, OnNotice>
 where
     A: MethodCalls + RegisteredActor + Clone,
@@ -781,53 +861,50 @@ where
     OnMessage: TopicAction<A, TopicDelivery<Payload>>,
     Checkpoints: TopicCheckpointPort,
     OnNotice: TopicAction<A, TopicNotice<Checkpoints::Error>>,
-    Identity: Meshed,
+    Id: MeshIdentity,
     ProtocolOf<A>: Protocol<Msg = A::Call>,
-    TopicMember<A, Payload, Identity::Id, OnMessage, Checkpoints, OnNotice>: RootBehavior
+    TopicMember<A, Payload, Id, OnMessage, Checkpoints, OnNotice>: RootBehavior
         + Behavior<Protocol = ProtocolOf<A>>
-        + LaunchOn<TopicHost<Payload, Identity::Id, Checkpoints>>
+        + LaunchOn<TopicHost<Payload, Id, Checkpoints>>
         + ShutdownLane<Outermost>,
-    StableProxy<
-        TopicMember<A, Payload, Identity::Id, OnMessage, Checkpoints, OnNotice>,
-        ImmediateStartup,
-    >: Behavior<
-            Protocol = ProtocolOf<A>,
-            Event: Send,
-            Sends: Send,
-            Error: Send,
-            Ph: Send,
-            Birth: BirthMode<Child: Send>,
-        >,
+    StableProxy<TopicMember<A, Payload, Id, OnMessage, Checkpoints, OnNotice>, ImmediateStartup>:
+        Behavior<
+                Protocol = ProtocolOf<A>,
+                Event: Send,
+                Sends: Send,
+                Error: Send,
+                Ph: Send,
+                Birth: BirthMode<Child: Send>,
+            >,
     SupervisorOf<
-        TopicMember<A, Payload, Identity::Id, OnMessage, Checkpoints, OnNotice>,
-        Subscribed<A, Payload, Identity::Id, OnMessage, Checkpoints, OnNotice>,
-    >: LaunchOn<TopicHost<Payload, Identity::Id, Checkpoints>> + ShutdownLane<Outermost>,
+        TopicMember<A, Payload, Id, OnMessage, Checkpoints, OnNotice>,
+        Subscribed<A, Payload, Id, OnMessage, Checkpoints, OnNotice>,
+    >: LaunchOn<TopicHost<Payload, Id, Checkpoints>> + ShutdownLane<Outermost>,
     <SupervisorOf<
-        TopicMember<A, Payload, Identity::Id, OnMessage, Checkpoints, OnNotice>,
-        Subscribed<A, Payload, Identity::Id, OnMessage, Checkpoints, OnNotice>,
+        TopicMember<A, Payload, Id, OnMessage, Checkpoints, OnNotice>,
+        Subscribed<A, Payload, Id, OnMessage, Checkpoints, OnNotice>,
     > as Behavior>::Protocol: Protocol<Addr = MailAddr, Msg = SupervisorCommand<A>>,
 {
-    fn check(&self) -> Result<(), StartupRefusal> {
-        Ok(())
+    fn keys() -> Vec<EntryKey> {
+        vec![EntryKey::of::<A>()]
     }
 
     async fn start(
         self,
         custody: &mut Custody,
-        identity: &Identity::Running,
-    ) -> Result<Started<A>, StartupRefusal> {
+        opened: &mut OpenedMesh<Id>,
+    ) -> Result<ActorRef<A>, StartupRefusal> {
         let Self {
             subscribing,
             recovery,
         } = self;
-        let mesh = Arc::clone(Identity::mesh(identity));
+        let mesh = Arc::clone(opened.mesh());
         let topic = subscribing.topic.clone();
-        let refuse = |error: TopicSubscribeError<
-            <Identity::Id as MeshIdentity>::Error,
-            Checkpoints::Error,
-        >| StartupRefusal::TopicSubscriber {
-            topic: topic.clone(),
-            error: Box::new(error),
+        let refuse = |error: TopicSubscribeError<Id::Error, Checkpoints::Error>| {
+            StartupRefusal::TopicSubscriber {
+                topic: topic.clone(),
+                error: Box::new(error),
+            }
         };
         let subscribed = Subscribed {
             subscriber: resolve_topic_actor::<A, _>(
@@ -844,11 +921,11 @@ where
             .mesh
             .validate_subscriber_open(&subscribed.request(), subscribed.contract())
             .map_err(refuse)?;
-        let host: Arc<TopicHost<Payload, Identity::Id, Checkpoints>> = Arc::new((
+        let host: Arc<TopicHost<Payload, Id, Checkpoints>> = Arc::new((
             Arc::clone(&custody.host().spaces),
             Runtime::with_interpreter(StreamSubscription::factory()),
         ));
-        match recovery {
+        let started = match recovery {
             Some(budget) => {
                 let restarts = Restarts {
                     budget,
@@ -863,16 +940,58 @@ where
             None => {
                 register_behavior::<A, _, _>(
                     subscribed.into_member(),
-                    Box::new(|unread: &mut Vec<User<MailAddr, A::Call>>| {
+                    |unread: &mut Vec<User<MailAddr, A::Call>>| {
                         for unread in unread.iter_mut() {
                             <A as MethodCalls>::settle_unread(&mut unread.message);
                         }
-                    }),
+                    },
                     host,
                     custody,
                 )
                 .await
             }
-        }
+        }?;
+        Ok(custody.own_actor(started))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PullContinuations, TopicPullAccountingError};
+
+    #[test]
+    fn pull_accounting_underflow_is_typed() {
+        let mut pulls = PullContinuations::default();
+        pulls.spawned(1);
+        pulls.resumed();
+        assert_eq!(pulls.check(), Ok(()));
+        assert!(pulls.settled());
+        pulls.resumed();
+        assert_eq!(pulls.check(), Err(TopicPullAccountingError::Unspawned));
+    }
+
+    #[test]
+    fn pull_accounting_overflow_is_typed() {
+        let mut pulls = PullContinuations::default();
+        pulls.spawned(usize::MAX);
+        assert_eq!(pulls.check(), Ok(()));
+        pulls.spawned(1);
+        assert_eq!(pulls.check(), Err(TopicPullAccountingError::Overflow));
+    }
+
+    #[test]
+    fn a_publication_before_the_last_one_ended_is_typed() {
+        let mut pulls = PullContinuations::default();
+        pulls.pulled(0);
+        assert_eq!(pulls.check(), Ok(()));
+        pulls.spawned(1);
+        pulls.pulled(2);
+        assert_eq!(
+            pulls.check(),
+            Err(TopicPullAccountingError::Early {
+                pending: 1,
+                staged: 2
+            })
+        );
     }
 }

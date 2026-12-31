@@ -26,7 +26,6 @@ use super::campaign::{
 use super::oracle::{Assessment, Cut, Failure, Law, Milestone, Mismatch, Subject, check};
 use super::runner::Fixture;
 use super::script::{Action, NetworkAction, PacketLabel, Scenario};
-#[cfg(feature = "conformance")]
 use super::trace::{BindingRow, Role};
 use super::trace::{
     Boot, CallerOutcome, ControlRow, DropCause, Inapplicable, Mailbox, Observation, OutcomeRow,
@@ -1355,7 +1354,6 @@ fn a_publication_must_discharge_what_the_receiver_owes() {
 }
 
 /// Denials carry no attempt marker, so an equal outstanding binding may settle.
-#[cfg(feature = "conformance")]
 #[test]
 fn an_equal_binding_may_settle_a_markerless_denial_for_another_attempt() {
     let mut schedule = Schedule::new();
@@ -1579,7 +1577,6 @@ fn a_copy_of_a_dropped_packet_must_be_refused() {
     assert_eq!(failure.mismatch, Mismatch::Conflicting(Milestone::Copy));
 }
 
-#[cfg(feature = "conformance")]
 #[test]
 fn a_denial_for_another_binding_cannot_settle_the_selected_attempt() {
     let scenario = grouped(|schedule| {
@@ -1709,7 +1706,6 @@ fn an_acceptance_verifies_one_response_for_its_outstanding_attempt() {
     );
 }
 
-#[cfg(feature = "conformance")]
 #[test]
 fn a_verification_for_another_attempt_cannot_answer_the_selected_acceptance() {
     let scenario = grouped(|schedule| {

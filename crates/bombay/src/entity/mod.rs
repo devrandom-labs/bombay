@@ -15,15 +15,12 @@ mod directory;
 pub(crate) mod durable;
 mod family;
 mod lifecycle;
-pub mod placement;
 mod retirement;
 mod runtime;
 mod task_group;
 
 #[cfg(feature = "durable")]
 pub(crate) use bombay::EntityWork;
-#[cfg(feature = "durable")]
-pub(crate) use bombay::HostIdentity;
 #[cfg(all(feature = "durable", not(bombay_layer_check)))]
 pub(crate) use bombay::Scans;
 pub(crate) use bombay::{EntityHost, NativeEntity};
@@ -38,25 +35,21 @@ pub(crate) use family::HydrationTiming;
 pub(crate) use family::{Entities, EntityDefinition, EntityMetricState, InstalledEntityFamily};
 pub use family::{
     EntityActivationError, EntityCapacity, EntityCapacityError, EntityMetrics,
-    EntityRetirementFailure,
+    EntityRetirementFailure, ResidentRetention,
 };
 pub(crate) use lifecycle::SlotEffect;
 pub use lifecycle::{
     ActivationId, DispatchId, DrainFailure, DrainStage, EntitySlot, FailedDelivery, LifecycleEdge,
     LifecyclePhase, Refusal, RetirementMode, SlotEvent, TransitionEvidence,
 };
-pub use placement::{
-    GrantDisposition, GrantGatedActivationError, GrantGatedEndpoint, GrantGatedEntityRuntime,
-    GrantGatedLease, GrantGatedRetirementFailure, NoopPlacementObserver, OwnershipEnforcement,
-    PlacementActivationObserver, PlacementScopeResolver, VolatileFailover, VolatileStateSource,
-};
 pub use retirement::{
     EntityShutdown, EntityShutdownDisposition, FailedRetirement, FamilyRetirement,
     FamilyRetirementParts, UnsettledEntity,
 };
+pub(crate) use runtime::EntityStanding;
 pub use runtime::{
     Activated, AdmissionFailure, EntityRetirementError, EntityRuntime, FenceFailure,
-    LocalEntityRuntime, Passivation, Revocation,
+    LocalEntityRuntime, Passivation, Residency, Revocation,
 };
 
 /// A stable, typed identifier for a logical entity.

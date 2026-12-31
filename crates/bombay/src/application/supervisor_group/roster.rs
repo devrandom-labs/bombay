@@ -1,25 +1,23 @@
 //! The actor types of one supervisor group and how each member is reached.
 
-use core::any::TypeId;
 use core::marker::PhantomData;
+use std::sync::Arc;
 
 use behavior::{EstablishedRecipient, Here, Inside, Protocol, SumMessage, SumProtocol};
 use behavior_actors::supervisor::roster::EstablishedRoster;
 
 use crate::address::{ApplicationAddresses, MailAddr};
 use crate::application::actor::{
-    ActorRef, LocalCallError, LocalClient, LocalTrySendError, MessageOf, ProtocolOf,
-    RegisteredActor, closed,
+    ActorRef, CallLanes, LocalClient, LocalTrySendError, MessageOf, ProtocolOf, RegisteredActor,
+    closed, takes_single_calls,
 };
 use crate::application::actor_name;
 use crate::application::custody::{MailboxProbe, MemberNode, mailbox_probe};
-use crate::application::registration::Started;
-use crate::application::routed::{RoutedSubmission, RoutedTarget};
-use crate::interface::{ExternalTarget, try_send_from};
+use crate::application::registration::EntryKey;
+use crate::application::routed::{AttemptTarget, CallSubmission, RoutedSubmission, RoutedTarget};
+use crate::application::vital_signs::RosterVitalSigns;
+use crate::interface::exact_endpoint;
 use crate::local::endpoint::ExtractLocalEndpoint;
-use crate::local::reply::Reply;
-use crate::observe::Observation;
-use crate::termination::Termination;
 
 /// The roster of a group with exactly one member, actor `A`.
 pub struct OnePeer<A> {
@@ -52,12 +50,12 @@ pub(crate) trait SharedProtocol: Send + Sync + 'static {
     /// How many members the group has.
     const SIZE: usize;
 
-    /// Whether `actor` is one of the members.
-    fn holds(actor: TypeId) -> bool;
+    /// The user lanes the members' mailboxes need: the high lane when any
+    /// member has high-priority calls.
+    const LANES: CallLanes;
 
-    /// The first member, oldest first, that `earlier` already holds or that
-    /// an older member of this group repeats.
-    fn repeated(earlier: fn(TypeId) -> bool) -> Option<&'static str>;
+    /// Every member's actor type, oldest first.
+    fn members() -> Vec<EntryKey>;
 }
 
 impl<A: RegisteredActor> SharedProtocol for OnePeer<A> {
@@ -65,12 +63,11 @@ impl<A: RegisteredActor> SharedProtocol for OnePeer<A> {
 
     const SIZE: usize = 1;
 
-    fn holds(actor: TypeId) -> bool {
-        actor == TypeId::of::<A>()
-    }
+    const LANES: CallLanes = A::MAILBOX_LANES;
 
-    fn repeated(earlier: fn(TypeId) -> bool) -> Option<&'static str> {
-        earlier(TypeId::of::<A>()).then(actor_name::<A>)
+    fn members() -> Vec<EntryKey> {
+        const { takes_single_calls::<A>() };
+        vec![EntryKey::of::<A>()]
     }
 }
 
@@ -83,15 +80,16 @@ where
 
     const SIZE: usize = Earlier::SIZE + 1;
 
-    fn holds(actor: TypeId) -> bool {
-        actor == TypeId::of::<A>() || Earlier::holds(actor)
-    }
+    const LANES: CallLanes = match (A::MAILBOX_LANES, Earlier::LANES) {
+        (CallLanes::Single, CallLanes::Single) => CallLanes::Single,
+        (CallLanes::Prioritized, _) | (_, CallLanes::Prioritized) => CallLanes::Prioritized,
+    };
 
-    fn repeated(earlier: fn(TypeId) -> bool) -> Option<&'static str> {
-        Earlier::repeated(earlier).or_else(|| {
-            let newest = TypeId::of::<A>();
-            (earlier(newest) || Earlier::holds(newest)).then(actor_name::<A>)
-        })
+    fn members() -> Vec<EntryKey> {
+        const { takes_single_calls::<A>() };
+        let mut members = Earlier::members();
+        members.push(EntryKey::of::<A>());
+        members
     }
 }
 
@@ -131,7 +129,7 @@ pub(crate) trait PeerAt<A: RegisteredActor, Index>: SharedProtocol {
 
     /// Take back a message [`Self::inject`] addressed and the member's proxy
     /// refused.
-    fn recover(refused: GroupMessage<Self>) -> MessageOf<A>;
+    fn recover(refused: GroupMessage<Self>) -> Option<MessageOf<A>>;
 }
 
 impl<A: RegisteredActor> PeerAt<A, Here> for OnePeer<A> {
@@ -141,8 +139,8 @@ impl<A: RegisteredActor> PeerAt<A, Here> for OnePeer<A> {
         message
     }
 
-    fn recover(refused: MessageOf<A>) -> MessageOf<A> {
-        refused
+    fn recover(refused: MessageOf<A>) -> Option<MessageOf<A>> {
+        Some(refused)
     }
 }
 
@@ -157,12 +155,10 @@ where
         SumMessage::Left(message)
     }
 
-    fn recover(refused: GroupMessage<Self>) -> MessageOf<A> {
+    fn recover(refused: GroupMessage<Self>) -> Option<MessageOf<A>> {
         match refused {
-            SumMessage::Left(message) => message,
-            SumMessage::Right(_) => {
-                unreachable!("a member's client addresses only that member's branch")
-            }
+            SumMessage::Left(message) => Some(message),
+            SumMessage::Right(_) => None,
         }
     }
 }
@@ -179,12 +175,10 @@ where
         SumMessage::Right(Earlier::inject(message))
     }
 
-    fn recover(refused: GroupMessage<Self>) -> MessageOf<A> {
+    fn recover(refused: GroupMessage<Self>) -> Option<MessageOf<A>> {
         match refused {
             SumMessage::Right(message) => Earlier::recover(message),
-            SumMessage::Left(_) => {
-                unreachable!("a member's client addresses only that member's branch")
-            }
+            SumMessage::Left(_) => None,
         }
     }
 }
@@ -195,8 +189,12 @@ where
 /// The proxy outlives every restart of the member, so this target, and the
 /// [`ActorRef`] holding it, stays valid across them. No actor sits between
 /// the caller and the proxy.
+///
+/// A member whose replacement is on its way takes no call: its proxy would
+/// hand the call to the worker that is about to be replaced.
 struct PeerRoute<All: SharedProtocol, A, Index> {
     proxy: EstablishedRecipient<GroupProtocol<All>>,
+    signs: Arc<RosterVitalSigns>,
     peer: PhantomData<fn(Index) -> A>,
 }
 
@@ -206,31 +204,56 @@ where
     All: PeerAt<A, Index>,
     Index: 'static,
 {
-    fn submit(
-        &self,
-        origin: MailAddr,
-        call: MessageOf<A>,
-        refusal: Reply<LocalCallError>,
-    ) -> RoutedSubmission<'_> {
+    fn submit(&self, submission: CallSubmission<MessageOf<A>>) -> RoutedSubmission<'_> {
         // The proxy decides nothing after admission, so no later refusal is
         // ever published: the unobserved side ends when this token drops.
-        drop(refusal);
+        let CallSubmission {
+            origin,
+            priority,
+            call,
+            refusal: _,
+        } = submission;
         Box::pin(async move {
-            self.proxy
-                .send_from(origin, All::inject(call))
+            if self.signs.admit(All::ROLE).is_err() {
+                // The refusal a non-waiting attempt reports for the same member: a
+                // one-way send has no reply to learn from that its message went nowhere.
+                return Err(LocalTrySendError::Full(call).shed());
+            }
+            exact_endpoint(&self.proxy)
+                .send_at(priority, origin, All::inject(call))
                 .await
                 .map_err(closed)
         })
     }
+}
 
+impl<All, A, Index> AttemptTarget<MessageOf<A>> for PeerRoute<All, A, Index>
+where
+    A: RegisteredActor,
+    All: PeerAt<A, Index>,
+    Index: 'static,
+{
     fn try_submit(
         &self,
-        origin: MailAddr,
-        call: MessageOf<A>,
-        _refusal: Reply<LocalCallError>,
+        submission: CallSubmission<MessageOf<A>>,
     ) -> Result<(), LocalTrySendError<MessageOf<A>>> {
-        try_send_from(&self.proxy, origin, All::inject(call))
-            .map_err(|refused| LocalTrySendError::from(refused).map_message(All::recover))
+        let CallSubmission {
+            origin,
+            priority,
+            call,
+            refusal: _,
+        } = submission;
+        if self.signs.admit(All::ROLE).is_err() {
+            return Err(LocalTrySendError::Full(call));
+        }
+        exact_endpoint(&self.proxy)
+            .try_send_at(priority, origin, All::inject(call))
+            .map_err(|refused| {
+                LocalTrySendError::from(refused).map_message(|refused| {
+                    All::recover(refused)
+                        .expect("a mailbox returns the member's message it was given")
+                })
+            })
     }
 }
 
@@ -239,6 +262,7 @@ where
 pub(crate) struct PeerProxies<'a, All: SharedProtocol> {
     proxies: &'a [EstablishedRecipient<GroupProtocol<All>>],
     allocations: &'a ApplicationAddresses,
+    signs: &'a Arc<RosterVitalSigns>,
 }
 
 /// A member has no stable proxy, so no peer can be given a reference to it.
@@ -263,10 +287,12 @@ impl<'a, All: SharedProtocol> PeerProxies<'a, All> {
     pub(crate) fn of(
         proxies: &'a [EstablishedRecipient<GroupProtocol<All>>],
         allocations: &'a ApplicationAddresses,
+        signs: &'a Arc<RosterVitalSigns>,
     ) -> Option<Self> {
         (proxies.len() == All::SIZE).then_some(Self {
             proxies,
             allocations,
+            signs,
         })
     }
 
@@ -288,6 +314,7 @@ impl<'a, All: SharedProtocol> PeerProxies<'a, All> {
     {
         let route = PeerRoute::<All, A, Index> {
             proxy: self.proxy::<A, Index>().clone(),
+            signs: Arc::clone(self.signs),
             peer: PhantomData,
         };
         LocalClient::<A>::routed(route, self.allocations.clone()).into()
@@ -327,8 +354,8 @@ pub struct GroupContext<'a, All: GroupRoster> {
 impl<All: GroupRoster> GroupContext<'_, All> {
     /// A reference to member `A` of this group.
     ///
-    /// Calls it carries while that member has no ready worker end as
-    /// [`LocalCallError::Unanswered`].
+    /// Calls it carries while that member has no ready worker, or while its
+    /// replacement is on its way, end as [`LocalCallError::Unanswered`](crate::LocalCallError::Unanswered).
     #[must_use]
     pub fn actor<A, Index>(&self) -> ActorRef<A>
     where
@@ -336,7 +363,7 @@ impl<All: GroupRoster> GroupContext<'_, All> {
         All: HasPeer<A, Index>,
         Index: 'static,
     {
-        ActorRef::new(self.peers.client::<A, Index>())
+        self.peers.client::<A, Index>()
     }
 }
 
@@ -349,105 +376,97 @@ impl<All: GroupRoster> core::fmt::Debug for GroupContext<'_, All> {
     }
 }
 
-/// The started client of the newest member and of every earlier one.
-///
-/// A group of one member is started as this type too, never as a bare
-/// [`Started`], so that a member lookup and a lookup of an actor registered
-/// on its own never both apply to one registration.
-pub(crate) struct StartedPeers<A: RegisteredActor, Earlier> {
-    newest: Started<A>,
-    earlier: Earlier,
-}
-
-/// What a group's oldest member follows.
-pub(crate) struct NoEarlierPeer;
-
-/// Builds the started entry of every member of `Self`, a suffix of roster
-/// `All` whose newest member sits at `Depth` in `All`.
-pub(crate) trait StartPeers<All: SharedProtocol, Depth>: SharedProtocol {
-    type Started: Send + Sync + 'static;
-
-    fn started(
-        peers: &PeerProxies<'_, All>,
-        termination: &Observation<Termination<MailAddr>>,
-    ) -> Self::Started;
-
+/// Describes every member of `Self`, a suffix of roster `All` whose newest member sits at
+/// `Depth` in `All`.
+pub(crate) trait DescribePeers<All: SharedProtocol, Depth>: SharedProtocol {
     /// Describe every member, oldest first.
     fn describe(peers: &PeerProxies<'_, All>, members: &mut Vec<MemberNode>);
 }
 
-impl<A, All, Depth> StartPeers<All, Depth> for OnePeer<A>
+impl<A, All, Depth> DescribePeers<All, Depth> for OnePeer<A>
 where
     A: RegisteredActor,
     All: PeerAt<A, Depth>,
-    Depth: 'static,
 {
-    type Started = StartedPeers<A, NoEarlierPeer>;
-
-    fn started(
-        peers: &PeerProxies<'_, All>,
-        termination: &Observation<Termination<MailAddr>>,
-    ) -> Self::Started {
-        StartedPeers {
-            newest: Started {
-                client: peers.client::<A, Depth>(),
-                termination: termination.clone(),
-            },
-            earlier: NoEarlierPeer,
-        }
-    }
-
     fn describe(peers: &PeerProxies<'_, All>, members: &mut Vec<MemberNode>) {
         members.push(peers.node::<A, Depth>());
     }
 }
 
-impl<A, Earlier, All, Depth> StartPeers<All, Depth> for MorePeers<A, Earlier>
+impl<A, Earlier, All, Depth> DescribePeers<All, Depth> for MorePeers<A, Earlier>
 where
     A: RegisteredActor,
     All: PeerAt<A, Depth>,
-    Earlier: StartPeers<All, Inside<Depth>>,
-    Depth: 'static,
+    Earlier: DescribePeers<All, Inside<Depth>>,
 {
-    type Started = StartedPeers<A, Earlier::Started>;
-
-    fn started(
-        peers: &PeerProxies<'_, All>,
-        termination: &Observation<Termination<MailAddr>>,
-    ) -> Self::Started {
-        StartedPeers {
-            newest: Started {
-                client: peers.client::<A, Depth>(),
-                termination: termination.clone(),
-            },
-            earlier: Earlier::started(peers, termination),
-        }
-    }
-
     fn describe(peers: &PeerProxies<'_, All>, members: &mut Vec<MemberNode>) {
         Earlier::describe(peers, members);
         members.push(peers.node::<A, Depth>());
     }
 }
 
-/// Reads member `A`'s started entry out of a group's started members.
-pub(crate) trait SelectMember<A: RegisteredActor, Index> {
-    fn member(&self) -> &Started<A>;
+/// The members of one started [`SupervisorGroup`](super::SupervisorGroup).
+///
+/// Every reference taken from it stays valid across the restarts of its member.
+pub struct SupervisorGroupRef<All: GroupRoster> {
+    /// One stable proxy per member, in declaration order.
+    proxies: Vec<EstablishedRecipient<GroupProtocol<All>>>,
+    allocations: ApplicationAddresses,
+    signs: Arc<RosterVitalSigns>,
 }
 
-impl<A: RegisteredActor, Earlier> SelectMember<A, Here> for StartedPeers<A, Earlier> {
-    fn member(&self) -> &Started<A> {
-        &self.newest
+impl<All: GroupRoster> SupervisorGroupRef<All> {
+    /// `None` unless `proxies` holds exactly one proxy per member.
+    pub(crate) fn of(
+        proxies: Vec<EstablishedRecipient<GroupProtocol<All>>>,
+        allocations: ApplicationAddresses,
+        signs: Arc<RosterVitalSigns>,
+    ) -> Option<Self> {
+        (proxies.len() == All::SIZE).then_some(Self {
+            proxies,
+            allocations,
+            signs,
+        })
+    }
+
+    pub(crate) fn peers(&self) -> PeerProxies<'_, All> {
+        PeerProxies {
+            proxies: &self.proxies,
+            allocations: &self.allocations,
+            signs: &self.signs,
+        }
+    }
+
+    /// A reference to member `A` of this group.
+    ///
+    /// Name the member in the call and the compiler infers its place:
+    /// `group.actor::<Cache, _>()`. An actor that is not a member does not compile.
+    #[must_use]
+    pub fn actor<A, Index>(&self) -> ActorRef<A>
+    where
+        A: RegisteredActor,
+        All: HasPeer<A, Index>,
+        Index: 'static,
+    {
+        self.peers().client::<A, Index>()
     }
 }
 
-impl<A, Newer, Earlier, Index> SelectMember<A, Inside<Index>> for StartedPeers<Newer, Earlier>
-where
-    A: RegisteredActor,
-    Newer: RegisteredActor,
-    Earlier: SelectMember<A, Index>,
-{
-    fn member(&self) -> &Started<A> {
-        self.earlier.member()
+impl<All: GroupRoster> Clone for SupervisorGroupRef<All> {
+    fn clone(&self) -> Self {
+        Self {
+            proxies: self.proxies.clone(),
+            allocations: self.allocations.clone(),
+            signs: Arc::clone(&self.signs),
+        }
+    }
+}
+
+impl<All: GroupRoster> core::fmt::Debug for SupervisorGroupRef<All> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("SupervisorGroupRef")
+            .field("members", &All::SIZE)
+            .finish_non_exhaustive()
     }
 }

@@ -1,8 +1,8 @@
 //! Two-hop authenticated gateway forwarding (`C -> G -> T`).
 //!
 //! A gateway enabled with [`ForwardingConfig`] exposes two disjoint routes under
-//! `bombay/v1-gw/<deployment>/<gateway>/{discover,forward}`:
-//! - `/discover` resolves a target node's live runtime and returns both the
+//! `bombay/v1-gw/node/<gateway>/{resolve,forward}`:
+//! - `/resolve` resolves a target node's live runtime and returns both the
 //!   gateway runtime and target runtime atomically in one round trip.
 //! - `/forward` verifies the original caller's request proof, filters duplicate
 //!   bursts through a bounded [`GatewayReplayGuard`], checks gateway forwarding
@@ -24,21 +24,21 @@ use super::discovery;
 use super::envelope::{self, RequestHead, SignedDiscovery, encode_gateway_discovery_bundle};
 use super::ingress::Charged;
 use super::key::{self, QueryKey};
+use super::keys::{actor_key, node_key};
 use super::mesh::{
     DEFAULT_CALL_TIMEOUT, Exposure, InboundRefusal, Mesh, MeshIdentity, MeshStartupError,
-    Retaining, RouteCompleteness, VerifiedReplyKind, actor_key, node_key, retaining,
+    Retaining, RouteCompleteness, VerifiedReplyKind, retaining,
 };
 use super::peer_discovery::VerifiedDiscovery;
 use crate::domain::wire::query::{
     DuplicateResponderPolicy, ExpectedEpoch, MilestoneMode, QueryWireDirective, ReplyMilestoneKind,
 };
 use crate::ports::identity::{
-    AdvertisementRoute, CallerSession, DeploymentId, ForwardingHop, NodeAid, ProofEvidence,
-    ProofSubject, ProtectionInput, RequestBinding, RuntimeSessionId, VerificationContext,
-    VerificationInput,
+    AdvertisementRoute, CallerSession, ForwardingHop, NodeAid, ProofEvidence, ProofSubject,
+    ProtectionInput, RequestBinding, RuntimeSessionId, VerificationContext, VerificationInput,
 };
 
-const GATEWAY_KEY_PREFIX: &str = "bombay/v1-gw";
+const GATEWAY_KEY_PREFIX: &str = "bombay/v1-gw/node";
 /// Maximum byte length of a discovery request (target AID) or target runtime reply.
 const DISCOVERY_PAYLOAD_LIMIT: usize = 256;
 
@@ -126,27 +126,22 @@ pub(crate) enum ForwardingMode {
 }
 
 /// Route key for atomic gateway target-runtime discovery:
-/// `bombay/v1-gw/<deployment>/<gateway>/discover`.
-pub(crate) fn gateway_discover_key(
-    deployment: &DeploymentId,
-    gateway: &NodeAid,
-) -> Result<QueryKey, key::Error> {
+/// `bombay/v1-gw/node/<gateway>/resolve`.
+///
+/// A link policy takes the chunk `discover` for a node's own discovery route, and would drop
+/// this one from every cluster member.
+pub(crate) fn gateway_discover_key(gateway: &NodeAid) -> Result<QueryKey, key::Error> {
     QueryKey::try_from(format!(
-        "{GATEWAY_KEY_PREFIX}/{}/{}/discover",
-        deployment.as_str(),
+        "{GATEWAY_KEY_PREFIX}/{}/resolve",
         gateway.to_qb64()
     ))
 }
 
 /// Route key for two-hop gateway request forwarding:
-/// `bombay/v1-gw/<deployment>/<gateway>/forward`.
-pub(crate) fn gateway_forward_key(
-    deployment: &DeploymentId,
-    gateway: &NodeAid,
-) -> Result<QueryKey, key::Error> {
+/// `bombay/v1-gw/node/<gateway>/forward`.
+pub(crate) fn gateway_forward_key(gateway: &NodeAid) -> Result<QueryKey, key::Error> {
     QueryKey::try_from(format!(
-        "{GATEWAY_KEY_PREFIX}/{}/{}/forward",
-        deployment.as_str(),
+        "{GATEWAY_KEY_PREFIX}/{}/forward",
         gateway.to_qb64()
     ))
 }
@@ -225,16 +220,10 @@ impl<Id: MeshIdentity> Mesh<Id> {
         self: &Arc<Self>,
         config: ForwardingConfig,
     ) -> Result<Vec<Exposure>, MeshStartupError> {
-        let discover_route = gateway_discover_key(
-            self.identity_ref().deployment(),
-            self.identity_ref().node_aid(),
-        )
-        .map_err(MeshStartupError::Key)?;
-        let forward_route = gateway_forward_key(
-            self.identity_ref().deployment(),
-            self.identity_ref().node_aid(),
-        )
-        .map_err(MeshStartupError::Key)?;
+        let discover_route =
+            gateway_discover_key(self.identity_ref().node_aid()).map_err(MeshStartupError::Key)?;
+        let forward_route =
+            gateway_forward_key(self.identity_ref().node_aid()).map_err(MeshStartupError::Key)?;
 
         let Retaining {
             queryable: discover_queryable,
@@ -319,24 +308,18 @@ async fn serve_gateway_discover<Id: MeshIdentity>(
 ) {
     let mut answering = JoinSet::new();
     loop {
-        tokio::select! {
-            _withdrawn = &mut stopped => break,
-            received = queue.recv() => {
-                let Some(retained) = received else { break };
-                answering.spawn(answer_gateway_discover(
-                    Arc::clone(&mesh),
-                    config,
-                    retained,
-                ));
+        let retained = tokio::select! {
+            // What was accepted before the withdrawal is still answered below.
+            _withdrawn = &mut stopped, if !stopped.is_terminated() => {
+                queue.close();
+                continue;
             }
-            Some(_answered) = answering.join_next(), if !answering.is_empty() => {}
-        }
-    }
-    queue.close();
-    while let Ok(retained) = queue.try_recv() {
+            Some(retained) = queue.recv() => retained,
+            Some(_answered) = answering.join_next(), if !answering.is_empty() => continue,
+            else => break,
+        };
         answering.spawn(answer_gateway_discover(Arc::clone(&mesh), config, retained));
     }
-    while answering.join_next().await.is_some() {}
 }
 
 async fn answer_gateway_discover<Id: MeshIdentity>(
@@ -351,7 +334,7 @@ async fn answer_gateway_discover<Id: MeshIdentity>(
     let Some(target) = parse_discovery_target(query, mesh.identity_ref().node_aid()) else {
         return;
     };
-    let Ok(route) = node_key(mesh.identity_ref().deployment(), &target) else {
+    let Ok(route) = node_key(&target) else {
         return;
     };
     let Ok(replies) = mesh
@@ -446,22 +429,16 @@ async fn serve_gateway_forward<Id: MeshIdentity>(
 ) {
     let mut forwarding = JoinSet::new();
     loop {
-        tokio::select! {
-            _withdrawn = &mut stopped => break,
-            received = queue.recv() => {
-                let Some(retained) = received else { break };
-                forwarding.spawn(forward_query(
-                    Arc::clone(&mesh),
-                    config,
-                    Arc::clone(&replay_guard),
-                    retained,
-                ));
+        let retained = tokio::select! {
+            // What was accepted before the withdrawal is still forwarded below.
+            _withdrawn = &mut stopped, if !stopped.is_terminated() => {
+                queue.close();
+                continue;
             }
-            Some(_forwarded) = forwarding.join_next(), if !forwarding.is_empty() => {}
-        }
-    }
-    queue.close();
-    while let Ok(retained) = queue.try_recv() {
+            Some(retained) = queue.recv() => retained,
+            Some(_forwarded) = forwarding.join_next(), if !forwarding.is_empty() => continue,
+            else => break,
+        };
         forwarding.spawn(forward_query(
             Arc::clone(&mesh),
             config,
@@ -469,7 +446,6 @@ async fn serve_gateway_forward<Id: MeshIdentity>(
             retained,
         ));
     }
-    while forwarding.join_next().await.is_some() {}
 }
 
 async fn verify_and_admit_forward<Id: MeshIdentity>(
@@ -504,12 +480,7 @@ async fn verify_and_admit_forward<Id: MeshIdentity>(
     provenance
         .validate_two_hop_gateway(&current_hop, &binding)
         .ok()?;
-    let upstream_route = actor_key(
-        &binding.deployment,
-        &binding.target.node,
-        binding.scope.protocol.as_str(),
-    )
-    .ok()?;
+    let upstream_route = actor_key(&binding.target.node, binding.scope.protocol.as_str()).ok()?;
     let claims = mesh
         .identity_ref()
         .verify(VerificationInput {

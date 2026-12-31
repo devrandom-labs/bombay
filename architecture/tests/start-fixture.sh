@@ -126,7 +126,8 @@ fixture_session_commands() {
 fixture_record_session() {
   case "$0:${1:-}" in
     */architecture/owner/session.sh:run)
-      printf '%s %s %s\n' "$BASH" "$0" "$*" > "$FIXTURE/commands/$$" ;;
+      printf '%s %s %s\n' "$BASH" "$0" "$*" > "$FIXTURE/commands/$$.tmp"
+      mv -f "$FIXTURE/commands/$$.tmp" "$FIXTURE/commands/$$" ;;
   esac
   if [ "${1:-}:${2:-}" = run:check ]; then export FIXTURE_NO_FLOCK=1; fi
 }

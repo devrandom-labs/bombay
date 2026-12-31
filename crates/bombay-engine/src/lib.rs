@@ -48,10 +48,17 @@
 //! }
 //! ```
 
+#![cfg_attr(not(test), deny(clippy::unreachable))]
+
 mod driver;
 mod environment;
 
 #[doc(hidden)]
-pub use driver::{ActionsOf, Completion, Driver, DriverError, DriverRetirement, SettlementFailure};
+pub use driver::{
+    ActionsOf, Completion, Disposition, Driver, DriverError, DriverRetirement, RetiredDriver,
+    SettlementFailure,
+};
 #[doc(hidden)]
-pub use environment::{ActiveEnvironment, Environment};
+pub use environment::{
+    Activated, Activation, ActivationRefused, ActiveEnvironment, Environment, RetirementLoans,
+};

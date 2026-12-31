@@ -2,6 +2,8 @@
 //! and simultaneous host-restart campaign suite (`#486`, `DIST1`).
 
 mod artifact;
+#[cfg(feature = "durable")]
+mod credit_jobs;
 mod durable_evidence;
 #[cfg(feature = "durable")]
 mod durable_ledger;
@@ -10,6 +12,8 @@ mod durable_runner;
 #[cfg(feature = "durable")]
 mod durable_sim;
 mod fault;
+#[cfg(feature = "durable")]
+mod job_cycle;
 mod law;
 mod live_peer;
 mod live_runner;
@@ -176,14 +180,14 @@ enum LiveStep {
     SchemaPush,
     /// C-08: schema versions of the call directly before it, issued with both links open.
     SchemaProbe(SchemaProbe),
-    /// C-05: the host applied this outbox call, which an earlier `Call` committed.
+    /// C-05: the host applied this job call, which an earlier `Call` committed.
     DurableApplied(CallId),
-    /// C-05: the outbox acknowledgement of this applied call crossed back to a caller generation,
-    /// which stored its row as published.
+    /// C-05: the acknowledgement of this applied call crossed back to a caller generation, which
+    /// stored its job as done.
     DurableAcknowledged(CallId),
-    /// C-05: the caller read the settled value of this applied outbox call back.
+    /// C-05: the caller read the settled value of this applied job call back.
     DurableConfirmed(CallId),
-    /// C-05: the host advertised its outbox to every subscribed caller again.
+    /// C-05: the host advertised its queue to every subscribed caller again.
     DiscoveryRepublished,
 }
 

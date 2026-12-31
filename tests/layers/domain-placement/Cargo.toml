@@ -10,9 +10,15 @@ repository.workspace = true
 [lints]
 workspace = true
 
+# The sources shared with `bombay-rs` gate the shard map on this name.
+[features]
+default = ["durable"]
+durable = []
+
 [dependencies]
-bombay-domain-auth = { version = "0.0.0", path = "../domain-auth" }
-bombay-domain-durable = { version = "0.0.0", path = "../domain-durable" }
+blake3 = { workspace = true }
+jumphash = { workspace = true }
+thiserror = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

@@ -18,9 +18,8 @@ use super::super::super::envelope::SignedDiscovery;
 use super::super::super::query_execution::{FanOutCaller, FanOutReadOptions};
 use super::super::{
     CallOutput, InboundCall, Mesh, MeshIdentity, RemoteCallError, RemoteRefusal, RemoteUncertainty,
-    Responder, ResponderFailure, actor_key, node_key,
+    Responder, ResponderFailure,
 };
-use super::network_support::certificates::{Holder, deployment_roots, endpoints};
 use super::{
     BOUND, CALLER, Double, NODE, OTHER, PROTOCOL, await_route_ready, bound_locator,
     counter_operation_policy, counter_permission, deployment, listening, open, protocol,
@@ -36,8 +35,12 @@ use crate::ports::identity::{
     NodeAdvertisementInput, NodeAid, OperationPermission, ProofSubject, ProtectionInput,
     RouteResolution, RuntimeSessionId, TenantId,
 };
+use crate::remote::ConnectionEndpoints;
 use crate::remote::Network;
+use crate::remote_adapter::ExposureReach;
 use crate::remote_adapter::envelope;
+use crate::remote_adapter::keys::{actor_key, node_key};
+use crate::remote_adapter::test_pool::pooled;
 use crate::testing::SimulatedMeshIdentity;
 
 const ALIAS_ONE: &str = "EGVsaWFzLTEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -107,7 +110,7 @@ async fn assert_forged_accepted_isolation(
     node_aid: &NodeAid,
     other_aid: &NodeAid,
 ) {
-    let rogue_route = actor_key(&deployment(), other_aid, PROTOCOL).unwrap();
+    let rogue_route = actor_key(other_aid, PROTOCOL).unwrap();
     let rogue_queryable = rogue
         .session
         .native()
@@ -143,7 +146,7 @@ async fn assert_forged_accepted_isolation(
     });
 
     let isolated = FanOutCaller::new(
-        Arc::clone(caller),
+        pooled(caller),
         vec![node_aid.clone(), other_aid.clone()],
         PROTOCOL,
         NonZeroU64::MIN,
@@ -179,7 +182,7 @@ async fn spawn_redirect_responder(
     alias_aid: &NodeAid,
     node_aid: &NodeAid,
 ) -> tokio::task::JoinHandle<()> {
-    let key = node_key(&deployment(), alias_aid).unwrap();
+    let key = node_key(alias_aid).unwrap();
     let queryable = host
         .session
         .native()
@@ -207,7 +210,7 @@ async fn assert_single_winner_duplicate_redirect(
     expected_failed_peer: Option<&NodeAid>,
 ) {
     let outcome = FanOutCaller::new(
-        Arc::clone(caller),
+        pooled(caller),
         peers,
         PROTOCOL,
         NonZeroU64::MIN,
@@ -264,21 +267,14 @@ async fn fan_out_isolates_single_peer_forged_accepted_and_deduplicates_redirects
     timeout(BOUND, async {
         let host = open(
             NODE,
-            Network::router(
-                endpoints(&Holder::Router, vec!["localhost:0".to_owned()]),
-                None,
-                deployment_roots(),
-            ),
+            Network::router(ConnectionEndpoints::new(vec!["localhost:0".to_owned()])),
             |d| d,
         )
         .await;
         let address = bound_locator(&host).await;
         let rogue = open(
             OTHER,
-            Network::client(
-                endpoints(&Holder::Caller, vec![address.clone()]),
-                deployment_roots(),
-            ),
+            Network::client(ConnectionEndpoints::new(vec![address.clone()])),
             |d| d,
         )
         .await;
@@ -293,10 +289,7 @@ async fn fan_out_isolates_single_peer_forged_accepted_and_deduplicates_redirects
                 SimulatedMeshIdentity::new(
                     CALLER.parse().unwrap(),
                     deployment(),
-                    Network::client(
-                        endpoints(&Holder::Caller, vec![address]),
-                        deployment_roots(),
-                    ),
+                    Network::client(ConnectionEndpoints::new(vec![address])),
                     7,
                 )
                 .allow_redirect(alias_one_aid.clone(), node_aid.clone())
@@ -308,7 +301,11 @@ async fn fan_out_isolates_single_peer_forged_accepted_and_deduplicates_redirects
         );
 
         let exposure = host
-            .expose(PROTOCOL, ConstantValueResponder { value: 77 })
+            .expose(
+                PROTOCOL,
+                ExposureReach::Cluster,
+                ConstantValueResponder { value: 77 },
+            )
             .await
             .unwrap();
         let _host_disc =
@@ -316,7 +313,7 @@ async fn fan_out_isolates_single_peer_forged_accepted_and_deduplicates_redirects
         let _rogue_disc =
             publish_protocols_discovery(&rogue, &[PROTOCOL], ForwardingSupport::Disabled).await;
 
-        let host_route = actor_key(&deployment(), &node_aid, PROTOCOL).unwrap();
+        let host_route = actor_key(&node_aid, PROTOCOL).unwrap();
         await_route_ready(caller.session.native(), host_route.as_str()).await;
 
         assert_forged_accepted_isolation(&caller, &rogue, &node_aid, &other_aid).await;
@@ -392,9 +389,7 @@ impl Responder for ShedResponder {
 }
 
 fn assert_only_the_shed_peer_failed(
-    failures: &[super::super::super::query_execution::PeerReadFailure<
-        <SimulatedMeshIdentity as MeshIdentity>::Error,
-    >],
+    failures: &[super::super::super::query_execution::PeerReadFailure],
     shed_aid: &NodeAid,
 ) {
     for failure in failures {
@@ -431,21 +426,12 @@ async fn fan_out_keeps_every_healthy_reply_and_the_route_of_an_overloaded_peer()
     timeout(BOUND, async {
         let host = open(
             NODE,
-            Network::router(
-                endpoints(&Holder::Router, vec!["localhost:0".to_owned()]),
-                None,
-                deployment_roots(),
-            ),
+            Network::router(ConnectionEndpoints::new(vec!["localhost:0".to_owned()])),
             |d| d,
         )
         .await;
         let address = bound_locator(&host).await;
-        let client = || {
-            Network::client(
-                endpoints(&Holder::Caller, vec![address.clone()]),
-                deployment_roots(),
-            )
-        };
+        let client = || Network::client(ConnectionEndpoints::new(vec![address.clone()]));
         let second = open(OTHER, client(), |d| d).await;
         let shedding = open(ALIAS_ONE, client(), |d| d).await;
         let caller = Arc::new(
@@ -465,11 +451,18 @@ async fn fan_out_keeps_every_healthy_reply_and_the_route_of_an_overloaded_peer()
             value,
             shed: Arc::clone(&shed),
         };
-        let first_exposure = host.expose(PROTOCOL, healthy(77)).await.unwrap();
-        let second_exposure = second.expose(PROTOCOL, healthy(78)).await.unwrap();
+        let first_exposure = host
+            .expose(PROTOCOL, ExposureReach::Cluster, healthy(77))
+            .await
+            .unwrap();
+        let second_exposure = second
+            .expose(PROTOCOL, ExposureReach::Cluster, healthy(78))
+            .await
+            .unwrap();
         let shed_exposure = shedding
             .expose(
                 PROTOCOL,
+                ExposureReach::Cluster,
                 ShedResponder {
                     shed: Arc::clone(&shed),
                 },
@@ -483,12 +476,14 @@ async fn fan_out_keeps_every_healthy_reply_and_the_route_of_an_overloaded_peer()
         let _shed_discovery =
             publish_protocols_discovery(&shedding, &[PROTOCOL], ForwardingSupport::Disabled).await;
         for peer in [&node_aid, &other_aid, &shed_aid] {
-            let route = actor_key(&deployment(), peer, PROTOCOL).unwrap();
+            let route = actor_key(peer, PROTOCOL).unwrap();
             await_route_ready(caller.session.native(), route.as_str()).await;
+            let discovery = node_key(peer).unwrap();
+            await_route_ready(caller.session.native(), discovery.as_str()).await;
         }
         let fan_out = |peers: Vec<NodeAid>| {
             FanOutCaller::new(
-                Arc::clone(&caller),
+                pooled(&caller),
                 peers,
                 PROTOCOL,
                 NonZeroU64::MIN,
@@ -508,7 +503,7 @@ async fn fan_out_keeps_every_healthy_reply_and_the_route_of_an_overloaded_peer()
             .unwrap();
         let mut outputs: Vec<u64> = bounded.replies.iter().map(|reply| reply.output).collect();
         outputs.sort_unstable();
-        assert_eq!(outputs, [77, 78]);
+        assert_eq!(outputs, [77, 78], "{:?}", bounded.failures);
         assert_eq!(bounded.denials.len(), 0);
         assert_only_the_shed_peer_failed(&bounded.failures, &shed_aid);
         assert_route_still_cached(&caller, &shed_aid);

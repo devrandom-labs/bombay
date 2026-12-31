@@ -3,8 +3,8 @@
 use crate::capabilities::interpreters::{NativeHost, Runtime};
 use crate::capabilities::{EstablishNativeChild, NativeChild, PendingChild};
 use behavior::{
-    Behavior, BehaviorSettlements, ChildCreationOutcome, CreationRejection, ItemSettlement, Never,
-    RoutedCreation,
+    Behavior, BehaviorSettlements, BirthProtocol, ChildCreationOutcome, CreationRejection,
+    ItemSettlement, Never, NoBirthProtocols, RoutedCreation,
 };
 use core::any::{Any, TypeId};
 use core::future::Future;
@@ -18,14 +18,12 @@ use behavior::Protocol;
 use crate::address::MailAddr;
 use crate::local::endpoint::ActorSpace;
 
-/// Static proof that a local actor system hosts protocol `P`.
+/// The capability to find the local namespace of protocol `P`.
 ///
-/// The returned namespace shares the host's registrations: resolving or
-/// claiming through any clone observes the same live endpoints.
-#[diagnostic::on_unimplemented(
-    message = "the actor system does not host actor protocol `{P}` locally",
-    label = "missing local actor protocol"
-)]
+/// It does not prove that any actor of `P` was declared: an application host
+/// allocates the namespace of a protocol when it is first asked for it. The
+/// returned namespace shares the host's registrations: resolving or claiming
+/// through any clone observes the same live endpoints.
 pub trait Hosts<P>
 where
     P: Protocol,
@@ -59,6 +57,8 @@ where
 ///
 /// One namespace exists per protocol type, so every actor of a protocol,
 /// registered or created as a child, resolves through the same registrations.
+/// An actor asks once, when it is constructed, and keeps what it found
+/// ([`ResolveSpaces`]); no send takes this lock.
 #[derive(Default)]
 pub(crate) struct AppSpaces {
     spaces: RwLock<HashMap<TypeId, Box<dyn Any + Send + Sync>>>,
@@ -81,6 +81,98 @@ impl AppSpaces {
                 .or_insert_with(|| Box::new(ActorSpace::<P>::new()))
                 .as_ref(),
         )
+    }
+}
+
+#[cfg(test)]
+impl AppSpaces {
+    /// Keeps every lookup in this registry waiting while the returned guard lives.
+    pub(crate) fn write_lock_for_test(&self) -> impl Drop + '_ {
+        self.spaces.write()
+    }
+}
+
+/// A behavior's logical targets, and the storage for the space of each.
+pub(crate) trait TargetProtocols {
+    /// One namespace per protocol of the list, in list order.
+    type Spaces: FindSpace;
+}
+
+/// Finds the spaces of a target list in a registry, once per actor.
+pub(crate) trait ResolveSpaces<Registry>: TargetProtocols {
+    fn resolve(registry: &Registry) -> Self::Spaces;
+}
+
+/// Finds one protocol's namespace among those an actor already resolved.
+pub(crate) trait FindSpace {
+    fn find<P>(&self) -> Option<&ActorSpace<P>>
+    where
+        P: Protocol + 'static;
+}
+
+/// The resolved namespace of one target, ahead of the later ones.
+pub(crate) struct TargetSpace<P, Later>
+where
+    P: Protocol,
+    P::Addr: Hash,
+{
+    space: ActorSpace<P>,
+    later: Later,
+}
+
+impl TargetProtocols for NoBirthProtocols {
+    type Spaces = ();
+}
+
+impl<P, Tail> TargetProtocols for BirthProtocol<P, Tail>
+where
+    P: Protocol + 'static,
+    P::Addr: Hash,
+    Tail: TargetProtocols,
+{
+    type Spaces = TargetSpace<P, Tail::Spaces>;
+}
+
+impl<Registry> ResolveSpaces<Registry> for NoBirthProtocols {
+    fn resolve(_: &Registry) -> Self::Spaces {}
+}
+
+impl<P, Tail, Registry> ResolveSpaces<Registry> for BirthProtocol<P, Tail>
+where
+    P: Protocol + 'static,
+    P::Addr: Hash,
+    Tail: ResolveSpaces<Registry>,
+    Registry: Hosts<P>,
+{
+    fn resolve(registry: &Registry) -> Self::Spaces {
+        TargetSpace {
+            space: registry.space(),
+            later: Tail::resolve(registry),
+        }
+    }
+}
+
+impl FindSpace for () {
+    fn find<P>(&self) -> Option<&ActorSpace<P>>
+    where
+        P: Protocol + 'static,
+    {
+        None
+    }
+}
+
+impl<Target, Later> FindSpace for TargetSpace<Target, Later>
+where
+    Target: Protocol + 'static,
+    Target::Addr: Hash,
+    Later: FindSpace,
+{
+    fn find<P>(&self) -> Option<&ActorSpace<P>>
+    where
+        P: Protocol + 'static,
+    {
+        let space: &dyn Any = &self.space;
+        space.downcast_ref().or_else(|| self.later.find())
     }
 }
 
@@ -140,122 +232,5 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use behavior::User;
-    use communication::{Config, mailbox_channel};
-    use std::sync::Barrier;
-    use std::thread;
-
-    use crate::address::MailAddr;
-    use crate::local::endpoint::ActorRef;
-    use crate::local::ingress::Admission;
-    use crate::observe;
-
-    struct RootProtocol;
-
-    impl Protocol for RootProtocol {
-        type Addr = MailAddr;
-        type Msg = ();
-    }
-
-    #[test]
-    fn shared_host_retains_the_owned_registration_scope() {
-        let owned_space = Arc::new(ActorSpace::<RootProtocol>::new());
-        let shared_space = Arc::clone(&owned_space);
-        let owned_scope = owned_space.registration_scope_id();
-
-        assert_eq!(
-            Hosts::<RootProtocol>::space(&owned_space).registration_scope_id(),
-            owned_scope
-        );
-        assert_eq!(
-            Hosts::<RootProtocol>::space(&shared_space).registration_scope_id(),
-            owned_scope
-        );
-    }
-
-    #[test]
-    fn hosted_space_retains_the_owned_registration_scope() {
-        let owned_space = ActorSpace::<RootProtocol>::new();
-        let owned_scope = owned_space.registration_scope_id();
-        let hosted_space = owned_space;
-
-        assert_eq!(
-            Hosts::<RootProtocol>::space(&hosted_space).registration_scope_id(),
-            owned_scope
-        );
-    }
-
-    #[test]
-    fn logical_host_resolves_an_exact_claimed_endpoint() {
-        let address = MailAddr(41);
-        let (control, mailbox_owner, mailbox, receiver) =
-            mailbox_channel::<User<MailAddr, ()>, User<MailAddr, ()>>(Config::new(1));
-        let admission = Arc::new(Admission::new(mailbox_owner));
-        let (publisher, observation) = observe::pair();
-        let actor = ActorRef::<RootProtocol>::external(
-            address,
-            mailbox,
-            Arc::downgrade(&admission),
-            observation,
-        );
-        let owned_space = ActorSpace::<RootProtocol>::new();
-        let claim = owned_space
-            .try_claim(address, actor)
-            .expect("the address is vacant");
-        let hosted_space = owned_space;
-
-        let resolved = hosted_space
-            .space()
-            .resolve(&address)
-            .map(|actor| actor.as_ref().clone())
-            .expect("the live claim is resolvable");
-        assert_eq!(resolved.address(), address);
-        assert!(hosted_space.space().resolve(&MailAddr(42)).is_none());
-        drop((claim, control, publisher, admission, receiver));
-    }
-
-    struct OtherProtocol;
-
-    impl Protocol for OtherProtocol {
-        type Addr = MailAddr;
-        type Msg = u8;
-    }
-
-    #[test]
-    fn application_spaces_allocate_one_shared_namespace_per_protocol() {
-        let spaces = AppSpaces::default();
-        let first = spaces.of::<RootProtocol>().registration_scope_id();
-
-        assert_eq!(spaces.of::<RootProtocol>().registration_scope_id(), first);
-        assert_eq!(
-            Hosts::<RootProtocol>::space(&spaces).registration_scope_id(),
-            first
-        );
-        assert_ne!(spaces.of::<OtherProtocol>().registration_scope_id(), first);
-    }
-
-    #[test]
-    fn concurrent_first_use_allocates_exactly_one_namespace() {
-        const THREADS: usize = 8;
-        let spaces = Arc::new(AppSpaces::default());
-        let start = Arc::new(Barrier::new(THREADS));
-        let scopes = (0..THREADS)
-            .map(|_| {
-                let spaces = Arc::clone(&spaces);
-                let start = Arc::clone(&start);
-                thread::spawn(move || {
-                    start.wait();
-                    spaces.of::<RootProtocol>().registration_scope_id()
-                })
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|racer| racer.join().expect("the racing lookup returns its scope"))
-            .collect::<Vec<_>>();
-
-        let settled = spaces.of::<RootProtocol>().registration_scope_id();
-        assert_eq!(scopes, vec![settled; THREADS]);
-    }
-}
+#[path = "../tests/topology_whitebox/mod.rs"]
+mod tests;

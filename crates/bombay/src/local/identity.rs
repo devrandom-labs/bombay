@@ -1,4 +1,4 @@
-//! Local identity receipt minting and authorization engine (`ports::identity::Identity`).
+//! Local identity receipt minting and authorization engine (`bombay::identity::Identity`).
 //!
 //! Runtime execution logic lives here in Layer 2b so `src/ports/identity.rs`
 //! remains a thin contract module holding only traits and domain value types.
@@ -215,11 +215,12 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
             _ => return Err(AuthorizationRefusal::Purpose),
         };
         let guard = self.current_host(request)?;
-        check_freshness(evidence, &guard)?;
+        check_freshness(evidence, guard.as_ref())?;
+        let authority = guard.as_ref();
         authorize_delegation(
             request,
-            &guard,
-            delegation.or(guard.local_delegation.as_ref()),
+            authority,
+            delegation.or(authority.local_delegation.as_ref()),
         )?;
         Ok(guard)
     }
@@ -239,7 +240,8 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
             return Err(AuthorizationRefusal::Assurance);
         }
         let guard = self.current_host(expected)?;
-        authorize_delegation(expected, &guard, guard.local_delegation.as_ref())?;
+        let authority = guard.as_ref();
+        authorize_delegation(expected, authority, authority.local_delegation.as_ref())?;
         Ok(guard)
     }
 
@@ -260,7 +262,7 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         self.provider.authorize_topic_subscribe(subscriber, topic)
     }
 
-    #[cfg(feature = "conformance")]
+    #[cfg(test)]
     pub(crate) fn authorize_denial_publication<'a>(
         &'a self,
         evidence: &VerifiedEvidence,
@@ -269,7 +271,7 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         self.authorize_host(evidence, ProofSubject::Request(expected))
     }
 
-    #[cfg(feature = "conformance")]
+    #[cfg(test)]
     pub(crate) fn authorize_received_denial<'a>(
         &'a self,
         evidence: &VerifiedEvidence,
@@ -278,7 +280,7 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
         self.authorize_host(evidence, ProofSubject::Denial(expected))
     }
 
-    #[cfg(feature = "conformance")]
+    #[cfg(test)]
     fn authorize_host<'a>(
         &'a self,
         evidence: &VerifiedEvidence,
@@ -289,7 +291,7 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
             return Err(AuthorizationRefusal::Purpose);
         };
         let guard = self.current_host(request)?;
-        check_freshness(evidence, &guard)?;
+        check_freshness(evidence, guard.as_ref())?;
         Ok(guard)
     }
 
@@ -323,13 +325,14 @@ impl<Provider: IdentityPort, Policy: AuthorizationPolicy> Identity<Provider, Pol
     ) -> Result<Policy::Guard<'_>, AuthorizationRefusal<Policy::Error>> {
         check_forwarding(request)?;
         let guard = self.policy.current(request)?;
-        let controller = guard
+        let authority = guard.as_ref();
+        let controller = authority
             .issuers
             .get(&request.scope.actor.controller)
             .ok_or(AuthorizationRefusal::Hosting)?;
-        guard
+        authority
             .hosting
-            .authorize(request, controller, guard.now)
+            .authorize(request, controller, authority.now)
             .map_err(widen_refusal)?;
         Ok(guard)
     }
@@ -410,3 +413,11 @@ pub(crate) fn widen_refusal<Cause>(
         AuthorizationRefusal::Forwarding(cause) => AuthorizationRefusal::Forwarding(cause),
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/local_whitebox/identity_conformance/mod.rs"]
+mod identity_conformance;
+
+#[cfg(test)]
+#[path = "../../tests/local_whitebox/identity_receipts.rs"]
+mod identity_receipts;

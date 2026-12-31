@@ -19,7 +19,7 @@ use behavior::{
     SettlementStatus, SourceCustody, SourceProgress, Step, User, UserEvent,
 };
 use behavior_actors::{OneShot, StopOnShutdown};
-use communication::{Config, mailbox_channel};
+use communication::{Config, Mailbox, mailbox_channel};
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
@@ -152,7 +152,7 @@ where
     let mut sequence = CreationSequence::new();
     let id = sequence.issue().expect("one original child correlation");
     runtime.block_on(async {
-        let (control, owner, mailbox, mut consumer) =
+        let Mailbox { control, owner, actor_ref: mailbox, mut consumer } =
             mailbox_channel::<C::Event, User<MailAddr, Never>>(Config::new(1));
         let (terminal_sender, terminal_receiver) = oneshot::channel();
         let mut parent_capabilities = ParentCapabilities::<C>::new_with_bindings(
@@ -192,7 +192,7 @@ mailbox_capacity: MailboxCapacity::default(),
             .next_deadline()
             .expect("one actual timer initialization request was interpreted");
 
-        let (child_control, child_owner, child_mailbox, child_consumer) = mailbox_channel::<
+        let Mailbox { control: child_control, owner: child_owner, actor_ref: child_mailbox, consumer: child_consumer } = mailbox_channel::<
             <ReportingChild as Behavior>::Event,
             User<MailAddr, Never>,
         >(Config::new(1));

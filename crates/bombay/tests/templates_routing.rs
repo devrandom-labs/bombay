@@ -16,18 +16,21 @@ use bombay::routing::{
     CorrelationState, Correlator, CorrelatorError, CorrelatorMessage, Deduplicator,
     DeduplicatorMessage, DeduplicatorOutcome, OrderGate, OrderGateMessage, OrderGateOutcome,
     OverflowPolicy, PriorityQueue, PriorityQueueMessage, PriorityQueueOutcome,
-    PriorityQueueRejection, RateLimitRejection, RateLimiter, RateLimiterMessage,
-    RateLimiterOutcome, RoundRobin, Router, RouterMessage, Sequence, Sequencer, SequencerMessage,
-    SequencerOutcome, TokenCount,
+    PriorityQueueRejection, RateLimiter, RateLimiterMessage, RateLimiterOutcome, RatePolicy,
+    RoundRobin, Router, RouterMessage, Sequence, Sequencer, SequencerMessage, SequencerOutcome,
 };
 use bombay::{ActorFailureAssessment, RetirementAssessment};
-use core::num::{NonZeroU32, NonZeroU64};
+use core::num::NonZeroU32;
 use core::time::Duration;
+use std::time::Instant;
 use templates::{Inbox, Route, admit, assert_drained, assert_pending, exchange, reply};
 
 async fn started() -> RunningApp {
-    App::new()
-        .start()
+    let app = App::begin()
+        .open()
+        .await
+        .expect("an application without registrations starts");
+    app.ready()
         .await
         .expect("an application without registrations starts")
 }
@@ -508,13 +511,13 @@ async fn priority_queue_refuses_overflow_and_preserves_fifo_for_equal_priorities
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn rate_limiter_refuses_an_empty_bucket_and_admits_again_after_refill() {
+async fn rate_limiter_refuses_a_spent_burst_and_admits_again_after_its_interval() {
     type Outcome = RateLimiterOutcome<&'static str>;
-    let capacity = TokenCount::new(NonZeroU64::new(2).expect("nonzero capacity"));
+    const INTERVAL: Duration = Duration::from_secs(10);
+    let burst = NonZeroU32::new(2).expect("nonzero burst");
+    let policy = RatePolicy::new(burst, INTERVAL).expect("a representable rate");
     let root =
-        RateLimiter::<MailAddr, _, Route<&str>, Route<Outcome>>::new(capacity, capacity.get())
-            .expect("initial tokens fit")
-            .stop_on_shutdown();
+        RateLimiter::<MailAddr, u8, _, Route<&str>, Route<Outcome>>::new(policy).stop_on_shutdown();
     let mut app = started().await;
     let root = app.launch(root).await.expect("the template starts");
     within(async move {
@@ -525,38 +528,39 @@ async fn rate_limiter_refuses_an_empty_bucket_and_admits_again_after_refill() {
             .expect("rate limit destination");
         let route = caller.recipient();
         let to = destination.recipient();
-        let acquire = |value| RateLimiterMessage::Acquire {
-            cost: capacity,
+        // The caller stamps each request. The limiter owns the rate, not a clock.
+        let start = Instant::now();
+        let replenished = start
+            .checked_add(INTERVAL)
+            .expect("a representable instant");
+        let acquire = |partition, at, value| RateLimiterMessage::Acquire {
+            partition,
+            at,
             value,
             to: to.clone(),
             reply_to: route.clone(),
         };
-        let first = exchange(&mut caller, &target, acquire("first")).await;
-        assert_eq!(first, RateLimiterOutcome::Admitted { remaining: 0 });
-        let received = reply(&mut destination).await;
-        assert_eq!(received, "first");
-        let empty = exchange(&mut caller, &target, acquire("next")).await;
+        for value in ["first", "second"] {
+            let admitted = exchange(&mut caller, &target, acquire(7, start, value)).await;
+            assert_eq!(admitted, RateLimiterOutcome::Admitted);
+            assert_eq!(reply(&mut destination).await, value);
+        }
+        let spent = exchange(&mut caller, &target, acquire(7, start, "next")).await;
         assert_eq!(
-            empty,
-            RateLimiterOutcome::Rejected {
-                cost: capacity,
+            spent,
+            RateLimiterOutcome::Throttled {
                 value: "next",
-                reason: RateLimitRejection::InsufficientTokens,
+                retry_after: INTERVAL,
             }
         );
         assert_pending(&mut destination).await;
+        let other = exchange(&mut caller, &target, acquire(8, start, "other")).await;
+        assert_eq!(other, RateLimiterOutcome::Admitted);
+        assert_eq!(reply(&mut destination).await, "other");
 
-        // The caller supplies the refill observation. The limiter owns the bucket, not its clock.
-        admit(
-            &caller,
-            &target,
-            RateLimiterMessage::Refill { tokens: capacity },
-        )
-        .await;
-        let replenished = exchange(&mut caller, &target, acquire("next")).await;
-        assert_eq!(replenished, RateLimiterOutcome::Admitted { remaining: 0 });
-        let received = reply(&mut destination).await;
-        assert_eq!(received, "next");
+        let again = exchange(&mut caller, &target, acquire(7, replenished, "next")).await;
+        assert_eq!(again, RateLimiterOutcome::Admitted);
+        assert_eq!(reply(&mut destination).await, "next");
         retired_template(app, &root).await;
         assert_drained(&mut caller).await;
         assert_drained(&mut destination).await;

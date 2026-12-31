@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/devrandom-labs/bombay/compare/bombay-macros-v0.10.0...bombay-macros-v0.11.0) - 2026-12-30
+
+### Added
+
+- feat!(macros): direct `ActorRef<A>` generated client surface (zero `Deref` polymorphism), erased `RemoteRef<A>` / `RemoteFanOutRef<A>`, `#[bombay(priority = "high")]`, and `#[bombay::main]` / `#[bombay::test]` phased `OpenApp` / `RunningApp` alignment ([#1071](https://github.com/devrandom-labs/bombay/pull/1071))
+
 ## [0.10.0](https://github.com/devrandom-labs/bombay/compare/bombay-macros-v0.9.0...bombay-macros-v0.10.0) - 2026-12-26
 
 ### Added

@@ -11,4 +11,3 @@ workspace = true
 [dependencies]
 bombay-rs = { path = "../../crates/bombay", features = ["axum"] }
 serde.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }

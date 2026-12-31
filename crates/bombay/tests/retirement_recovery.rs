@@ -53,7 +53,8 @@ fn counter_retirement(
 
 #[tokio::test]
 async fn overflow_fails_the_counter_and_its_joined_report_keeps_the_failure() {
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app
         .launch(Counter { value: u64::MAX }.stop_on_shutdown())
         .await
@@ -79,7 +80,8 @@ async fn overflow_fails_the_counter_and_its_joined_report_keeps_the_failure() {
 
 #[tokio::test]
 async fn actual_shutdown_stops_the_wrapped_counter_without_failures() {
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app
         .launch(Counter { value: 37 }.stop_on_shutdown())
         .await

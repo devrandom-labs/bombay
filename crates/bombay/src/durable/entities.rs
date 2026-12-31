@@ -8,12 +8,13 @@ use crate::entity::{EntityId, EntityRetirementError, Passivation, RetirementMode
 use super::Hosted;
 use super::aggregate::{EntityRef, ReadOnly, ReadWrite};
 use super::family_port::FamilyHandle;
+use super::namespace::StreamAddressing;
 
 /// Cloneable typed authority over the Entity family of hosted aggregate `A` (`B1`).
 ///
-/// Mirrors [`KeyedPoolRef`](crate::KeyedPoolRef) for durable aggregates: pass an
-/// `Entities<A>` handle into sibling actors via [`App::actor_with`](crate::App::actor_with)
-/// or obtain one after startup via [`RunningApp::entities`](crate::RunningApp::entities).
+/// Mirrors [`KeyedPoolRef`](crate::KeyedPoolRef) for durable aggregates: obtain an
+/// `Entities<A>` from [`OpenApp::entity`](crate::OpenApp::entity) and hand clones of it to
+/// the actors that start later.
 ///
 /// Every [`Self::get`] lookup projects a typed [`EntityRef`] whose commands
 /// serialize per entity ID and execute concurrently across distinct IDs.
@@ -23,9 +24,8 @@ use super::family_port::FamilyHandle;
 /// authority; nothing gives it back.
 ///
 /// The handle names only the aggregate: its store backend, event codec, writer
-/// authority and snapshot policy stay inside the application, so actors, library
-/// crates and [`AppSubsystem`](crate::AppSubsystem)s can hold an `Entities<A>`
-/// without naming any of them.
+/// authority and snapshot policy stay inside the application, so actors and library
+/// crates can hold an `Entities<A>` without naming any of them.
 pub struct Entities<A: Hosted, Access = ReadWrite> {
     family: FamilyHandle<A>,
     access: PhantomData<fn() -> Access>,
@@ -46,6 +46,11 @@ impl<A: Hosted, Access> Entities<A, Access> {
     #[must_use]
     pub fn get(&self, id: impl Into<A::Id>) -> EntityRef<A, Access> {
         EntityRef::new(self.family.clone(), EntityId::new(id.into()))
+    }
+
+    /// How this family maps an Entity ID onto its native stream.
+    pub(crate) fn addressing(&self) -> &StreamAddressing {
+        self.family.dispatch().addressing()
     }
 
     /// This family without command or lifecycle authority.

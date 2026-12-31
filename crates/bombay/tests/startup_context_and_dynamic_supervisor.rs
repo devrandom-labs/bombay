@@ -1,5 +1,5 @@
-//! Integration & defect-inversion tests for Wave 1A (`B1` `Entities<A>` +
-//! `App::actor_with` / `StartupContext` and `B10` `DynamicSupervisorRef` + `EndpointRef`).
+//! Integration & defect-inversion tests for Wave 1A (`B1` `Entities<A>` and handles passed
+//! between registrations, and `B10` `DynamicSupervisorRef` + `EndpointRef`).
 #![cfg(feature = "durable")]
 
 mod application_support;
@@ -145,29 +145,47 @@ struct CoordinatorHandles {
 }
 
 #[tokio::test]
-async fn startup_context_wires_entities_pools_dynamic_supervisor_and_flat_endpoint() {
-    let app = App::new()
+#[allow(
+    clippy::too_many_lines,
+    reason = "keep the complete test scenario and its assertions together"
+)]
+async fn registrations_wire_entities_pools_dynamic_supervisor_and_flat_endpoint() {
+    let mut app = App::begin()
         .store(InMemoryStore::new())
-        .actor(Ledger)
-        .actor(MultiplierWorker::default().workers(2))
-        .actor(QuotaShard::default().keyed_workers::<String>(2))
-        .actor((WrappedRawActor { bonus: 7 }).stop_on_shutdown())
-        .dynamic_supervisor::<DynamicStep, String>(DynamicSupervisorPolicy::standard())
-        .actor_with(|ctx| Coordinator {
-            ledgers: ctx.entities::<Ledger, _>(),
-            workers: ctx.actor::<MultiplierWorker, _>(),
-            quotas: ctx.keyed_pool::<QuotaShard, String, _>(),
-            supervisor: ctx.dynamic_supervisor::<DynamicStep, String, _>(),
-            raw_endpoint: ctx
-                .endpoint::<StopOnShutdown<WrappedRawActor>, _>()
-                .expect("single wrapped raw actor exposes flat EndpointRef"),
-            stop: ctx.stop_handle(),
-        })
-        .start()
+        .open()
         .await
         .expect("app starts cleanly");
+    let ledgers = app.entity(Ledger).await.expect("app starts cleanly");
+    let multiplier_worker = app
+        .actor(MultiplierWorker::default().workers(2))
+        .await
+        .expect("app starts cleanly");
+    let quota_shard = app
+        .actor(QuotaShard::default().keyed_workers::<String>(2))
+        .await
+        .expect("app starts cleanly");
+    let raw = app
+        .actor((WrappedRawActor { bonus: 7 }).stop_on_shutdown())
+        .await
+        .expect("app starts cleanly");
+    let supervisor = app
+        .dynamic_supervisor::<DynamicStep, String>(DynamicSupervisorPolicy::standard())
+        .await
+        .expect("app starts cleanly");
+    let coordinator = app
+        .actor(Coordinator {
+            ledgers: ledgers.clone(),
+            workers: multiplier_worker.clone(),
+            quotas: quota_shard.clone(),
+            supervisor,
+            raw_endpoint: calls::endpoint(&raw)
+                .expect("single wrapped raw actor exposes flat EndpointRef"),
+            stop: app.stop_handle(),
+        })
+        .await
+        .expect("app starts cleanly");
+    let app = app.ready().await.expect("app starts cleanly");
 
-    let coordinator: ActorRef<Coordinator> = app.actor();
     assert_eq!(within(coordinator.ready()).await.expect("ready"), 1);
     let handles = within(coordinator.handles()).await.expect("handles");
 
@@ -239,7 +257,7 @@ async fn startup_context_wires_entities_pools_dynamic_supervisor_and_flat_endpoi
         .await
         .expect("entity retires cleanly");
     assert_eq!(
-        within(app.entities::<Ledger, _>().get("acct-1").state())
+        within(ledgers.get("acct-1").state())
             .await
             .expect("rehydrated state"),
         LedgerTotal(40)
@@ -259,7 +277,7 @@ struct FailingInitActor;
 #[bombay::actor(error = &'static str)]
 impl FailingInitActor {
     fn init(&mut self) -> BehaviorActed<Self> {
-        Err("simulated D-INIT-1 failure after actor_with wiring")
+        Err("simulated D-INIT-1 failure after its handles were wired")
     }
 
     fn receive(&mut self, _msg: u8) -> BehaviorActed<Self> {
@@ -268,17 +286,26 @@ impl FailingInitActor {
 }
 
 #[tokio::test]
-async fn defect_inversion_actor_with_activation_failure_rolls_back_earlier_registrations() {
-    let outcome = App::new()
+async fn defect_inversion_activation_failure_rolls_back_earlier_registrations() {
+    let mut app = App::begin()
         .store(InMemoryStore::new())
-        .actor(Ledger)
+        .open()
+        .await
+        .expect("the application opens");
+    let ledgers = app
+        .entity(Ledger)
+        .await
+        .expect("the earlier registrations start");
+    let multiplier_worker = app
         .actor(MultiplierWorker::default().workers(2))
-        .actor_with(|ctx| {
-            let _entities = ctx.entities::<Ledger, _>();
-            let _workers = ctx.actor::<MultiplierWorker, _>();
+        .await
+        .expect("the earlier registrations start");
+    let outcome = app
+        .actor({
+            let _entities = ledgers.clone();
+            let _workers = multiplier_worker.clone();
             FailingInitActor.stop_on_shutdown()
         })
-        .start()
         .await;
 
     let Err(StartupError::Actor { started, .. }) = outcome else {
@@ -319,43 +346,50 @@ impl<const N: usize> Stage<N> {
     }
 }
 
-/// Regression proof that chaining 28 `.actor_with(|ctx| ...)` stages compiles
-/// without exponential `O(2^N)` closure-type nesting (`2^28 = 268,435,456`
-/// nested closure nodes previously hung `rustc`).
+/// Regression proof that 28 registrations, each holding the handles of earlier ones, compile
+/// without exponential `O(2^N)` type nesting (`2^28 = 268,435,456` nested closure nodes
+/// previously hung `rustc`).
 #[bombay::test]
-async fn twenty_eight_chained_actor_with_stages_compile_linearly_and_resolve_handles() {
+async fn twenty_eight_chained_stages_compile_linearly_and_resolve_handles() {
     macro_rules! chain_stages {
-        ($app:expr; 0 => 1, $($prev:literal => $curr:literal),+ $(,)?) => {{
-            let app = $app.actor_with(|ctx| Stage::<1> {
-                root: ctx.actor::<RootStage, _>(),
-                previous_sum: 0,
-            });
+        ($app:expr, $root:expr; 0 => 1, $($prev:literal => $curr:literal),+ $(,)?) => {{
+            let stage = $app
+                .actor(Stage::<1> {
+                    root: $root.clone(),
+                    previous_sum: 0,
+                })
+                .await
+                .expect("28-stage application starts");
             $(
-                let app = app.actor_with(|ctx| {
-                    let root = ctx.actor::<RootStage, _>();
-                    let _prev = ctx.actor::<Stage<$prev>, _>();
-                    Stage::<$curr> {
-                        root,
+                let _previous: ActorRef<Stage<$prev>> = stage;
+                let stage = $app
+                    .actor(Stage::<$curr> {
+                        root: $root.clone(),
                         previous_sum: $prev,
-                    }
-                });
+                    })
+                    .await
+                    .expect("28-stage application starts");
             )+
-            app
+            stage
         }};
     }
 
-    let app = App::new().actor(RootStage);
-    let app = chain_stages!(
-        app;
+    let mut app = App::begin()
+        .open()
+        .await
+        .expect("28-stage application starts");
+    let root = app
+        .actor(RootStage)
+        .await
+        .expect("28-stage application starts");
+    let final_stage: ActorRef<Stage<28>> = chain_stages!(
+        app, root;
         0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 5, 5 => 6, 6 => 7,
         7 => 8, 8 => 9, 9 => 10, 10 => 11, 11 => 12, 12 => 13, 13 => 14,
         14 => 15, 15 => 16, 16 => 17, 17 => 18, 18 => 19, 19 => 20, 20 => 21,
         21 => 22, 22 => 23, 23 => 24, 24 => 25, 25 => 26, 26 => 27, 27 => 28,
     );
-    let running = Box::pin(app.start())
-        .await
-        .expect("28-stage application starts");
-    let final_stage = running.actor::<Stage<28>, _>();
+    let running = app.ready().await.expect("28-stage application starts");
     let total = final_stage.total().await.expect("stage 28 answers");
     assert_eq!(total, 1 + 27 + 28);
     running

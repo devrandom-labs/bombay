@@ -4,39 +4,42 @@
 //! subscriber's cryptographically verified [`CallerSession`] before granting
 //! topic subscription admission or returning buffered replay frames. Runs
 //! directly inside the publisher's existing monitor loop (zero extra
-//! `tokio::spawn`, zero extra locks).
+//! `tokio::spawn`), and reads the replay history its publications store into.
 
 use core::fmt::Write as _;
 use core::time::Duration;
-use std::collections::VecDeque;
 use std::sync::{Arc, PoisonError};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::time::timeout_at;
+use tokio::time::{Instant, timeout_at};
 use zenoh::qos::CongestionControl;
 use zenoh::query::{ConsolidationMode, Query, QueryTarget};
 
 use super::super::envelope::{self, InboundPayload};
 use super::super::ingress::Charged;
 use super::super::key::{self, QueryKey};
+use super::super::keys::node_key;
 use super::super::mesh::{
     Admission, Mesh, MeshIdentity, RemoteCallError, RemoteRefusal, RemoteUncertainty,
-    VerifiedReplyKind, node_key,
+    VerifiedReplyKind,
 };
 use super::super::{discovery, json};
 use super::bounded_deadline;
+use super::publisher::TopicPublisherInner;
+use super::publisher::replay::ReplayTruncated;
 use crate::domain::wire::topic::{TopicCodecError, WireTopicPublication};
 use crate::ports::identity::{
-    ActorHost, ActorName, DeploymentId, EvidenceClaims, NodeAid, Operation, OperationName,
+    ActorHost, ActorName, EvidenceClaims, IdentityNameError, NodeAid, Operation, OperationName,
     OperationPermission, PrincipalAid, ProofSubject, ProtectionInput, ProtocolName, RequestBinding,
-    RequestScope, RuntimeSessionId,
+    RequestScope, RuntimeSessionId, ScopedActorId,
 };
 use crate::ports::topic::{TopicName, TopicPublicationBinding};
+use crate::shared_error::SharedError;
 
 const TOPIC_ADMISSION_OPERATION: &str = "subscribe";
-const TOPIC_ADMISSION_PREFIX: &str = "bombay/v1";
+const TOPIC_ADMISSION_PREFIX: &str = "bombay/v1/mesh/node";
 
 /// One buffered publication returned by a publisher-boundary topic replay query (`B6`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -65,6 +68,9 @@ impl TopicReplayedFrame {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TopicReplayCompleteness {
     /// Every buffered frame strictly after `after_sequence` is included in `replayed`.
+    ///
+    /// Publications still on their way out, and those after them, are not
+    /// buffered yet: a later query finds them.
     Complete,
     /// Additional buffered frames remain; issue another query with
     /// `after_sequence = Some(resume_after_sequence)` to fetch the next page.
@@ -73,12 +79,77 @@ pub enum TopicReplayCompleteness {
         resume_after_sequence: u64,
     },
     /// The next buffered frame breaks a wire limit even in a reply of its own, so `replayed`
-    /// is empty and nothing was skipped. A caller that accepts losing this frame
-    /// resumes with `after_sequence = Some(sequence)`.
+    /// holds at most the frames up to `sequence` of other publishers, and nothing was
+    /// skipped. A caller that accepts losing this frame resumes with
+    /// `after_sequence = Some(sequence)`.
     OversizedFrame {
         /// Sequence number of the frame that cannot be replayed.
         sequence: u64,
     },
+    /// Frames after `after_sequence` were published and are no longer
+    /// buffered, so `replayed` holds at most the frames below `floor` of other
+    /// publishers. A caller that accepts losing them resumes with
+    /// `after_sequence = Some(floor - 1)`.
+    Truncated {
+        /// Every frame below this sequence has left the publisher's buffer.
+        floor: u64,
+    },
+}
+
+impl TopicReplayCompleteness {
+    /// The sequence a caller resumes after to fetch what this reply left out.
+    const fn resume_after(self) -> Option<u64> {
+        match self {
+            Self::Complete => None,
+            Self::Page {
+                resume_after_sequence: sequence,
+            }
+            | Self::OversizedFrame { sequence } => Some(sequence),
+            Self::Truncated { floor } => floor.checked_sub(1),
+        }
+    }
+}
+
+/// A publisher named on the wire, whose node the reply or request already states.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct WirePublisherActor {
+    controller: Box<str>,
+    name: Box<str>,
+}
+
+/// Why a publisher named on the wire was refused.
+#[derive(Debug, thiserror::Error)]
+enum PublisherActorError {
+    #[error("the controller of a topic publisher is no identifier")]
+    Controller(#[source] <PrincipalAid as TryFrom<&'static str>>::Error),
+    #[error("the name of a topic publisher is no actor name: {0:?}")]
+    Name(IdentityNameError),
+}
+
+/// One actor that publishes on the topic of an admission request or reply.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "WirePublisherActor", into = "WirePublisherActor")]
+struct PublisherActor(ScopedActorId);
+
+impl TryFrom<WirePublisherActor> for PublisherActor {
+    type Error = PublisherActorError;
+
+    fn try_from(wire: WirePublisherActor) -> Result<Self, Self::Error> {
+        Ok(Self(ScopedActorId {
+            controller: PrincipalAid::try_from(&*wire.controller)
+                .map_err(PublisherActorError::Controller)?,
+            name: ActorName::try_from(wire.name).map_err(PublisherActorError::Name)?,
+        }))
+    }
+}
+
+impl From<PublisherActor> for WirePublisherActor {
+    fn from(PublisherActor(actor): PublisherActor) -> Self {
+        Self {
+            controller: actor.controller.to_qb64().into(),
+            name: actor.name.as_str().into(),
+        }
+    }
 }
 
 /// The publishing session whose buffered frames a topic admission reply
@@ -91,6 +162,10 @@ pub enum TopicReplayCompleteness {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TopicPublisherMeta {
     session: WireTopicPublication,
+    /// The other actors of the node that keep a replay history of the topic, each of which
+    /// is asked separately.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    siblings: Vec<PublisherActor>,
 }
 
 impl TopicPublisherMeta {
@@ -99,6 +174,21 @@ impl TopicPublisherMeta {
     pub(super) fn of(publication: &TopicPublicationBinding) -> Self {
         Self {
             session: WireTopicPublication::from(publication),
+            siblings: Vec::new(),
+        }
+    }
+
+    /// Name the `publishers` besides this one.
+    fn beside(self, publishers: &[Arc<TopicPublisherInner>], own: &ScopedActorId) -> Self {
+        Self {
+            siblings: publishers
+                .iter()
+                .map(|publisher| publisher.actor())
+                .filter(|actor| *actor != own)
+                .cloned()
+                .map(PublisherActor)
+                .collect(),
+            ..self
         }
     }
 
@@ -151,7 +241,8 @@ pub struct TopicSubscriptionAdmission {
     /// Whether `replayed` exhausts the publisher's current buffer or requires pagination.
     pub completeness: TopicReplayCompleteness,
     /// The session that published `replayed`; `None` from a publisher that
-    /// predates this field.
+    /// predates this field, and when several actors of the node publish on the topic.
+    /// Each of those counts its own sequences, so `replayed` may then repeat one.
     #[serde(default)]
     pub publisher: Option<TopicPublisherMeta>,
 }
@@ -167,6 +258,57 @@ pub(super) struct SignedTopicAdmission {
 struct WireTopicAdmissionRequest {
     topic: String,
     after_sequence: Option<u64>,
+    /// The one publisher asked for its frames. Without it any of the node's answers, and
+    /// names the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publisher: Option<PublisherActor>,
+}
+
+/// Which buffered frames of a topic a query asks for.
+#[derive(Clone, Copy)]
+pub(super) struct ReplayQuery<'a> {
+    pub(super) topic: &'a TopicName,
+    /// `None` for whichever publisher of the node answers.
+    pub(super) actor: Option<&'a ScopedActorId>,
+    pub(super) after_sequence: Option<u64>,
+}
+
+/// Combine what several publishers replayed after one sequence.
+///
+/// The caller resumes all of them after one sequence as well. The frames past the publisher
+/// that is furthest behind therefore wait for the next query, which finds them again.
+fn merge_replays(
+    first: TopicSubscriptionAdmission,
+    others: Vec<TopicSubscriptionAdmission>,
+) -> TopicSubscriptionAdmission {
+    if others.is_empty() {
+        return first;
+    }
+    let topic = first.topic.clone();
+    let pages: Vec<_> = core::iter::once(first).chain(others).collect();
+    let furthest_behind = pages
+        .iter()
+        .filter_map(|page| Some((page.completeness.resume_after()?, page.completeness)))
+        // Of two that stopped at one sequence, the one that lost a frame there is reported.
+        .min_by_key(|(reached, stopped)| {
+            (
+                *reached,
+                matches!(stopped, TopicReplayCompleteness::Page { .. }),
+            )
+        });
+    let mut replayed: Vec<_> = pages
+        .into_iter()
+        .flat_map(|page| page.replayed)
+        .filter(|frame| furthest_behind.is_none_or(|(reached, _)| frame.sequence <= reached))
+        .collect();
+    replayed.sort_by_key(|frame| frame.sequence);
+    TopicSubscriptionAdmission {
+        topic,
+        replayed,
+        completeness: furthest_behind
+            .map_or(TopicReplayCompleteness::Complete, |(_, stopped)| stopped),
+        publisher: None,
+    }
 }
 
 /// Deterministic, collision-free single-segment protocol name for one topic's
@@ -187,14 +329,12 @@ pub(super) fn topic_admission_protocol(
 }
 
 pub(super) fn topic_admission_key(
-    deployment: &DeploymentId,
     node: &NodeAid,
     topic: &TopicName,
 ) -> Result<QueryKey, key::Error> {
     let protocol = topic_admission_protocol_str(topic);
     QueryKey::try_from(format!(
-        "{TOPIC_ADMISSION_PREFIX}/{}/{}/topic-sub/{protocol}",
-        deployment.as_str(),
+        "{TOPIC_ADMISSION_PREFIX}/{}/topic-sub/{protocol}",
         node.to_qb64()
     ))
 }
@@ -202,13 +342,16 @@ pub(super) fn topic_admission_key(
 /// Answer one inbound signed topic-subscribe / replay query on the publisher
 /// boundary (`B6`), delegating all wire, routing, proof, replay, and
 /// [`MeshIdentity::authorize_topic_subscribe`] verification to [`Mesh::admit_topic_subscription`].
+///
+/// Every publisher of the topic on this node has such a gate, and the one that admits the
+/// request answers for whichever publisher it names.
 pub(super) async fn answer_topic_admission_query<Id: MeshIdentity>(
     mesh: &Mesh<Id>,
-    session: &TopicPublicationBinding,
+    gate: &TopicPublisherInner,
     gate_protocol: &ProtocolName,
-    replay_buffer: &VecDeque<TopicReplayedFrame>,
     retained: Charged<Query>,
 ) {
+    let session = gate.session(mesh);
     let topic = &session.topic;
     let query = &retained.original;
     let (Some(payload), Some(proof)) = (query.payload(), query.attachment()) else {
@@ -241,18 +384,42 @@ pub(super) async fn answer_topic_admission_query<Id: MeshIdentity>(
     if arguments.topic != topic.as_str() {
         return;
     }
-    let candidates: Vec<&TopicReplayedFrame> = replay_buffer
-        .iter()
-        .filter(|frame| {
-            arguments
-                .after_sequence
-                .is_none_or(|after| frame.sequence > after)
-        })
-        .collect();
-    let publisher = TopicPublisherMeta::of(session);
-    let Some(reply_bytes) =
-        fit_paginated_admission_reply(&publisher, &binding, &candidates, limits)
-    else {
+    let publishers = mesh.replaying_publishers(topic);
+    let (publisher, replay) = match &arguments.publisher {
+        None => (
+            TopicPublisherMeta::of(&session).beside(&publishers, gate.actor()),
+            gate.replay(),
+        ),
+        Some(PublisherActor(asked)) if asked == gate.actor() => {
+            (TopicPublisherMeta::of(&session), gate.replay())
+        }
+        Some(PublisherActor(asked)) => {
+            let Some(sibling) = publishers
+                .iter()
+                .find(|publisher| publisher.actor() == asked)
+            else {
+                return;
+            };
+            (
+                TopicPublisherMeta::of(&sibling.session(mesh)),
+                sibling.replay(),
+            )
+        }
+    };
+    let page = replay.map_or(Ok(Vec::new()), |ring| {
+        ring.page(arguments.after_sequence, limits.input_bytes.get())
+    });
+    let fitted = match page {
+        Ok(candidates) => fit_paginated_admission_reply(&publisher, &binding, &candidates, limits),
+        Err(ReplayTruncated { floor }) => encode_admission_reply(
+            &publisher,
+            &binding,
+            &[],
+            TopicReplayCompleteness::Truncated { floor },
+            limits,
+        ),
+    };
+    let Some(reply_bytes) = fitted else {
         return;
     };
     let Ok(sealed) = mesh.seal(reply_bytes, ProofSubject::Reply(&binding)).await else {
@@ -269,10 +436,30 @@ pub(super) async fn answer_topic_admission_query<Id: MeshIdentity>(
     );
 }
 
+/// Encode one admission reply, or `None` when it breaks a limit the receiver
+/// checks.
+fn encode_admission_reply(
+    publisher: &TopicPublisherMeta,
+    binding: &RequestBinding,
+    replayed: &[TopicReplayedFrame],
+    completeness: TopicReplayCompleteness,
+    limits: &json::Limits,
+) -> Option<Vec<u8>> {
+    let reply = TopicSubscriptionAdmission {
+        topic: publisher.session.topic().to_owned(),
+        replayed: replayed.to_vec(),
+        completeness,
+        publisher: Some(publisher.clone()),
+    };
+    envelope::encode_reply(binding, &reply)
+        .ok()
+        .filter(|encoded| json::check(encoded, &[], limits).is_ok())
+}
+
 fn fit_paginated_admission_reply(
     publisher: &TopicPublisherMeta,
     binding: &RequestBinding,
-    candidates: &[&TopicReplayedFrame],
+    candidates: &[TopicReplayedFrame],
     limits: &json::Limits,
 ) -> Option<Vec<u8>> {
     // Greedily estimate how many candidate frames can fit within `input_bytes`
@@ -295,10 +482,7 @@ fn fit_paginated_admission_reply(
     }
 
     loop {
-        let replayed: Vec<TopicReplayedFrame> = candidates[..take_count]
-            .iter()
-            .map(|frame| (*frame).clone())
-            .collect();
+        let replayed = &candidates[..take_count];
         let completeness = match (replayed.last(), candidates.get(take_count)) {
             (_, None) => TopicReplayCompleteness::Complete,
             (Some(last), Some(_)) => TopicReplayCompleteness::Page {
@@ -308,16 +492,9 @@ fn fit_paginated_admission_reply(
                 sequence: oversized.sequence,
             },
         };
-        let reply = TopicSubscriptionAdmission {
-            topic: publisher.session.topic().to_owned(),
-            replayed,
-            completeness,
-            publisher: Some(publisher.clone()),
-        };
-        if let Ok(encoded) = envelope::encode_reply(binding, &reply)
-            && json::check(&encoded, &[], limits).is_ok()
-        {
-            return Some(encoded);
+        let encoded = encode_admission_reply(publisher, binding, replayed, completeness, limits);
+        if encoded.is_some() {
+            return encoded;
         }
         if take_count == 0 {
             return None;
@@ -382,8 +559,8 @@ impl<Id: MeshIdentity> Mesh<Id> {
         &self,
         publisher: &NodeAid,
         timeout: Duration,
-    ) -> Result<RuntimeSessionId, RemoteCallError<Id::Error>> {
-        let route = node_key(self.identity_ref().deployment(), publisher)
+    ) -> Result<RuntimeSessionId, RemoteCallError> {
+        let route = node_key(publisher)
             .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Key(cause)))?;
         let limits = *self.limits_ref();
         let deadline = bounded_deadline(timeout);
@@ -448,7 +625,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         host_runtime: RuntimeSessionId,
         topic: &TopicName,
         gate_protocol: ProtocolName,
-    ) -> Result<RequestBinding, RemoteCallError<Id::Error>> {
+    ) -> Result<RequestBinding, RemoteCallError> {
         let identity = self.identity_ref();
         let sequence = self
             .issue(&host_runtime)
@@ -474,7 +651,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
             },
             scope: RequestScope {
                 tenant: identity.tenant().clone(),
-                actor: crate::ports::identity::ScopedActorId {
+                actor: ScopedActorId {
                     controller: PrincipalAid::from(publisher.clone()),
                     name: actor_name,
                 },
@@ -495,27 +672,60 @@ impl<Id: MeshIdentity> Mesh<Id> {
     /// Send a signed topic subscription admission & replay query to `publisher`
     /// (`B6`), evaluated on the publisher boundary through
     /// [`MeshIdentity::authorize_topic_subscribe`].
+    ///
+    /// Where several actors of that node publish on `topic`, each is asked in turn within
+    /// `timeout`, and the reply combines their frames.
     pub(crate) async fn request_topic_subscription_admission(
         self: &Arc<Self>,
         publisher: &NodeAid,
         topic: &TopicName,
         after_sequence: Option<u64>,
         timeout: Duration,
-    ) -> Result<TopicSubscriptionAdmission, RemoteCallError<Id::Error>> {
-        self.request_signed_topic_admission(publisher, topic, after_sequence, timeout)
-            .await
-            .map(|signed| signed.admission)
+    ) -> Result<TopicSubscriptionAdmission, RemoteCallError> {
+        let deadline = bounded_deadline(timeout);
+        let any = ReplayQuery {
+            topic,
+            actor: None,
+            after_sequence,
+        };
+        let mut first = self
+            .request_signed_topic_admission(publisher, any, timeout)
+            .await?
+            .admission;
+        let siblings = first
+            .publisher
+            .as_mut()
+            .map(|answering| core::mem::take(&mut answering.siblings))
+            .unwrap_or_default();
+        let mut others = Vec::with_capacity(siblings.len());
+        for PublisherActor(sibling) in &siblings {
+            let query = ReplayQuery {
+                actor: Some(sibling),
+                ..any
+            };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            others.push(
+                self.request_signed_topic_admission(publisher, query, remaining)
+                    .await?
+                    .admission,
+            );
+        }
+        Ok(merge_replays(first, others))
     }
 
-    /// [`Self::request_topic_subscription_admission`], keeping the evidence
+    /// One query of [`Self::request_topic_subscription_admission`], keeping the evidence
     /// `publisher` signed its reply under.
     pub(super) async fn request_signed_topic_admission(
         self: &Arc<Self>,
         publisher: &NodeAid,
-        topic: &TopicName,
-        after_sequence: Option<u64>,
+        query: ReplayQuery<'_>,
         timeout: Duration,
-    ) -> Result<SignedTopicAdmission, RemoteCallError<Id::Error>> {
+    ) -> Result<SignedTopicAdmission, RemoteCallError> {
+        let ReplayQuery {
+            topic,
+            actor,
+            after_sequence,
+        } = query;
         if !self.assurance_matches() {
             return Err(RemoteCallError::Refused(RemoteRefusal::Assurance));
         }
@@ -525,7 +735,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 key::Error::ReservedCharacter,
             )));
         };
-        let send_key = topic_admission_key(identity.deployment(), publisher, topic)
+        let send_key = topic_admission_key(publisher, topic)
             .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Key(cause)))?;
         let host_runtime = self
             .resolve_peer_runtime_for_topic_gate(publisher, timeout)
@@ -535,6 +745,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
         let request = WireTopicAdmissionRequest {
             topic: topic.as_str().to_owned(),
             after_sequence,
+            publisher: actor.cloned().map(PublisherActor),
         };
         let protected = envelope::encode_request(&binding, &request)
             .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::Envelope(cause)))?;
@@ -550,7 +761,7 @@ impl<Id: MeshIdentity> Mesh<Id> {
                 subject: ProofSubject::Request(&binding),
             })
             .await
-            .map_err(RemoteCallError::Protection)?;
+            .map_err(|cause| RemoteCallError::Protection(SharedError::new(cause)))?;
         json::check(&protected, &proof, limits)
             .map_err(|cause| RemoteCallError::Refused(RemoteRefusal::WireLimits(cause)))?;
 
@@ -625,9 +836,8 @@ mod tests {
 
     fn fit(frames: &[TopicReplayedFrame], limits: &json::Limits) -> TopicSubscriptionAdmission {
         let binding = subscribe_binding("subscriber-rt");
-        let candidates: Vec<&TopicReplayedFrame> = frames.iter().collect();
         let publisher = TopicPublisherMeta::of(&session());
-        let encoded = fit_paginated_admission_reply(&publisher, &binding, &candidates, limits)
+        let encoded = fit_paginated_admission_reply(&publisher, &binding, frames, limits)
             .expect("the reply envelope fits");
         json::check(&encoded, &[], limits).expect("the receiver accepts the reply");
         envelope::decode_reply(&encoded, &binding).expect("the reply decodes")
@@ -704,6 +914,31 @@ mod tests {
     }
 
     #[test]
+    fn a_truncated_history_is_reported_with_its_floor_and_no_frames() {
+        let binding = subscribe_binding("subscriber-rt");
+        let publisher = TopicPublisherMeta::of(&session());
+        let encoded = encode_admission_reply(
+            &publisher,
+            &binding,
+            &[],
+            TopicReplayCompleteness::Truncated { floor: 3 },
+            &limited(REPLY_BYTES, REPLY_BYTES),
+        )
+        .expect("the reply envelope fits");
+        let decoded: TopicSubscriptionAdmission =
+            envelope::decode_reply(&encoded, &binding).expect("the reply decodes");
+        assert_eq!(
+            decoded,
+            TopicSubscriptionAdmission {
+                topic: "events/orders".to_owned(),
+                replayed: Vec::new(),
+                completeness: TopicReplayCompleteness::Truncated { floor: 3 },
+                publisher: Some(publisher),
+            }
+        );
+    }
+
+    #[test]
     fn no_reply_is_fabricated_when_even_the_envelope_does_not_fit() {
         let binding = subscribe_binding("subscriber-rt");
         let oversized = frame(7, REPLY_BYTES);
@@ -711,11 +946,64 @@ mod tests {
             fit_paginated_admission_reply(
                 &TopicPublisherMeta::of(&session()),
                 &binding,
-                &[&oversized],
+                &[oversized],
                 &limited(64, REPLY_BYTES)
             ),
             None
         );
+    }
+
+    fn replayed(
+        sequences: impl IntoIterator<Item = u64>,
+        completeness: TopicReplayCompleteness,
+    ) -> TopicSubscriptionAdmission {
+        TopicSubscriptionAdmission {
+            topic: "events/orders".to_owned(),
+            replayed: sequences
+                .into_iter()
+                .map(|sequence| frame(sequence, 16))
+                .collect(),
+            completeness,
+            publisher: Some(TopicPublisherMeta::of(&session())),
+        }
+    }
+
+    #[test]
+    fn a_merged_replay_ends_where_the_publisher_furthest_behind_does() {
+        const PAGE: TopicReplayCompleteness = TopicReplayCompleteness::Page {
+            resume_after_sequence: 2,
+        };
+        for (stopped, own, kept) in [
+            (
+                TopicReplayCompleteness::Complete,
+                vec![1, 2],
+                vec![0, 1, 1, 2, 2, 3],
+            ),
+            (PAGE, vec![1, 2], vec![0, 1, 1, 2, 2]),
+            (
+                TopicReplayCompleteness::OversizedFrame { sequence: 2 },
+                vec![],
+                vec![0, 1, 2],
+            ),
+            (
+                TopicReplayCompleteness::Truncated { floor: 3 },
+                vec![],
+                vec![0, 1, 2],
+            ),
+        ] {
+            let merged = merge_replays(
+                replayed(own, stopped),
+                vec![replayed(0..=3, TopicReplayCompleteness::Complete)],
+            );
+            let sequences: Vec<_> = merged.replayed.iter().map(|held| held.sequence).collect();
+            assert_eq!(sequences, kept);
+            assert_eq!(merged.completeness, stopped);
+            assert_eq!(merged.publisher, None);
+        }
+        // A frame lost at the sequence where another publisher's page ends is still reported.
+        let lost = TopicReplayCompleteness::OversizedFrame { sequence: 2 };
+        let merged = merge_replays(replayed(0..=2, PAGE), vec![replayed([], lost)]);
+        assert_eq!(merged.completeness, lost);
     }
 
     #[test]

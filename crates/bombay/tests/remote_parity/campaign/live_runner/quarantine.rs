@@ -8,8 +8,8 @@ use tokio::runtime::Builder;
 
 use super::super::super::peer::{HOST_AID, parity_deployment, parse_aid};
 use super::super::durable_evidence::{
-    Credit, DirectCredit, DrainedReminders, DurableEvidence, QuarantineEvidence, RECOVERY_CYCLES,
-    ReminderCycle, ReminderSettlement, SUBJECTS,
+    Credit, DirectCredit, DurableEvidence, QuarantineEvidence, RECOVERY_CYCLES, SUBJECTS,
+    WakeCycle, WakeRun,
 };
 use super::super::durable_ledger::CodecRelease;
 use super::super::durable_sim::{RECIPIENT_FAMILY, ledger_namespace};
@@ -22,7 +22,7 @@ use super::super::live_peer::{
     CallBudget, DirectSettlement, LiveCallerCommand, LiveHostCommand, open_store,
 };
 use super::super::sim_runner::step_delta;
-use super::super::wake_subjects::{ReminderDrain, seed_subjects};
+use super::super::wake_subjects::{WakeDrain, seed_subjects};
 use super::super::{CampaignSeed, LiveStep};
 use super::{CampaignLine, LiveCluster, PeerApps, next_line};
 
@@ -30,6 +30,7 @@ use super::{CampaignLine, LiveCluster, PeerApps, next_line};
 fn seed_host(directory: &Path) {
     let namespace = ledger_namespace(parity_deployment(), RECIPIENT_FAMILY, &parse_aid(HOST_AID));
     Builder::new_current_thread()
+        .enable_time()
         .build()
         .expect("the seeding runtime starts")
         .block_on(seed_subjects(open_store(directory), namespace));
@@ -77,25 +78,24 @@ impl SubjectRun {
         });
     }
 
-    fn drain_reminders(&mut self, subject: WakeSubject) -> Option<ReminderSettlement> {
+    fn drain_wakes(&mut self, subject: WakeSubject) -> Vec<WakeRun> {
         let host = &mut self.cluster.peer_mut(Peer::Host).child;
-        host.send_command(&LiveHostCommand::DrainReminders {
+        host.send_command(&LiveHostCommand::DrainWakes {
             subject,
             now_ms: C06_RECOVERED_AT_MS,
         });
-        let CampaignLine::RemindersDrained(ReminderDrain { woken, drained }) = next_line(host)
-        else {
-            panic!("the host must answer DrainReminders with RemindersDrained");
+        let CampaignLine::WakesDrained(WakeDrain { woken, drained }) = next_line(host) else {
+            panic!("the host must answer DrainWakes with WakesDrained");
         };
         for wake in woken {
             self.wakes.push(self.evidence.fired(subject, wake));
         }
-        let DrainedReminders { settlement, .. } = drained.clone();
-        self.evidence.cycles.push(ReminderCycle {
+        let runs = drained.runs.clone();
+        self.evidence.cycles.push(WakeCycle {
             barrier: Barrier(self.cluster.barrier),
             drained,
         });
-        settlement
+        runs
     }
 
     /// Execute one fault. The first host restart deploys the corrected release.
@@ -144,11 +144,11 @@ pub(super) fn run_c06(seed: CampaignSeed, plan: &FaultPlan) -> CampaignTranscrip
         evidence: QuarantineEvidence::default(),
         wakes: Vec::new(),
     };
-    // Before any fault both ledgers must refuse. The cycle claims the ticks that the recovery
-    // must deliver, because the dispatcher commits a claim before it delivers.
+    // Before any fault both ledgers must refuse. The cycle spends the first attempt of
+    // each wake, which the recovery must continue and not repeat.
     for subject in SUBJECTS {
         run.credit(subject, step_delta(seed, 0), CallBudget::Recovery);
-        let _settlement = run.drain_reminders(subject);
+        let _runs = run.drain_wakes(subject);
     }
     let live = for_live(plan);
     for placed in live.faults.iter().copied() {
@@ -157,7 +157,7 @@ pub(super) fn run_c06(seed: CampaignSeed, plan: &FaultPlan) -> CampaignTranscrip
     }
     for subject in SUBJECTS {
         for _ in 0..RECOVERY_CYCLES {
-            if run.drain_reminders(subject).is_none() {
+            if run.drain_wakes(subject).is_empty() {
                 break;
             }
         }

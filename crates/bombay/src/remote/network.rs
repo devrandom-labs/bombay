@@ -1,21 +1,22 @@
 //! Explicit application networking inputs and private native configuration.
 
 use super::startup::TransportStartupError;
-use serde::Deserialize;
-use serde_json::Value;
+use crate::ports::identity::PrincipalAid;
 use std::fmt;
 use std::num::{NonZeroU16, NonZeroU32, NonZeroUsize};
-use std::path::PathBuf;
 use std::time::Duration;
 use zenoh_config::qos::{CongestionControlConf, QosOverwriteMessage, QosOverwrites};
 use zenoh_config::{
     Config, EndPoint, EndPoints, InterceptorFlow, LinkTxConf, ModeDependentValue,
-    QosOverwriteItemConf, QueueSizeConf, SecretValue, ShmConf, TLSConf, WhatAmI,
+    QosOverwriteItemConf, QueueSizeConf, ShmConf, WhatAmI,
 };
 use zenoh_protocol::core::{Locators, LocatorsStrategy};
 
+/// Default maximum outbound dialed federated sessions kept open at once, besides those whose
+/// last calls still run.
+pub const DEFAULT_MAX_DIALED_SESSIONS: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+
 const MIN_BATCH_BYTES: u16 = 4_096;
-const MAX_CREDENTIAL_FILE_BYTES: NonZeroU32 = NonZeroU32::new(65_536).unwrap();
 const DEFAULT_RETAINED_QUERIES: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 const DEFAULT_LINKS: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 const DEFAULT_BATCH_BYTES: NonZeroU16 = NonZeroU16::new(8_192).unwrap();
@@ -225,11 +226,31 @@ pub enum WireProfile {
     HighAssurance,
 }
 
-/// Explicit addresses, identities and native capacity for one Application.
-#[derive(Debug)]
+/// Who may join the mesh, checked while the TLS 1.3 handshake runs.
+///
+/// Every policy requires the peer to prove its own node identifier and to name this
+/// deployment. A node that dials a federated exposure does not join the mesh, so no
+/// admission policy applies to it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum MeshAdmission {
+    /// Admit every node that proves its identifier and names this deployment.
+    #[default]
+    SameDeployment,
+    /// Admit only nodes that present an unexpired
+    /// [`MeshAdmissionGrant`](crate::remote::MeshAdmissionGrant) signed by this issuer.
+    AcdcIssuedBy(PrincipalAid),
+}
+
+/// Explicit addresses, admission and native capacity for one Application.
+///
+/// It holds no credential: each session makes an ephemeral TLS 1.3 key in memory and binds
+/// it to the node's KERI identifier
+/// ([`MeshIdentity::sign_transport_binding`](crate::remote::MeshIdentity::sign_transport_binding)).
+#[derive(Clone, Debug)]
 pub struct Network {
     pub layout: NetworkLayout,
-    pub deployment_roots: CredentialSource,
+    /// Which nodes may join the mesh over this node's links ([`MeshAdmission`]).
+    pub admission: MeshAdmission,
     /// Unicast transport link lease and outbound keep-alive cadence ([`LinkKeepAlive`]).
     pub link_keep_alive: LinkKeepAlive,
     /// How long opening one unicast link may take before it fails, 10 s by default.
@@ -245,6 +266,9 @@ pub struct Network {
     pub max_pending_links: NonZeroUsize,
     /// Maximum TLS connections in setup, use, or closing for this native session.
     pub max_tls_connections: NonZeroUsize,
+    /// Outbound dialed federated sessions kept open at once, besides those whose last calls
+    /// still run ([`DEFAULT_MAX_DIALED_SESSIONS`], 16 by default).
+    pub(crate) max_dialed_sessions: NonZeroUsize,
     /// The local batch size offer in bytes. Negotiation can select a smaller size.
     /// Startup refuses local offers smaller than 4,096 bytes.
     pub batch_bytes: NonZeroU16,
@@ -286,7 +310,7 @@ impl fmt::Display for NetworkLayoutKind {
 }
 
 /// The three first-class Zenoh mesh roles supported by [`Network`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum NetworkLayout {
     /// Outbound-only client (phones, laptops, NAT'd edge nodes) connecting to routers or peers.
     Client {
@@ -317,19 +341,10 @@ impl NetworkLayout {
     }
 }
 
-/// Explicit addresses and the identity used for one connection direction.
-#[derive(Debug)]
+/// Explicit addresses for one connection direction.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ConnectionEndpoints {
     pub addresses: Vec<String>,
-    pub certificate: CredentialSource,
-    pub private_key: CredentialSource,
-}
-
-/// A credential file or its base64 contents, without implicit source fallback.
-pub enum CredentialSource {
-    /// The private TLS reader accepts at most 64 KiB per file, including PEM framing.
-    File(PathBuf),
-    Base64(Box<str>),
 }
 
 impl Network {
@@ -337,8 +352,8 @@ impl Network {
     /// with [`ConnectStrategy::All`], [`LinkKeepAlive::standard()`], and the bounded
     /// defaults of [`Self::with_defaults`].
     #[must_use]
-    pub const fn client(connect: ConnectionEndpoints, deployment_roots: CredentialSource) -> Self {
-        Self::client_with_strategy(connect, ConnectStrategy::All, deployment_roots)
+    pub const fn client(connect: ConnectionEndpoints) -> Self {
+        Self::client_with_strategy(connect, ConnectStrategy::All)
     }
 
     /// An outbound-only client with an explicit [`ConnectStrategy`], [`LinkKeepAlive::standard()`],
@@ -347,12 +362,8 @@ impl Network {
     pub const fn client_with_strategy(
         connect: ConnectionEndpoints,
         strategy: ConnectStrategy,
-        deployment_roots: CredentialSource,
     ) -> Self {
-        Self::with_defaults(
-            NetworkLayout::Client { connect, strategy },
-            deployment_roots,
-        )
+        Self::with_defaults(NetworkLayout::Client { connect, strategy })
     }
 
     /// An outbound-only mobile / roaming client using [`ConnectStrategy::PriorityFailover`],
@@ -363,16 +374,12 @@ impl Network {
     /// should also configure [`Self::link_keep_alive`] to [`LinkKeepAlive::cellular()`] for
     /// bidirectional 60 s radio-handoff tolerance.
     #[must_use]
-    pub const fn mobile_client(
-        connect: ConnectionEndpoints,
-        deployment_roots: CredentialSource,
-    ) -> Self {
+    pub const fn mobile_client(connect: ConnectionEndpoints) -> Self {
         Self::with_link_keep_alive(
             NetworkLayout::Client {
                 connect,
                 strategy: ConnectStrategy::PriorityFailover,
             },
-            deployment_roots,
             LinkKeepAlive::cellular(),
         )
     }
@@ -393,54 +400,83 @@ impl Network {
     pub const fn peer(
         listen: Option<ConnectionEndpoints>,
         connect: Option<ConnectionEndpoints>,
-        deployment_roots: CredentialSource,
     ) -> Self {
-        Self::with_defaults(NetworkLayout::Peer { connect, listen }, deployment_roots)
+        Self::with_defaults(NetworkLayout::Peer { connect, listen })
     }
 
-    /// An embedded mTLS Zenoh router that listens for clients or peers,
-    /// optionally connects upstream to other routers, and can host exposed
+    /// An embedded Zenoh router that listens for clients or peers and can host exposed
     /// actors in the same application, with the bounded defaults of
-    /// [`Self::with_defaults`].
+    /// [`Self::with_defaults`]. [`Self::with_upstream`] connects it to other routers.
+    #[must_use]
+    pub const fn router(listen: ConnectionEndpoints) -> Self {
+        Self::with_defaults(NetworkLayout::Router {
+            listen,
+            connect: None,
+        })
+    }
+
+    /// Dial `connect` as well, in place of any addresses this node already dials.
     ///
-    /// Startup waits up to 500 ms for every `connect` address to be linked and to answer
-    /// (probing with a 50 ms timeout that doubles after each unanswered probe), so that the
-    /// first call finds its route. An address that does not link and answer within that
-    /// 500 ms window, or leads to a node already linked through another address, costs the
-    /// whole 500 ms; startup then succeeds and dialing goes on. Each probe takes one of
+    /// Startup waits up to 500 ms for every address of a router or peer to be linked and to
+    /// answer (probing with a 50 ms timeout that doubles after each unanswered probe), so
+    /// that the first call finds its route. An address that does not link and answer within
+    /// that 500 ms window, or leads to a node already linked through another address, costs
+    /// the whole 500 ms; startup then succeeds and dialing goes on. Each probe takes one of
     /// [`Self::max_retained_queries`]; when none is free, startup tries again within the
     /// same 500 ms and does not fail.
     #[must_use]
-    pub const fn router(
-        listen: ConnectionEndpoints,
-        connect: Option<ConnectionEndpoints>,
-        deployment_roots: CredentialSource,
-    ) -> Self {
-        Self::with_defaults(NetworkLayout::Router { listen, connect }, deployment_roots)
+    pub fn with_upstream(mut self, upstream: ConnectionEndpoints) -> Self {
+        match &mut self.layout {
+            NetworkLayout::Client { connect, .. } => *connect = upstream,
+            NetworkLayout::Peer { connect, .. } | NetworkLayout::Router { connect, .. } => {
+                *connect = Some(upstream);
+            }
+        }
+        self
+    }
+
+    /// Admit nodes to the mesh under `admission` ([`MeshAdmission`]).
+    #[must_use]
+    pub fn with_admission(mut self, admission: MeshAdmission) -> Self {
+        self.admission = admission;
+        self
+    }
+
+    /// Keep at most `max` outbound dialed federated sessions open at once, besides those whose
+    /// last calls still run ([`DEFAULT_MAX_DIALED_SESSIONS`], 16 by default).
+    #[must_use]
+    pub const fn with_max_dialed_sessions(mut self, max: NonZeroUsize) -> Self {
+        self.max_dialed_sessions = max;
+        self
+    }
+
+    /// Outbound dialed federated sessions kept open at once, besides those whose last calls
+    /// still run.
+    #[must_use]
+    pub const fn max_dialed_sessions(&self) -> NonZeroUsize {
+        self.max_dialed_sessions
     }
 
     /// `layout` with [`LinkKeepAlive::standard()`] and bounded native capacity: 64
-    /// retained queries, 16 sessions, pending links and TLS connections, an 8 KiB
-    /// batch offer and the other buffers of [`WireProfile::Standard`]. Every field stays public.
+    /// retained queries, 16 sessions, pending links, TLS connections and dialed federated
+    /// sessions ([`Self::max_dialed_sessions`]), an 8 KiB batch offer and the other
+    /// buffers of [`WireProfile::Standard`].
     #[must_use]
-    pub const fn with_defaults(layout: NetworkLayout, deployment_roots: CredentialSource) -> Self {
-        Self::with_link_keep_alive(layout, deployment_roots, LinkKeepAlive::standard())
+    pub const fn with_defaults(layout: NetworkLayout) -> Self {
+        Self::with_link_keep_alive(layout, LinkKeepAlive::standard())
     }
 
-    const fn with_link_keep_alive(
-        layout: NetworkLayout,
-        deployment_roots: CredentialSource,
-        link_keep_alive: LinkKeepAlive,
-    ) -> Self {
+    const fn with_link_keep_alive(layout: NetworkLayout, link_keep_alive: LinkKeepAlive) -> Self {
         Self {
             layout,
-            deployment_roots,
+            admission: MeshAdmission::SameDeployment,
             link_keep_alive,
             open_timeout: DEFAULT_OPEN_TIMEOUT,
             max_retained_queries: DEFAULT_RETAINED_QUERIES,
             max_sessions: DEFAULT_LINKS,
             max_pending_links: DEFAULT_LINKS,
             max_tls_connections: DEFAULT_LINKS,
+            max_dialed_sessions: DEFAULT_MAX_DIALED_SESSIONS,
             batch_bytes: DEFAULT_BATCH_BYTES,
             receive_buffer_bytes: DEFAULT_RECEIVE_BUFFER_BYTES,
             reassembly_bytes: DEFAULT_REASSEMBLY_BYTES,
@@ -532,7 +568,7 @@ impl Network {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "one coherent connection profile preserves every supplied direction and credential"
+        reason = "one coherent connection profile preserves every supplied direction"
     )]
     pub(super) fn to_configuration(&self) -> Result<Config, TransportStartupError> {
         let (mode, connect, strategy, listen) = match &self.layout {
@@ -580,8 +616,7 @@ impl Network {
             });
         };
         let open_timeout_millis = self.open_timeout_millis()?;
-        // Zenoh's setters return rejected setting values. Report the field
-        // here so diagnostics never include credential contents.
+        // Zenoh's setters return only the rejected value, so name the field here.
         let mut config = Config::default();
         config
             .set_id(None)
@@ -747,56 +782,6 @@ impl Network {
             .map_err(|_rejected_setting| TransportStartupError::Unsupported {
                 field: "transport/link/tls/max_connections",
             })?;
-        tls.set_enable_mtls(Some(true))
-            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
-                field: "enable_mtls",
-            })?;
-        tls.set_max_credential_file_bytes(Some(MAX_CREDENTIAL_FILE_BYTES))
-            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
-                field: "transport/link/tls/max_credential_file_bytes",
-            })?;
-        tls.set_verify_name_on_connect(Some(true))
-            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
-                field: "verify_name_on_connect",
-            })?;
-        tls.set_use_public_pki(Some(false))
-            .map_err(|_rejected_setting| TransportStartupError::Unsupported {
-                field: "use_public_pki",
-            })?;
-        self.deployment_roots.declare(
-            tls,
-            "root_ca_certificate",
-            TLSConf::set_root_ca_certificate,
-            TLSConf::set_root_ca_certificate_base64,
-        )?;
-        if let Some(direction) = connect {
-            direction.certificate.declare(
-                tls,
-                "connect_certificate",
-                TLSConf::set_connect_certificate,
-                TLSConf::set_connect_certificate_base64,
-            )?;
-            direction.private_key.declare(
-                tls,
-                "connect_private_key",
-                TLSConf::set_connect_private_key,
-                TLSConf::set_connect_private_key_base64,
-            )?;
-        }
-        if let Some(direction) = listen {
-            direction.certificate.declare(
-                tls,
-                "listen_certificate",
-                TLSConf::set_listen_certificate,
-                TLSConf::set_listen_certificate_base64,
-            )?;
-            direction.private_key.declare(
-                tls,
-                "listen_private_key",
-                TLSConf::set_listen_private_key,
-                TLSConf::set_listen_private_key_base64,
-            )?;
-        }
         Ok(config)
     }
 }
@@ -903,47 +888,26 @@ fn parse_tls_endpoints(
 }
 
 impl ConnectionEndpoints {
+    /// Endpoints at `addresses`, each written `host:port`. Startup refuses an empty list.
+    #[must_use]
+    pub const fn new(addresses: Vec<String>) -> Self {
+        Self { addresses }
+    }
+
     fn endpoints(&self, field: &'static str) -> Result<Vec<EndPoint>, TransportStartupError> {
         parse_tls_endpoints(&self.addresses, field)
     }
 }
 
-impl CredentialSource {
-    fn declare(
-        &self,
-        tls: &mut TLSConf,
-        field: &'static str,
-        file: impl FnOnce(&mut TLSConf, Option<String>) -> Result<Option<String>, Option<String>>,
-        base64: impl FnOnce(
-            &mut TLSConf,
-            Option<SecretValue>,
-        ) -> Result<Option<SecretValue>, Option<SecretValue>>,
-    ) -> Result<(), TransportStartupError> {
-        match self {
-            Self::File(path) => {
-                let path = path
-                    .to_str()
-                    .ok_or(TransportStartupError::CredentialPath { field })?;
-                file(tls, Some(path.to_owned()))
-                    .map_err(|_rejected_setting| TransportStartupError::Unsupported { field })?;
-            }
-            Self::Base64(encoded) => {
-                let secret = SecretValue::deserialize(Value::String(encoded.to_string()))
-                    .map_err(|cause| TransportStartupError::CredentialValue { field, cause })?;
-                base64(tls, Some(secret))
-                    .map_err(|_rejected_setting| TransportStartupError::Unsupported { field })?;
-            }
-        }
-        Ok(())
+impl From<Vec<String>> for ConnectionEndpoints {
+    fn from(addresses: Vec<String>) -> Self {
+        Self::new(addresses)
     }
 }
 
-impl fmt::Debug for CredentialSource {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::File(_) => "File(..)",
-            Self::Base64(_) => "Base64(..)",
-        })
+impl<Address: Into<String>> FromIterator<Address> for ConnectionEndpoints {
+    fn from_iter<Addresses: IntoIterator<Item = Address>>(addresses: Addresses) -> Self {
+        Self::new(addresses.into_iter().map(Into::into).collect())
     }
 }
 

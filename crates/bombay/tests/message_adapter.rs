@@ -30,8 +30,12 @@ fn payment(invoice: Invoice) -> Payment {
 
 #[tokio::test(flavor = "current_thread")]
 async fn one_adapter_name_maps_an_invoice_to_its_established_recipient() {
-    let mut app = App::new()
-        .start()
+    let app = App::begin()
+        .open()
+        .await
+        .expect("an application without registrations starts");
+    let mut app = app
+        .ready()
         .await
         .expect("an application without registrations starts");
     let mut customer = app
@@ -78,9 +82,13 @@ async fn one_adapter_name_maps_an_invoice_to_its_established_recipient() {
 async fn closed_payment_recipient_never_receives_a_mapped_payment() {
     let capacity = MailboxCapacity::new(2).expect("two effective invoice slots");
     assert_eq!(capacity.get(), 2);
-    let mut app = App::new()
+    let app = App::begin()
         .mailbox_capacity(capacity)
-        .start()
+        .open()
+        .await
+        .expect("an application without registrations starts");
+    let mut app = app
+        .ready()
         .await
         .expect("an application without registrations starts");
     let mut customer = app

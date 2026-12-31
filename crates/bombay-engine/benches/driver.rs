@@ -9,7 +9,10 @@ use behavior::{
     Actions, Behavior, BehaviorActed, Interpretation, MailAddr, Never, NoBirths, SourceCustody,
     User,
 };
-use bombay_engine::{ActionsOf, ActiveEnvironment, Completion, Driver, Environment};
+use bombay_engine::{
+    ActionsOf, Activated, Activation, ActiveEnvironment, Completion, Driver, Environment,
+    RetirementLoans,
+};
 use criterion::{Criterion, criterion_group, criterion_main};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -110,16 +113,17 @@ impl ActiveEnvironment<OneTurn> for Immediate {
         clippy::unused_async_trait_impl,
         reason = "Defer trait-port work and owned inputs until the future is polled."
     )]
-    async fn retire(
-        environment: &mut Option<Self>,
-        actions: &mut Option<ActionsOf<OneTurn>>,
-        interpretation: &mut Option<Interpretation<Self::Settlement>>,
-        source: &mut Option<SourceCustody<Self::Settlement>>,
-        source_index: &mut Option<usize>,
-        ingress: &mut Option<ControlFlow<Never, Option<<OneTurn as Behavior>::Event>>>,
-        settlements: &mut Option<Vec<Self::Settlement>>,
-        received: &mut Option<Self::Residual>,
-    ) {
+    async fn retire(loans: RetirementLoans<'_, Self, OneTurn>) {
+        let RetirementLoans {
+            environment,
+            actions,
+            interpretation,
+            source,
+            source_index,
+            ingress,
+            settlements,
+            received,
+        } = loans;
         if received.is_some()
             || actions.is_some()
             || interpretation.is_some()
@@ -149,9 +153,7 @@ impl Environment<OneTurn> for Immediate {
     async fn activate(
         environment: &mut Option<Self>,
         actions: &mut Option<ActionsOf<OneTurn>>,
-        received: &mut Option<
-            Result<(Self::Active, Interpretation<Self::Settlement>), (Self::Error, Self::Residual)>,
-        >,
+        received: &mut Option<Activation<Self, OneTurn>>,
     ) {
         if received.is_some() {
             return;
@@ -165,7 +167,10 @@ impl Environment<OneTurn> for Immediate {
             let active = environment
                 .take()
                 .expect("the benchmark environment remains available");
-            *received = Some(Ok((active, interpretation)));
+            *received = Some(Ok(Activated {
+                active,
+                interpretation,
+            }));
         }
     }
 

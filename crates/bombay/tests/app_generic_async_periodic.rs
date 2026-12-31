@@ -42,7 +42,7 @@ where
 
 /// Retire an application whose supervision recovered a failure: every actor
 /// retires established, and the recovered panic stays reported as a failure.
-async fn retired_after_recovery<Actors: Registrations, Store>(app: RunningApp<Actors, Store>) {
+async fn retired_after_recovery(app: RunningApp) {
     let report = within(app.shutdown_with_report())
         .await
         .expect("every actor is joined");
@@ -102,15 +102,15 @@ fn store() -> MemoryStore {
 
 #[tokio::test]
 async fn a_generic_actor_runs_its_backend_with_type_and_const_parameters() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let directory = app
         .actor(Directory::<MemoryStore, 3> {
             store: store(),
             writes: 0,
         })
-        .start()
         .await
         .expect("the application starts");
-    let directory = app.actor::<Directory<MemoryStore, 3>, _>();
+    let app = app.ready().await.expect("the application starts");
 
     assert_eq!(
         directory.lookup("alpha".to_owned()).await.ok(),
@@ -210,10 +210,7 @@ struct Relay {
 #[bombay::actor]
 impl Relay {
     fn relay(&mut self, value: u64, reply: ReplyHandle<()>) -> Answer {
-        Answer::batch(vec![
-            ActorRef::cast(&self.target).note(value),
-            reply.stage(()),
-        ])
+        Answer::batch(vec![calls::cast(&self.target).note(value), reply.stage(())])
     }
 }
 
@@ -222,23 +219,21 @@ async fn an_async_method_answers_callers_and_a_cast_runs_its_unit_effect() {
     let NotesFixture {
         notes, mut noted, ..
     } = notes(0);
-    let app = App::new()
-        .actor(notes)
-        .start()
-        .await
-        .expect("the application starts");
-    let target = app.actor::<Notes, _>();
+    let mut app = App::begin().open().await.expect("the application starts");
+    let target = app.actor(notes).await.expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
     assert_eq!(target.note(4).await.ok(), Some(()));
     assert_eq!(within(noted.recv()).await, Some(4));
 
-    let relaying = App::new()
+    let mut relaying = App::begin().open().await.expect("the relay starts");
+    let relay = relaying
         .actor(Relay {
             target: target.clone(),
         })
-        .start()
         .await
         .expect("the relay starts");
-    assert_eq!(relaying.actor::<Relay, _>().relay(9).await.ok(), Some(()));
+    let relaying = relaying.ready().await.expect("the relay starts");
+    assert_eq!(relay.relay(9).await.ok(), Some(()));
     assert_eq!(within(noted.recv()).await, Some(9));
     within(relaying.shutdown())
         .await
@@ -251,12 +246,12 @@ async fn an_async_method_answers_callers_and_a_cast_runs_its_unit_effect() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_panicking_async_method_leaves_its_caller_unanswered_and_its_worker_restarts() {
     let NotesFixture { notes, panics, .. } = notes(5);
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(notes.workers(1))
-        .start()
         .await
         .expect("the application starts");
-    let pool = app.actor::<Notes, _>();
+    let app = app.ready().await.expect("the application starts");
 
     assert!(matches!(
         pool.explode().await,
@@ -275,12 +270,9 @@ async fn shutdown_waits_for_an_in_flight_async_method_and_leaves_later_calls_unr
         gate,
         ..
     } = notes(0);
-    let app = App::new()
-        .actor(notes)
-        .start()
-        .await
-        .expect("the application starts");
-    let actor = app.actor::<Notes, _>();
+    let mut app = App::begin().open().await.expect("the application starts");
+    let actor = app.actor(notes).await.expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
 
     let held = tokio::spawn({
         let actor = actor.clone();
@@ -364,12 +356,12 @@ fn pools_and_periodic_actors_share_the_supervised_restart_limit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_default_worker_pool_restarts_a_panicked_worker_behind_the_same_ref() {
     let (actor, runs) = fragile(7);
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(actor.workers(1))
-        .start()
         .await
         .expect("the application starts");
-    let pool = app.actor::<Fragile, _>();
+    let app = app.ready().await.expect("the application starts");
 
     assert_eq!(pool.increment(String::new()).await.ok(), Some(8));
     assert!(matches!(
@@ -382,13 +374,8 @@ async fn a_default_worker_pool_restarts_a_panicked_worker_behind_the_same_ref() 
 }
 
 /// Call `fail` until `stopped` resolves, returning how many runs panicked.
-async fn fail_until_stopped<Actors, Store, Call, F>(
-    app: &RunningApp<Actors, Store>,
-    runs: &AtomicU64,
-    mut fail: Call,
-) -> u64
+async fn fail_until_stopped<Call, F>(app: &RunningApp, runs: &AtomicU64, mut fail: Call) -> u64
 where
-    Actors: Registrations,
     Call: FnMut() -> F,
     F: Future<Output = Result<u64, LocalCallError>>,
 {
@@ -410,12 +397,12 @@ where
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_default_worker_pool_stops_the_app_once_the_default_limit_is_exceeded() {
     let (actor, runs) = fragile(0);
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let pool = app
         .actor(actor.workers(1))
-        .start()
         .await
         .expect("the application starts");
-    let pool = app.actor::<Fragile, _>();
+    let app = app.ready().await.expect("the application starts");
     let panicked = fail_until_stopped(&app, &runs, || pool.fail(String::new())).await;
     // The first worker and its three default replacements each panicked once.
     assert_eq!(panicked, 4);
@@ -430,12 +417,12 @@ async fn a_default_worker_pool_stops_the_app_once_the_default_limit_is_exceeded(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_default_keyed_pool_restarts_a_panicked_shard_behind_the_same_ref() {
     let (actor, runs) = fragile(3);
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let shards = app
         .actor(actor.keyed_workers::<String>(2))
-        .start()
         .await
         .expect("the application starts");
-    let shards: KeyedPoolRef<Fragile, String> = app.keyed_pool();
+    let app = app.ready().await.expect("the application starts");
     let shard = shards.for_key("alpha".to_owned());
 
     assert_eq!(shard.increment("alpha".to_owned()).await.ok(), Some(4));
@@ -451,12 +438,12 @@ async fn a_default_keyed_pool_restarts_a_panicked_shard_behind_the_same_ref() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_default_keyed_pool_stops_the_app_once_the_default_limit_is_exceeded() {
     let (actor, runs) = fragile(0);
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let shards = app
         .actor(actor.keyed_workers::<String>(1))
-        .start()
         .await
         .expect("the application starts");
-    let shards: KeyedPoolRef<Fragile, String> = app.keyed_pool();
+    let app = app.ready().await.expect("the application starts");
     let shard = shards.for_key("alpha".to_owned());
     let panicked = fail_until_stopped(&app, &runs, || shard.fail("alpha".to_owned())).await;
     assert_eq!(panicked, 4);
@@ -543,12 +530,12 @@ async fn next_beats(received: &mut Receiver<u64>, count: usize) -> Vec<u64> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_periodic_actor_ticks_between_concurrent_method_calls() {
     let (actor, mut received) = heartbeat(0, 0);
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let heartbeat = app
         .actor(actor.every(BEAT, Heartbeat::beat))
-        .start()
         .await
         .expect("the application starts");
-    let heartbeat = app.actor::<Heartbeat, _>();
+    let app = app.ready().await.expect("the application starts");
 
     assert_eq!(next_beats(&mut received, 3).await, [1, 2, 3]);
     for observed in concurrent_ticks(&heartbeat).await {
@@ -598,11 +585,11 @@ async fn concurrent_ticks(heartbeat: &ActorRef<Heartbeat>) -> Vec<Vec<u64>> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_periodic_actor_runs_an_async_tick_effect_before_its_next_tick() {
     let (actor, mut received) = heartbeat(0, 0);
-    let app = App::new()
-        .actor(actor.every(BEAT, Heartbeat::beat_later))
-        .start()
+    let mut app = App::begin().open().await.expect("the application starts");
+    app.actor(actor.every(BEAT, Heartbeat::beat_later))
         .await
         .expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
     assert_eq!(next_beats(&mut received, 4).await, [1, 2, 3, 4]);
     within(app.shutdown())
         .await
@@ -612,12 +599,12 @@ async fn a_periodic_actor_runs_an_async_tick_effect_before_its_next_tick() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_panicking_tick_restarts_the_actor_and_its_timer_behind_the_same_ref() {
     let (actor, mut received) = heartbeat(2, 1);
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let heartbeat = app
         .actor(actor.every(BEAT, Heartbeat::beat))
-        .start()
         .await
         .expect("the application starts");
-    let heartbeat = app.actor::<Heartbeat, _>();
+    let app = app.ready().await.expect("the application starts");
 
     // The second beat panics once; the replacement restarts from zero.
     assert_eq!(next_beats(&mut received, 5).await, [1, 2, 1, 2, 3]);
@@ -628,12 +615,12 @@ async fn a_panicking_tick_restarts_the_actor_and_its_timer_behind_the_same_ref()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_panicking_method_restarts_a_periodic_actor_and_its_timer() {
     let (actor, mut received) = heartbeat(0, 0);
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let heartbeat = app
         .actor(actor.every(BEAT, Heartbeat::beat))
-        .start()
         .await
         .expect("the application starts");
-    let heartbeat = app.actor::<Heartbeat, _>();
+    let app = app.ready().await.expect("the application starts");
     assert_eq!(next_beats(&mut received, 2).await, [1, 2]);
 
     assert!(matches!(
@@ -659,15 +646,15 @@ async fn a_panicking_method_restarts_a_periodic_actor_and_its_timer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_periodic_actor_stops_the_app_once_its_restart_limit_is_exceeded() {
     let (actor, mut received) = heartbeat(1, u64::MAX);
-    let app = App::new()
-        .actor(
-            actor
-                .every(BEAT, Heartbeat::beat)
-                .restart_limit(1, Duration::from_secs(60)),
-        )
-        .start()
-        .await
-        .expect("the application starts");
+    let mut app = App::begin().open().await.expect("the application starts");
+    app.actor(
+        actor
+            .every(BEAT, Heartbeat::beat)
+            .restart_limit(1, Duration::from_secs(60)),
+    )
+    .await
+    .expect("the application starts");
+    let app = app.ready().await.expect("the application starts");
     within(app.stopped()).await;
     let report = within(app.shutdown_with_report())
         .await
@@ -690,16 +677,16 @@ async fn an_unsupervised_periodic_actor_settles_calls_left_unread_at_shutdown() 
         gate,
         ..
     } = notes(0);
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("the application starts");
+    let actor = app
         .actor(
             notes
                 .every(Duration::from_secs(3600), |_notes| Answer::deferred())
                 .unsupervised(),
         )
-        .start()
         .await
         .expect("the application starts");
-    let actor = app.actor::<Notes, _>();
+    let app = app.ready().await.expect("the application starts");
 
     let held = tokio::spawn({
         let actor = actor.clone();

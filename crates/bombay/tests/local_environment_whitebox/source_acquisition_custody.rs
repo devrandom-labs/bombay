@@ -11,7 +11,7 @@ use behavior::{
     Interpretation, InterpretationProgress, MessageProtocol, Never, NoBirths, NoSends,
     SettlementStatus, SourceProgress, SourceSettlementCustody, Step, User, UserEvent,
 };
-use bombay_engine::{ActionsOf, ActiveEnvironment, Environment};
+use bombay_engine::{ActionsOf, Activated, ActiveEnvironment, Environment, RetirementLoans};
 use communication::Config;
 use core::future::Future;
 use core::ops::ControlFlow;
@@ -177,7 +177,10 @@ async fn preserve_source_cancellation(timing: CancellationTiming) {
             move |_, _, _| SourceCapabilityCustody { activation_tasks },
         );
     let control = environment.control();
-    let Ok((mut active, interpretation)) = ({
+    let Ok(Activated {
+        mut active,
+        interpretation,
+    }) = ({
         let mut environment = Some(environment);
         let mut initialization = Some(Actions::cont());
         let mut acquired = None;
@@ -190,7 +193,8 @@ async fn preserve_source_cancellation(timing: CancellationTiming) {
         assert!(environment.is_none());
         assert!(initialization.is_none());
         acquired.expect("the actual local activation result is acquired outside its producer")
-    }) else {
+    })
+    else {
         panic!("the actual local environment installs the source custody actor");
     };
     let Interpretation::Complete(initialization) = interpretation else {
@@ -236,16 +240,16 @@ async fn preserve_source_cancellation(timing: CancellationTiming) {
     let mut acquired_ingress = None;
     let mut settlements = Some(vec![initialization]);
     let mut received_retirement = None;
-    <_ as ActiveEnvironment<SourceCustodyActor>>::retire(
-        &mut retirement_environment,
-        &mut retirement_actions,
-        &mut received_interpretation,
-        &mut received_source,
-        &mut source_index,
-        &mut acquired_ingress,
-        &mut settlements,
-        &mut received_retirement,
-    )
+    <_ as ActiveEnvironment<SourceCustodyActor>>::retire(RetirementLoans {
+        environment: &mut retirement_environment,
+        actions: &mut retirement_actions,
+        interpretation: &mut received_interpretation,
+        source: &mut received_source,
+        source_index: &mut source_index,
+        ingress: &mut acquired_ingress,
+        settlements: &mut settlements,
+        received: &mut received_retirement,
+    })
     .await;
     assert!(retirement_environment.is_none());
     assert!(retirement_actions.is_none());
@@ -317,7 +321,8 @@ fn verify_source_input_retirement(
         SettlementStatus::Accepted
     );
     assert!(activation_tasks.is_empty());
-    assert_eq!(ingress.user.len(), 0);
+    assert_eq!(ingress.high.len(), 0);
+    assert_eq!(ingress.normal.len(), 0);
     assert_eq!(descendants, ());
     let [
         ActorInput::Mailbox(mailbox),
@@ -385,7 +390,10 @@ async fn owner_first_acquisition_retains_joint_ready_capability_failure_on_both_
             cancellation,
             move |_, _, _| SourceCapabilityCustody { activation_tasks },
         );
-        let Ok((mut active, initialization)) = ({
+        let Ok(Activated {
+            mut active,
+            interpretation: initialization,
+        }) = ({
             let mut environment = Some(environment);
             let mut initialization = Some(Actions::cont());
             let mut acquired = None;
@@ -398,7 +406,8 @@ async fn owner_first_acquisition_retains_joint_ready_capability_failure_on_both_
             assert!(environment.is_none());
             assert!(initialization.is_none());
             acquired.expect("the actual local activation result is acquired outside its producer")
-        }) else {
+        })
+        else {
             panic!("the actual local actor installs before input acquisition");
         };
         let Interpretation::Complete(initialization) = initialization else {
@@ -423,16 +432,16 @@ async fn owner_first_acquisition_retains_joint_ready_capability_failure_on_both_
         let mut acquired_ingress = None;
         let mut settlements = Some(vec![initialization]);
         let mut received_retirement = None;
-        <_ as ActiveEnvironment<SourceCustodyActor>>::retire(
-            &mut retirement_environment,
-            &mut retirement_actions,
-            &mut received_interpretation,
-            &mut received_source,
-            &mut source_index,
-            &mut acquired_ingress,
-            &mut settlements,
-            &mut received_retirement,
-        )
+        <_ as ActiveEnvironment<SourceCustodyActor>>::retire(RetirementLoans {
+            environment: &mut retirement_environment,
+            actions: &mut retirement_actions,
+            interpretation: &mut received_interpretation,
+            source: &mut received_source,
+            source_index: &mut source_index,
+            ingress: &mut acquired_ingress,
+            settlements: &mut settlements,
+            received: &mut received_retirement,
+        })
         .await;
         assert!(retirement_environment.is_none());
         assert!(retirement_actions.is_none());
@@ -478,7 +487,8 @@ async fn owner_first_acquisition_retains_joint_ready_capability_failure_on_both_
         assert!(retirement_failures.is_empty());
         assert_eq!(settlements.len(), 1);
         assert!(ingress.control.is_empty());
-        assert_eq!(ingress.user.len(), 0);
+        assert_eq!(ingress.high.len(), 0);
+        assert_eq!(ingress.normal.len(), 0);
         assert!(activation_tasks.is_empty());
         assert_eq!(descendants, ());
         assert!(unread_owner_cancellation.is_none());
@@ -520,7 +530,10 @@ async fn primary_capability_failure_returns_original_error_once_on_both_local_po
             cancellation,
             move |_, _, _| SourceCapabilityCustody { activation_tasks },
         );
-        let Ok((mut active, initialization)) = ({
+        let Ok(Activated {
+            mut active,
+            interpretation: initialization,
+        }) = ({
             let mut environment = Some(environment);
             let mut initialization = Some(Actions::cont());
             let mut acquired = None;
@@ -533,7 +546,8 @@ async fn primary_capability_failure_returns_original_error_once_on_both_local_po
             assert!(environment.is_none());
             assert!(initialization.is_none());
             acquired.expect("the actual local activation result is acquired outside its producer")
-        }) else {
+        })
+        else {
             panic!("the real local environment installs before acquiring the task failure");
         };
         let Interpretation::Complete(initialization) = initialization else {
@@ -568,16 +582,16 @@ async fn primary_capability_failure_returns_original_error_once_on_both_local_po
         let mut acquired_ingress = None;
         let mut settlements = Some(vec![initialization]);
         let mut received_retirement = None;
-        <_ as ActiveEnvironment<SourceCustodyActor>>::retire(
-            &mut retirement_environment,
-            &mut retirement_actions,
-            &mut received_interpretation,
-            &mut received_source,
-            &mut source_index,
-            &mut acquired_ingress,
-            &mut settlements,
-            &mut received_retirement,
-        )
+        <_ as ActiveEnvironment<SourceCustodyActor>>::retire(RetirementLoans {
+            environment: &mut retirement_environment,
+            actions: &mut retirement_actions,
+            interpretation: &mut received_interpretation,
+            source: &mut received_source,
+            source_index: &mut source_index,
+            ingress: &mut acquired_ingress,
+            settlements: &mut settlements,
+            received: &mut received_retirement,
+        })
         .await;
         assert!(retirement_environment.is_none());
         assert!(retirement_actions.is_none());
@@ -632,7 +646,8 @@ async fn primary_capability_failure_returns_original_error_once_on_both_local_po
             SettlementStatus::Accepted
         );
         assert!(ingress.control.is_empty());
-        assert_eq!(ingress.user.len(), 0);
+        assert_eq!(ingress.high.len(), 0);
+        assert_eq!(ingress.normal.len(), 0);
         assert!(activation_tasks.is_empty());
         assert_eq!(descendants, ());
         assert!(capability_failures.is_empty());

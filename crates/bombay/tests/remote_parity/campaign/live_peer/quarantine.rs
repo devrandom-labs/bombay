@@ -4,7 +4,6 @@
 //! `Uncertain`.
 
 use core::num::NonZeroU64;
-use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -12,24 +11,23 @@ use tokio::sync::Mutex as DispatchGate;
 
 use crate::durable::StoreConfig;
 use crate::ports::identity::OperationPermission;
-use crate::ports::reminder::PersistentTimestamp;
+use crate::ports::job::PersistentTimestamp;
 use crate::prelude::Hosted;
 use crate::remote::{
     CallOutput, DispatchError, InboundCall, OperationMutability, RemoteActor, RemoteProtocol,
     RemoteRef,
 };
-use crate::remote_adapter::mesh::node_key;
-use crate::remote_adapter::{MeshIdentity, actor_key};
+use crate::remote_adapter::keys::{actor_key, node_key};
 use crate::{ActorRef, App, LocalCallError, LocalClient, RegisteredActor};
 
 use super::super::super::peer::{
-    CALLER_AID, HOST_AID, ParityCallerIdentity, parity_deployment, parse_aid, spawn_stdin_lines,
+    CALLER_AID, HOST_AID, parity_deployment, parse_aid, spawn_stdin_lines,
 };
 use super::super::durable_evidence::{DirectCredit, StoppedCredit};
 use super::super::durable_ledger::{CampaignCodec, CodecRelease, RecipientLedger};
 use super::super::durable_sim::{LedgerReply, RECIPIENT_FAMILY, ledger_namespace};
 use super::super::law::{WakeSubject, classify_remote_call};
-use super::super::wake_subjects::{SubjectEntity, credit_subject, drain_subject, subject_id};
+use super::super::wake_subjects::{SubjectEntity, WakeHost, credit_subject, subject_id};
 use super::ledger::{
     LedgerHostLaunch, call_timeout, caller_identity, open_store, recording_identity, warm_route,
 };
@@ -137,7 +135,7 @@ impl RegisteredActor for HostedDirectLedger {
 impl RemoteProtocol for HostedDirectLedger {
     const PROTOCOL: &'static str = <DirectLedger as RemoteProtocol>::PROTOCOL;
     const SCHEMA_VERSION: NonZeroU64 = <DirectLedger as RemoteProtocol>::SCHEMA_VERSION;
-    type RemoteClient<Id: MeshIdentity> = <DirectLedger as RemoteProtocol>::RemoteClient<Id>;
+    type RemoteClient = <DirectLedger as RemoteProtocol>::RemoteClient;
 
     fn operation_permission(method: &str) -> Option<OperationPermission> {
         <DirectLedger as RemoteProtocol>::operation_permission(method)
@@ -169,45 +167,52 @@ impl RemoteActor for HostedDirectLedger {
 /// The routes the C-06 host declares: its direct ledger and its discovery pull.
 #[must_use]
 pub(in super::super) fn subject_host_routes() -> Vec<String> {
-    let deployment = parity_deployment();
     let host = parse_aid(HOST_AID);
     vec![
         String::from(
-            actor_key(
-                &deployment,
-                &host,
-                <DirectLedger as RemoteProtocol>::PROTOCOL,
-            )
-            .expect("valid direct ledger route"),
+            actor_key(&host, <DirectLedger as RemoteProtocol>::PROTOCOL)
+                .expect("valid direct ledger route"),
         ),
-        String::from(node_key(&deployment, &host).expect("valid C-06 host discovery route")),
+        String::from(node_key(&host).expect("valid C-06 host discovery route")),
     ]
 }
 
-pub(super) async fn run_host(addr: &str, certs: &Path, launch: &SubjectHostLaunch) {
+pub(super) async fn run_host(addr: &str, launch: &SubjectHostLaunch) {
     let LedgerHostLaunch { generation, store } = &launch.ledger;
     let observed = Arc::new(Mutex::new(Vec::new()));
-    let codec = CampaignCodec::new(launch.codec);
-    let app = App::new()
-        .store(StoreConfig::new(open_store(store)).codec(codec))
-        .test_identity(recording_identity(addr, certs, *generation, &observed))
-        .actor(RecipientLedger.namespace(ledger_namespace(
-            parity_deployment(),
-            RECIPIENT_FAMILY,
-            &parse_aid(HOST_AID),
-        )))
-        .actor(HostedDirectLedger(DirectLedger::default()).expose())
-        .start()
+    let namespace = ledger_namespace(parity_deployment(), RECIPIENT_FAMILY, &parse_aid(HOST_AID));
+    let wakes = WakeHost {
+        store: open_store(store),
+        namespace: namespace.clone(),
+        release: launch.codec,
+    };
+    let mut app = App::begin()
+        .store(
+            StoreConfig::new(wakes.store.clone())
+                .codec(CampaignCodec::new(launch.codec))
+                .namespace(namespace.clone()),
+        )
+        .test_identity(recording_identity(addr, *generation, &observed))
+        .open()
         .await
         .expect("the C-06 host starts");
-    let ledger = |subject| app.entity::<RecipientLedger, _>(subject_id(subject));
+    let entities = app
+        .entity(RecipientLedger.namespace(namespace))
+        .await
+        .expect("the C-06 host starts");
+    app.actor(HostedDirectLedger(DirectLedger::default()).expose())
+        .await
+        .expect("the C-06 host starts");
+    let runtime = app.mesh_control().runtime().clone();
+    let _app = app.ready().await.expect("the C-06 host starts");
+    let ledger = |subject| entities.get(subject_id(subject));
     let host = SUBJECT_HOST.get_or_init(|| SubjectHost {
         corrupt: ledger(WakeSubject::CorruptRecovered),
         future: ledger(WakeSubject::FutureSchemaQuarantined),
         observed: Arc::clone(&observed),
         gate: DispatchGate::new(()),
     });
-    emit_peer_ready(app.remote_runtime_id(), HOST_AID);
+    emit_peer_ready(&runtime, HOST_AID);
     let mut lines = spawn_stdin_lines();
     while let Some(command) = next_command::<LiveHostCommand>(&mut lines).await {
         match command {
@@ -216,15 +221,10 @@ pub(super) async fn run_host(addr: &str, certs: &Path, launch: &SubjectHostLaunc
                 drain_observed(&observed);
                 emit(&CampaignLine::Synced);
             }
-            LiveHostCommand::DrainReminders { subject, now_ms } => {
-                let drain = drain_subject(
-                    ledger(subject),
-                    app.reminders_for::<RecipientLedger, _>(),
-                    subject,
-                    PersistentTimestamp::from_unix_millis(now_ms),
-                )
-                .await;
-                emit(&CampaignLine::RemindersDrained(drain));
+            LiveHostCommand::DrainWakes { subject, now_ms } => {
+                let now = PersistentTimestamp::from_unix_millis(now_ms);
+                let drain = wakes.drain(ledger(subject), subject, now).await;
+                emit(&CampaignLine::WakesDrained(drain));
             }
             other @ (LiveHostCommand::Revoke
             | LiveHostCommand::RestoreGrant
@@ -240,21 +240,20 @@ pub(super) async fn run_host(addr: &str, certs: &Path, launch: &SubjectHostLaunc
     }
 }
 
-fn within(
-    ledger: &RemoteRef<DirectLedger, ParityCallerIdentity>,
-    budget: CallBudget,
-) -> RemoteRef<DirectLedger, ParityCallerIdentity> {
+fn within(ledger: &RemoteRef<DirectLedger>, budget: CallBudget) -> RemoteRef<DirectLedger> {
     ledger.clone().with_timeout(call_timeout(budget))
 }
 
-pub(super) async fn run_caller(addr: &str, certs: &Path) {
-    let app = App::new()
-        .test_identity(caller_identity(addr, certs))
-        .start()
+pub(super) async fn run_caller(addr: &str) {
+    let app = App::begin()
+        .test_identity(caller_identity(addr))
+        .open()
         .await
         .expect("the C-06 caller starts");
+    let runtime = app.mesh_control().runtime().clone();
+    let app = app.ready().await.expect("the C-06 caller starts");
     let ledger = app.remote::<DirectLedger>(parse_aid(HOST_AID));
-    emit_peer_ready(app.remote_runtime_id(), CALLER_AID);
+    emit_peer_ready(&runtime, CALLER_AID);
     let mut lines = spawn_stdin_lines();
     while let Some(command) = next_command::<LiveCallerCommand>(&mut lines).await {
         match command {
@@ -280,7 +279,7 @@ pub(super) async fn run_caller(addr: &str, certs: &Path) {
             other @ (LiveCallerCommand::Call(_)
             | LiveCallerCommand::CallBatch(_)
             | LiveCallerCommand::CommitDurable(_)
-            | LiveCallerCommand::DrainOutbox { .. }
+            | LiveCallerCommand::DrainJobs { .. }
             | LiveCallerCommand::ReadSettled { .. }) => {
                 panic!("the C-06 caller does not serve {other:?}")
             }

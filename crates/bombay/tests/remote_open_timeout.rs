@@ -10,8 +10,7 @@ use bombay::remote::{
 use bombay::testing::SimulatedMeshIdentity;
 use bombay::{App, StartupError};
 use core::time::Duration;
-use network_support::certificates::{Holder, deployment_roots, endpoints};
-use network_support::network::{listening, reserve_localhost_addresses};
+use network_support::network::{endpoints, listening, reserve_localhost_addresses};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep};
 
@@ -47,27 +46,30 @@ fn identity(node: &str, network: Network) -> SimulatedMeshIdentity {
 }
 
 fn with_open_timeout(open_timeout: Duration) -> SimulatedMeshIdentity {
-    let mut network = listening(&Holder::Recipient);
+    let mut network = listening();
     network.open_timeout = open_timeout;
     identity(UPSTREAM, network)
 }
 
 fn router(address: String, upstream: Option<String>) -> Network {
-    Network::router(
-        endpoints(&Holder::Router, vec![address]),
-        upstream.map(|address| endpoints(&Holder::Caller, vec![address])),
-        deployment_roots(),
-    )
+    let router = Network::router(endpoints(vec![address]));
+    match upstream {
+        Some(upstream) => router.with_upstream(endpoints(vec![upstream])),
+        None => router,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_timeout_accepts_its_bounds_and_refuses_everything_outside_them() {
     for accepted in [Duration::from_millis(100), Duration::from_secs(600)] {
-        let app = App::new()
+        let app = App::begin()
             .test_identity(with_open_timeout(accepted))
-            .start()
-            .await;
-        app.expect("a bound is valid")
+            .open()
+            .await
+            .expect("a bound is valid");
+        app.ready()
+            .await
+            .expect("a bound is valid")
             .shutdown()
             .await
             .expect("clean shutdown");
@@ -79,9 +81,9 @@ async fn open_timeout_accepts_its_bounds_and_refuses_everything_outside_them() {
         Duration::from_millis(600_001),
         Duration::MAX,
     ] {
-        let error = App::new()
+        let error = App::begin()
             .test_identity(with_open_timeout(refused))
-            .start()
+            .open()
             .await
             .expect_err("an unsupported timeout");
         assert!(
@@ -103,17 +105,22 @@ async fn open_timeout_accepts_its_bounds_and_refuses_everything_outside_them() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_started_router_reaches_its_upstream_on_the_first_call() {
     let [upstream_address, hub_address] = reserve_localhost_addresses();
-    let upstream = App::new()
+    let mut upstream = App::begin()
         .test_identity(identity(UPSTREAM, router(upstream_address.clone(), None)))
-        .actor(Ping.expose())
-        .start()
+        .open()
         .await
         .expect("the upstream router starts");
-    let hub = App::new()
+    upstream
+        .actor(Ping.expose())
+        .await
+        .expect("the upstream router starts");
+    let upstream = upstream.ready().await.expect("the upstream router starts");
+    let hub = App::begin()
         .test_identity(identity(HUB, router(hub_address, Some(upstream_address))))
-        .start()
+        .open()
         .await
         .expect("the hub router starts");
+    let hub = hub.ready().await.expect("the hub router starts");
     assert_eq!(
         hub.remote::<Ping>(aid(UPSTREAM))
             .ping(10)
@@ -129,9 +136,13 @@ async fn a_started_router_reaches_its_upstream_on_the_first_call() {
 async fn an_absent_upstream_delays_a_router_but_does_not_fail_it() {
     let [absent, hub_address] = reserve_localhost_addresses();
     let began = Instant::now();
-    let hub = App::new()
+    let hub = App::begin()
         .test_identity(identity(HUB, router(hub_address, Some(absent))))
-        .start()
+        .open()
+        .await
+        .expect("a router starts without its upstream");
+    let hub = hub
+        .ready()
         .await
         .expect("a router starts without its upstream");
     let waited = began.elapsed();
@@ -150,9 +161,13 @@ async fn an_inbound_router_does_not_stand_in_for_an_absent_upstream() {
     let [absent, hub_address, downstream_address] = reserve_localhost_addresses();
     let began = Instant::now();
     let hub = async {
-        let hub = App::new()
+        let hub = App::begin()
             .test_identity(identity(HUB, router(hub_address.clone(), Some(absent))))
-            .start()
+            .open()
+            .await
+            .expect("a router starts without its upstream");
+        let hub = hub
+            .ready()
             .await
             .expect("a router starts without its upstream");
         (hub, began.elapsed())
@@ -162,14 +177,15 @@ async fn an_inbound_router_does_not_stand_in_for_an_absent_upstream() {
         while TcpStream::connect(&hub_address).await.is_err() {
             sleep(Duration::from_millis(1)).await;
         }
-        App::new()
+        let app = App::begin()
             .test_identity(identity(
                 DOWNSTREAM,
                 router(downstream_address, Some(hub_address.clone())),
             ))
-            .start()
+            .open()
             .await
-            .expect("the downstream router starts")
+            .expect("the downstream router starts");
+        app.ready().await.expect("the downstream router starts")
     };
     let ((hub, hub_waited), downstream) = tokio::join!(hub, downstream);
     assert!(
@@ -183,23 +199,30 @@ async fn an_inbound_router_does_not_stand_in_for_an_absent_upstream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failover_client_does_not_wait_for_its_backup_address() {
     let [reachable, backup] = reserve_localhost_addresses();
-    let upstream = App::new()
+    let mut upstream = App::begin()
         .test_identity(identity(UPSTREAM, router(reachable.clone(), None)))
-        .actor(Ping.expose())
-        .start()
+        .open()
         .await
         .expect("the reachable router starts");
+    upstream
+        .actor(Ping.expose())
+        .await
+        .expect("the reachable router starts");
+    let upstream = upstream.ready().await.expect("the reachable router starts");
     let began = Instant::now();
-    let client = App::new()
+    let client = App::begin()
         .test_identity(identity(
             HUB,
             Network::client_with_strategy(
-                endpoints(&Holder::Caller, vec![reachable, backup]),
+                endpoints(vec![reachable, backup]),
                 ConnectStrategy::PriorityFailover,
-                deployment_roots(),
             ),
         ))
-        .start()
+        .open()
+        .await
+        .expect("the client connects to its first address");
+    let client = client
+        .ready()
         .await
         .expect("the client connects to its first address");
     let waited = began.elapsed();

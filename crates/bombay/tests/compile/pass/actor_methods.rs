@@ -67,14 +67,22 @@ async fn calls(counter: ActorRef<Counter>) -> Result<u64, LocalCallError> {
     counter.value().await
 }
 
+async fn register(counter: Counter) -> Result<(), StartupError> {
+    let mut single = App::begin().open().await?;
+    let _single: ActorRef<Counter> = single.actor(counter.clone()).await?;
+    let _mailroom: ActorRef<Mailroom> = single.actor(Mailroom::default()).await?;
+    let mut pooled = App::begin().open().await?;
+    let _pooled: ActorRef<Counter> = pooled.actor(counter.clone().workers(2)).await?;
+    let mut supervised = App::begin().open().await?;
+    let _supervised: ActorRef<Counter> = supervised.actor(counter.supervise()).await?;
+    Ok(())
+}
+
 fn main() {
     let mut counter = Counter::starting_at(40);
     assert_eq!(counter.increment(2), 42);
     assert_eq!(counter.value(), 42);
-    let _single = App::new().actor(counter.clone());
-    let _pooled = App::new().actor(counter.clone().workers(2));
-    let _supervised = App::new().actor(counter.supervise());
+    let _ = register;
     let _ = calls;
     let _ = mail;
-    let _mailroom = App::new().actor(Mailroom::default());
 }

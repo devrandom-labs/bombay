@@ -20,8 +20,9 @@ cd -- "$root"
 
 failed=0
 
-# 1. Example ceremony ceilings (keep every user-facing example concise).
+# 1. Example ceremony ceilings & zero raw-tokio leakage (every example runs on #[bombay::main]).
 example_count=0
+raw_tokio_hits=""
 if [ -d examples ]; then
   for dir in examples/*; do
     [ -d "$dir/src" ] || continue
@@ -34,7 +35,43 @@ if [ -d examples ]; then
       echo 'note: Keep user-facing examples concise (~50-150 lines) via presets and Application traits/modes.'
       failed=1
     fi
+    if [ -f "$dir/Cargo.toml" ]; then
+      toml_hits=$(grep -nE '^[[:space:]]*tokio[[:space:]]*=' "$dir/Cargo.toml" || true)
+      if [ -n "$toml_hits" ]; then
+        while IFS= read -r line; do
+          raw_tokio_hits+="$dir/Cargo.toml:$line"$'\n'
+        done <<< "$toml_hits"
+      fi
+    fi
+    rs_hits=$(grep -rnE '#\[tokio::main|(^|[^A-Za-z0-9_])tokio::' "$dir/src" || true)
+    if [ -n "$rs_hits" ]; then
+      raw_tokio_hits+="$rs_hits"$'\n'
+    fi
+    alias_hits=$(
+      ast-grep scan --inline-rules '
+id: example-type-alias
+language: Rust
+rule:
+  kind: type_item
+  not:
+    inside:
+      any:
+        - kind: impl_item
+        - kind: trait_item
+      stopBy: end
+' --json=stream -- "$dir/src" 2>/dev/null |
+        jq -r '"\(.file):\(.range.start.line + 1): \(.text)"' || true
+    )
+    if [ -n "$alias_hits" ]; then
+      printf 'error[example-type-alias]: examples/%s/src declares type alias(es) (RunningApp must be concrete, 0 aliases):\n%s\n' "$name" "$alias_hits"
+      failed=1
+    fi
   done
+fi
+if [ -n "$raw_tokio_hits" ] && [ "${DX_AUDIT_ALLOW_RAW_TOKIO:-0}" != "1" ]; then
+  echo 'error[example-raw-tokio]: user-facing examples must use #[bombay::main] / bombay::time / bombay::yield_now, never direct tokio:'
+  printf '%s' "$raw_tokio_hits"
+  failed=1
 fi
 
 # 2 & 3. Rust AST scan over production crates/*/src/**/*.rs (excluding #[cfg(test)] items).

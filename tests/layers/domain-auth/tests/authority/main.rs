@@ -2,14 +2,17 @@ mod cache;
 mod forwarding;
 mod grants;
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 
 use bombay_domain_auth::{
-    ActorHost, ActorName, AuthorityTime, CallerSession, DelegationDepth, DelegationGrant,
-    DelegationLimits, DelegationRoot, DeploymentId, GrantId, GrantParent, IssuerAuthority, NodeAid,
-    Operation, OperationName, OperationPermission, PrincipalAid, ProtocolName, RequestBinding,
-    RequestScope, RuntimeSessionId, ScopedActorId, TenantId,
+    ActorHost, ActorName, AuthorityFloor, AuthorityRevision, AuthorityTime, CallerSession,
+    DelegationDepth, DelegationGrant, DelegationLimits, DelegationRoot, DeploymentId, GrantId,
+    GrantParent, IssuerAuthority, NodeAid, Operation, OperationName, OperationPermission,
+    PrincipalAid, ProtocolName, RequestBinding, RequestScope, RevocationFloors, RevocationView,
+    RuntimeSessionId, ScopedActorId, TenantId,
 };
 
 const TWO: NonZeroUsize = NonZeroUsize::new(2).expect("valid fixture value");
@@ -121,4 +124,31 @@ fn issuers(request: &RequestBinding) -> BTreeMap<PrincipalAid, IssuerAuthority> 
             },
         ),
     ])
+}
+
+#[test]
+fn principal_hash_and_revocation_view_emptiness_reflect_domain_state() {
+    let sample = request();
+    let hash_of = |principal: &PrincipalAid| {
+        let mut hasher = DefaultHasher::new();
+        principal.hash(&mut hasher);
+        hasher.finish()
+    };
+    assert_eq!(
+        hash_of(&sample.caller.principal),
+        hash_of(&sample.caller.principal.clone())
+    );
+    assert_ne!(
+        hash_of(&sample.caller.principal),
+        hash_of(&sample.scope.actor.controller)
+    );
+
+    assert!(RevocationView::<PrincipalAid>::default().is_empty());
+    let mut floors = RevocationFloors::new(NonZeroUsize::MIN);
+    assert!(floors.view().is_empty());
+    let _raised = floors.raise(
+        sample.caller.principal.clone(),
+        AuthorityFloor::AtLeast(AuthorityRevision::new(1)),
+    );
+    assert!(!floors.view().is_empty());
 }

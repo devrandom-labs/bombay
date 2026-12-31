@@ -17,8 +17,12 @@ mod task {
     type Root = Task<MailAddr, u8, Route<Result>>;
 
     async fn run_one(command: fn(Route<Result>) -> TaskMessage<u8, Route<Result>>) -> Result {
-        let mut app = App::new()
-            .start()
+        let app = App::begin()
+            .open()
+            .await
+            .expect("an application without registrations starts");
+        let mut app = app
+            .ready()
             .await
             .expect("an application without registrations starts");
         let mut results = app
@@ -158,8 +162,12 @@ mod peers {
 
     impl Link {
         async fn start() -> Self {
-            let app = App::new()
-                .start()
+            let app = App::begin()
+                .open()
+                .await
+                .expect("an application without registrations starts");
+            let app = app
+                .ready()
                 .await
                 .expect("an application without registrations starts");
             let sender = app

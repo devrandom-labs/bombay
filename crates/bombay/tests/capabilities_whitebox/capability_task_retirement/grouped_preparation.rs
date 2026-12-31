@@ -71,6 +71,13 @@ impl EndpointAddress for PoolMailAddr {
     {
         installed.0
     }
+
+    fn address<P>(endpoint: &Self::Established<P>) -> Self
+    where
+        P: Protocol<Addr = Self>,
+    {
+        Self(endpoint.0)
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -398,7 +405,7 @@ pub(super) async fn admitted_group(
         .on(activation.started())
         .unwrap_or_else(|_| panic!("exact activation start"));
     assert_proxy_actions(&starting, 0, &[], 0, 0, 0);
-    let ready = activation.start().await;
+    let ready = activation.start(Instant::now).await;
     let reporting = proxy
         .on(ready)
         .unwrap_or_else(|_| panic!("actual immediate readiness"));
@@ -428,7 +435,7 @@ pub(super) async fn admitted_group(
         }
     };
     let roster_ready = supervisor
-        .on(ChildReport::new(proxy_id, outcome))
+        .on(ChildReport::new(proxy_id, outcome, Instant::now()))
         .unwrap_or_else(|_| panic!("actual roster readiness"));
     assert_supervisor_actions(&roster_ready, 0, &[], 0, 0);
     let stopped = ChildStopped::new(attempt.creation(), Ok(Exit::Normal), Instant::now());
@@ -439,6 +446,7 @@ pub(super) async fn admitted_group(
                 worker: attempt,
                 stopped,
             },
+            Instant::now(),
         ))
         .unwrap_or_else(|_| panic!("OneForAll selects all declared roles"));
     assert_supervisor_actions(&preparing, 0, &[], 0, 1);

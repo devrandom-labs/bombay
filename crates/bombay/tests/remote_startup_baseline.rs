@@ -1,4 +1,4 @@
-//! Repeated `App::start` refusals and cancellations return to a process resource baseline.
+//! Repeated `App::open` and `OpenApp::actor` refusals and cancellations return to a process resource baseline.
 #![cfg(feature = "remote")]
 
 #[path = "network_support/baseline.rs"]
@@ -6,25 +6,38 @@ mod baseline;
 mod network_support;
 
 use baseline::{QUIESCENCE_POLL, Residue, Schedule, batches, isolated_baseline, quiesce};
+use bombay::ports::identity::{
+    EvidenceClaims, IdentityAssurance, ProtectionInput, TenantId, VerificationFailure,
+    VerificationInput,
+};
 use bombay::remote::{
-    CallOutput, DeploymentId, DispatchError, InboundCall, MeshIdentity, MeshStartupError, Network,
-    NetworkLayout, NodeAid, OperationPermission, RemoteActor, RemoteCaller, RemoteProtocol,
+    AidSignatureRefusal, CallOutput, CarrierError, CarrierRefusal, DeploymentId, DispatchError,
+    InboundCall, MeshIdentity, MeshStartupError, Network, NetworkLayout, NodeAid,
+    OperationPermission, RemoteActor, RemoteCaller, RemoteProtocol, TransportBindingRefusal,
     TransportStartupError, key,
 };
 use bombay::testing::SimulatedMeshIdentity;
 use bombay::{ActorFailureAssessment, ActorRef, App, RetirementAssessment, StartupError};
+use bytes::Bytes;
 use core::cell::{Cell, RefCell};
+use core::fmt;
 use core::future::{Future, ready};
 use core::mem;
 use core::time::Duration;
-use network_support::certificates::{self, Holder, endpoints};
+use network_support::network::endpoints;
 use network_support::network::{client_layout, network, reserve_listener};
 use network_support::silent_peer::SilentPeer;
+use rustls::ServerConfig;
+use rustls::pki_types::PrivatePkcs8KeyDer;
+use rustls::version::TLS13;
 use std::fs;
 use std::io::{self, Read};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
 use tokio::task;
 use tokio::time::{Instant, sleep, timeout};
+use zenoh::link::{ProgrammaticTlsConfig, default_pq_tls13_provider};
+use zenoh::session::OpenBuilder;
 
 #[global_allocator]
 static ALLOCATOR: dhat::Alloc = dhat::Alloc;
@@ -104,18 +117,42 @@ impl InvalidRouteActor {
     }
 }
 
-#[derive(Clone)]
-struct InvalidRouteClient;
+struct InvalidRouteClient {
+    caller: RemoteCaller,
+}
 
-impl<Id: MeshIdentity> From<RemoteCaller<Id>> for InvalidRouteClient {
-    fn from(_caller: RemoteCaller<Id>) -> Self {
-        Self
+impl Clone for InvalidRouteClient {
+    fn clone(&self) -> Self {
+        Self {
+            caller: self.caller.clone(),
+        }
+    }
+}
+
+impl From<RemoteCaller> for InvalidRouteClient {
+    fn from(caller: RemoteCaller) -> Self {
+        Self { caller }
+    }
+}
+
+impl AsRef<RemoteCaller> for InvalidRouteClient {
+    fn as_ref(&self) -> &RemoteCaller {
+        &self.caller
+    }
+}
+
+impl fmt::Debug for InvalidRouteClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InvalidRouteClient")
+            .field("caller", &self.caller)
+            .finish()
     }
 }
 
 impl RemoteProtocol for InvalidRouteActor {
     const PROTOCOL: &'static str = "bad//route";
-    type RemoteClient<Id: MeshIdentity> = InvalidRouteClient;
+    type RemoteClient = InvalidRouteClient;
 
     fn operation_permission(_method: &str) -> Option<OperationPermission> {
         None
@@ -170,26 +207,60 @@ fn unused_address() -> SocketAddr {
 fn listening_at(address: SocketAddr) -> Network {
     network(NetworkLayout::Peer {
         connect: None,
-        listen: Some(endpoints(&Holder::Recipient, vec![address.to_string()])),
+        listen: Some(endpoints(vec![address.to_string()])),
     })
 }
 
-fn mismatched_key_at(address: SocketAddr) -> Network {
-    let mut listen = endpoints(&Holder::Recipient, vec![address.to_string()]);
-    listen.private_key = endpoints(&Holder::Caller, Vec::new()).private_key;
-    network(NetworkLayout::Peer {
-        connect: None,
-        listen: Some(listen),
-    })
+/// Signs its TLS bindings with a digest that its own verification refuses.
+struct MismatchedBinding(SimulatedMeshIdentity);
+
+impl MeshIdentity for MismatchedBinding {
+    type Error = <SimulatedMeshIdentity as MeshIdentity>::Error;
+
+    fn node_aid(&self) -> &NodeAid {
+        self.0.node_aid()
+    }
+
+    fn deployment(&self) -> &DeploymentId {
+        self.0.deployment()
+    }
+
+    fn tenant(&self) -> &TenantId {
+        self.0.tenant()
+    }
+
+    fn network(&self) -> &Network {
+        self.0.network()
+    }
+
+    fn assurance(&self) -> IdentityAssurance {
+        self.0.assurance()
+    }
+
+    fn protect<'a>(
+        &'a self,
+        input: ProtectionInput<'a>,
+    ) -> impl Future<Output = Result<Box<[u8]>, Self::Error>> + Send + 'a {
+        self.0.protect(input)
+    }
+
+    fn verify<'a>(
+        &'a self,
+        input: VerificationInput<'a>,
+    ) -> impl Future<Output = Result<Arc<EvidenceClaims>, VerificationFailure<Self::Error>>> + Send + 'a
+    {
+        self.0.verify(input)
+    }
+
+    fn sign_transport_binding(&self, message: &[u8]) -> Result<Bytes, AidSignatureRefusal> {
+        self.0.sign_transport_binding(&message[1..])
+    }
 }
 
-async fn refused_open(configuration: Network) -> TransportStartupError {
+async fn refused_open(identity: impl MeshIdentity) -> TransportStartupError {
     let opening = timeout(
         QUIESCENCE_DEADLINE,
-        App::new()
-            .test_identity(test_identity(configuration))
-            .actor(Counter::default().expose())
-            .start(),
+        App::begin().test_identity(identity).open(),
     )
     .await
     .expect("a refused startup finishes");
@@ -211,10 +282,16 @@ async fn refused_open(configuration: Network) -> TransportStartupError {
 
 async fn tls_refusal() {
     let address = unused_address();
-    let cause = refused_open(mismatched_key_at(address)).await;
+    let cause = refused_open(MismatchedBinding(test_identity(listening_at(address)))).await;
     assert!(
-        matches!(cause, TransportStartupError::Open { .. }),
-        "a mismatched key is a native open refusal: {cause}"
+        matches!(
+            &cause,
+            TransportStartupError::Carrier(CarrierError::Refused(refusal)) if matches!(
+                &**refusal,
+                CarrierRefusal::Binding(TransportBindingRefusal::Signature { .. })
+            )
+        ),
+        "a TLS key the node did not bind is refused: {cause}"
     );
     rebind(address).expect("the refused TLS listener port is free");
 }
@@ -222,7 +299,7 @@ async fn tls_refusal() {
 async fn bind_refusal() {
     let holder = reserve_listener();
     let address = holder.local_addr().expect("the held listener address");
-    let cause = refused_open(listening_at(address)).await;
+    let cause = refused_open(test_identity(listening_at(address))).await;
     assert!(
         matches!(cause, TransportStartupError::Open { .. }),
         "a held port is a native open refusal: {cause}"
@@ -241,10 +318,7 @@ async fn closed_by_opening(mut stream: TcpStream) -> io::Result<()> {
 /// Only a client waits for its connection until the transport gives up; a
 /// peer's open returns after the 500 ms scouting delay.
 fn client_connecting(peer: &SilentPeer) -> Network {
-    network(client_layout(endpoints(
-        &Holder::Caller,
-        vec![peer.locator()],
-    )))
+    network(client_layout(endpoints(vec![peer.locator()])))
 }
 
 /// Drops a pending opening once it is inside the TLS handshake. The socket
@@ -254,10 +328,9 @@ async fn cancelled_mid_handshake() -> TcpStream {
     let peer = SilentPeer::bind();
     let configuration = client_connecting(&peer);
     let mut opening = Box::pin(
-        App::new()
+        App::begin()
             .test_identity(test_identity(configuration))
-            .actor(Counter::default().expose())
-            .start(),
+            .open(),
     );
     let stream = tokio::select! {
         _ = &mut opening => panic!("the opening finished against a silent peer"),
@@ -292,14 +365,13 @@ async fn cancelled_listening_peer() -> CancelledPeer {
     let peer = SilentPeer::bind();
     let listen = unused_address();
     let configuration = network(NetworkLayout::Peer {
-        connect: Some(endpoints(&Holder::Caller, vec![peer.locator()])),
-        listen: Some(endpoints(&Holder::Caller, vec![listen.to_string()])),
+        connect: Some(endpoints(vec![peer.locator()])),
+        listen: Some(endpoints(vec![listen.to_string()])),
     });
     let mut opening = Box::pin(
-        App::new()
+        App::begin()
             .test_identity(test_identity(configuration))
-            .actor(Counter::default().expose())
-            .start(),
+            .open(),
     );
     tokio::select! {
         biased;
@@ -343,13 +415,22 @@ async fn cancelled_listening_peers(rounds: usize) {
 
 async fn partial_exposure_rollback() {
     let address = unused_address();
+    let mut app = timeout(
+        QUIESCENCE_DEADLINE,
+        App::begin()
+            .test_identity(test_identity(listening_at(address)))
+            .open(),
+    )
+    .await
+    .expect("a refused partial exposure finishes")
+    .expect("the session opens");
+    let first = timeout(QUIESCENCE_DEADLINE, app.actor(First::default().expose()))
+        .await
+        .expect("a refused partial exposure finishes");
+    let _first = first.expect("the first exposure starts");
     let refused = timeout(
         QUIESCENCE_DEADLINE,
-        App::new()
-            .test_identity(test_identity(listening_at(address)))
-            .actor(First::default().expose())
-            .actor(InvalidRouteActor::default().expose())
-            .start(),
+        app.actor(InvalidRouteActor::default().expose()),
     )
     .await
     .expect("a refused partial exposure finishes");
@@ -483,39 +564,44 @@ async fn the_batch_rule_separates_leaks_from_one_allocation() {
         .expect_err("a second allocation during the recheck");
 }
 
-fn native_listener(listen: SocketAddr) -> zenoh::Config {
-    let directory = certificates::directory();
-    let file = |name: &str| {
-        let path = directory.join(name);
-        let text = path.to_str().expect("UTF-8 fixture certificate path");
-        serde_json::to_string(text).expect("JSON-encoded fixture certificate path")
-    };
+/// The TLS of a raw session that listens and completes no handshake.
+fn listening_tls() -> ProgrammaticTlsConfig {
+    let certified = rcgen::generate_simple_self_signed(["localhost".to_owned()])
+        .expect("a self-signed listener certificate");
+    let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
+    let server = ServerConfig::builder_with_provider(default_pq_tls13_provider())
+        .with_protocol_versions(&[&TLS13])
+        .expect("the provider supports TLS 1.3")
+        .with_no_client_auth()
+        .with_single_cert(vec![certified.cert.der().clone()], key.into())
+        .expect("the key signs for its certificate");
+    let server = Arc::new(server);
+    ProgrammaticTlsConfig {
+        server_config: Some(Arc::new(move || Arc::clone(&server))),
+        client_config: Arc::new(|_endpoint| Err("this session only listens".into())),
+        extract_peer_identity: Arc::new(|_carriers, _direction| {
+            Err("this listener admits no peer".into())
+        }),
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the inversion needs the SDK handle the adapter keeps private"
+)]
+fn native_listener(listen: SocketAddr) -> OpenBuilder<zenoh::Config> {
     let mut config = zenoh::Config::default();
     for (path, value) in [
         ("mode", "\"peer\"".to_owned()),
         ("scouting/multicast/enabled", "false".to_owned()),
         ("scouting/gossip/enabled", "false".to_owned()),
         ("listen/endpoints", format!("[\"tls/{listen}\"]")),
-        ("transport/link/tls/enable_mtls", "true".to_owned()),
-        ("transport/link/tls/use_public_pki", "false".to_owned()),
-        (
-            "transport/link/tls/root_ca_certificate",
-            file("root-ca.pem"),
-        ),
-        (
-            "transport/link/tls/listen_certificate",
-            file("caller-certificate.pem"),
-        ),
-        (
-            "transport/link/tls/listen_private_key",
-            file("caller-private-key.pem"),
-        ),
     ] {
         config
             .insert_json5(path, &value)
             .unwrap_or_else(|cause| panic!("native setting {path}: {cause}"));
     }
-    config
+    zenoh::open(config).with_programmatic_tls(listening_tls())
 }
 
 async fn bound(listen: SocketAddr) {
@@ -536,22 +622,14 @@ async fn bound(listen: SocketAddr) {
     }
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the inversion needs the SDK handle the adapter keeps private"
-)]
 async fn dropped_opening() {
     let listen = unused_address();
-    let opening = zenoh::open(native_listener(listen)).start();
+    let opening = native_listener(listen).start();
     bound(listen).await;
     drop(opening);
     released(listen).await;
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the inversion needs the SDK handle the adapter keeps private"
-)]
 /// Inversion: forgetting the SDK handle skips its closing `Drop`, and the same
 /// checks that pass for a dropped handle must report what stays held.
 async fn forgotten_opening_is_detected() {
@@ -564,7 +642,7 @@ async fn forgotten_opening_is_detected() {
     .await
     .expect("a dropped opening releases its resources");
     let listen = unused_address();
-    let opening = zenoh::open(native_listener(listen)).start();
+    let opening = native_listener(listen).start();
     bound(listen).await;
     mem::forget(opening);
     let residue = quiesce(baseline, HEAP_GROWTH_BOUND_BYTES, QUIESCENCE_DEADLINE)

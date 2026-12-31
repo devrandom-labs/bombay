@@ -2,20 +2,22 @@ pub use creation::{EstablishNativeChild, NativeChild, PendingChild};
 pub(crate) mod children;
 mod creation;
 mod delivery;
+mod ended_children;
 pub(crate) mod interpreters;
 pub(crate) mod observation;
 mod reports;
 pub(crate) mod timers;
 
 use crate::address::{ApplicationAddresses, MailAddr};
-use crate::capabilities::children::{NoChildBindings, RetireChildTasks};
+use crate::capabilities::children::{EndedCustody, NoChildBindings, RetireChildTasks};
 use crate::local::execution::{ActivationTasks, PipeRefusal};
+use crate::local::ingress::ResidentActivity;
 use crate::local::mailbox::MailboxCapacity;
 use crate::local::observation::TerminationObservations;
 use crate::local::reports::LocalTerminalReports;
 use crate::local::settlement::{
     ActionSettlementOf, CapabilityRetirement, CommitActions, InterpretedActionSettlement,
-    admit_continuation,
+    admit_continuation, release_refused_sends,
 };
 use crate::local::timers::LocalTimers;
 use crate::termination::{
@@ -33,6 +35,7 @@ use communication::{ControlClosed, ControlSender};
 
 use crate::observe::Observation;
 use core::future::Future;
+use core::mem;
 use core::num::NonZeroUsize;
 use interpreters::InterpreterStartup;
 use observation::ObservationRegistration;
@@ -81,6 +84,7 @@ where
             next_local_source: LocalSource::Observation,
             next_child_route: 0,
             operation_failures: ActorFailureAssessment::NoFailuresFound,
+            refusals: TurnRefusals::None,
             child_bindings: Some(child_bindings),
             activation_tasks: Some(ActivationTasks::new()),
             exact_observations: Arc::new(Mutex::new(Some(HashMap::new()))),
@@ -94,10 +98,42 @@ impl<C, N, P, Bindings, Services> ApplicationCapabilities<C, N, P, Bindings, Ser
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
 {
+    /// Record that a target refused a delivery nobody asked the settlement of.
+    pub(crate) fn note_refused_delivery(&mut self) {
+        if self.refusals == TurnRefusals::None {
+            self.refusals = TurnRefusals::Deliveries;
+        }
+    }
+
+    /// Pin the turn's settlement when `settlement` returns its item: retirement owns it.
+    pub(crate) fn keep_refused<Settlement: ClassifySettlement>(
+        &mut self,
+        settlement: Settlement,
+    ) -> Settlement {
+        if settlement.settlement_status() != SettlementStatus::Accepted {
+            self.refusals = TurnRefusals::Kept;
+        }
+        settlement
+    }
+
     #[cfg(feature = "durable")]
     pub(crate) fn with_entity_work(mut self, work: Option<crate::entity::EntityWork>) -> Self {
         self.entity_work = work;
         self
+    }
+
+    /// Count each piped step of this entity as work of its resident.
+    pub(crate) fn with_resident(mut self, activity: Arc<ResidentActivity>) -> Self {
+        self.activation_tasks = self
+            .activation_tasks
+            .map(|tasks| tasks.with_resident(activity));
+        self
+    }
+
+    pub(crate) fn mark_turn_epilogue(&self) {
+        if let Some(tasks) = &self.activation_tasks {
+            tasks.mark_turn_epilogue();
+        }
     }
 
     fn with_parent<Parent>(
@@ -119,6 +155,7 @@ where
             next_local_source: self.next_local_source,
             next_child_route: self.next_child_route,
             operation_failures: self.operation_failures,
+            refusals: self.refusals,
             child_bindings: self.child_bindings,
             activation_tasks: self.activation_tasks,
             exact_observations: self.exact_observations,
@@ -144,6 +181,7 @@ where
             next_local_source,
             next_child_route,
             operation_failures,
+            refusals,
             child_bindings,
             activation_tasks,
             exact_observations,
@@ -174,6 +212,7 @@ where
                 next_local_source,
                 next_child_route,
                 operation_failures,
+                refusals,
                 child_bindings,
                 activation_tasks,
                 exact_observations,
@@ -189,12 +228,14 @@ where
     where
         C::Event: InjectEvent<Control, Path>,
     {
-        let event = C::Event::inject_at(control);
-        match self.control.send(event) {
-            Ok(()) => {}
-            Err(ControlClosed(_)) => {
-                unreachable!("the actor control lane remains live while its effects commit")
-            }
+        self.send_to_self(C::Event::inject_at(control));
+    }
+
+    /// Put `event` into the actor's own control lane, which its receiver keeps open until its
+    /// effects are committed.
+    fn send_to_self(&self, event: C::Event) {
+        if let Err(ControlClosed(_undelivered)) = self.control.send(event) {
+            panic!("the actor control lane remains live while its effects commit");
         }
     }
 
@@ -212,6 +253,29 @@ where
             .as_mut()
             .expect("live activation tasks remain installed")
             .check_pipe_capacity(limit, self.mailbox_capacity)
+    }
+
+    #[cfg(feature = "remote")]
+    pub(crate) fn check_task_capacity(&self) -> Result<(), PipeRefusal> {
+        self.activation_tasks
+            .as_ref()
+            .expect("live activation tasks remain installed")
+            .check_task_capacity(self.mailbox_capacity)
+    }
+
+    /// Run one step of the runtime's own beside the actor's turns. Retirement
+    /// waits for it.
+    #[cfg(feature = "remote")]
+    pub(crate) fn record_spawned_step(
+        &mut self,
+        step: impl Future<Output = C::Event> + Send + 'static,
+    ) where
+        C::Event: Send + 'static,
+    {
+        self.activation_tasks
+            .as_mut()
+            .expect("live activation tasks remain installed")
+            .spawn_event(step);
     }
 
     pub(crate) fn record_spawned_pipe(
@@ -260,6 +324,11 @@ where
                 },
             };
             self.next_local_source = next;
+            if let Some(bindings) = &mut self.child_bindings {
+                self.observations
+                    .stopped_children
+                    .retain(|id| bindings.record_ended(*id) == EndedCustody::Unjoined);
+            }
             if let Some(event) = event? {
                 return Ok(event);
             }
@@ -493,6 +562,7 @@ where
             Step::Goto(never) => match *never {},
             Step::Stop(_) => TerminalReportDisposition::Retain,
         };
+        self.capabilities_mut().refusals = TurnRefusals::None;
         ActionsOf::<B>::interpret::<_, B::Event, behavior::Here>(progress, self.capabilities_mut())
             .await;
         if let Some(InterpretationProgress::Completed(settlement)) = progress {
@@ -533,6 +603,12 @@ where
                 B::Event,
             >>::offer_next_to_source(custody, self.capabilities_mut())
             .await;
+            // The Driver offers the newest settlement first, so the turn's record is
+            // about this one. An earlier settlement offered again finds none.
+            if mem::take(&mut self.capabilities_mut().refusals) == TurnRefusals::Deliveries {
+                let ((creations, sends), _) = custody;
+                release_refused_sends(creations.as_ref(), sends);
+            }
         }
         <ActionSettlementOf<B> as SourceSettlementCustody<
             ApplicationCapabilities<Actor, Spaces, Parent, Bindings, Services>,
@@ -620,6 +696,17 @@ enum LocalSource {
     Startup,
 }
 
+/// Which sends of the last committed turn a target refused.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum TurnRefusals {
+    #[default]
+    None,
+    /// Only deliveries, whose sender asked for no settlement.
+    Deliveries,
+    /// At least one item its actor's retirement returns.
+    Kept,
+}
+
 pub(crate) struct ApplicationCapabilities<
     Actor,
     Spaces,
@@ -644,6 +731,7 @@ pub(crate) struct ApplicationCapabilities<
     next_local_source: LocalSource,
     next_child_route: u64,
     operation_failures: ActorFailureAssessment,
+    refusals: TurnRefusals,
     child_bindings: Option<Bindings>,
     activation_tasks: Option<ActivationTasks<Actor::Event>>,
     exact_observations: Arc<Mutex<Option<HashMap<ObservationId, ObservationRegistration>>>>,

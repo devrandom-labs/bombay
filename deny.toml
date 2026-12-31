@@ -4,12 +4,17 @@
 [advisories]
 version = 2
 yanked = "deny"
-# These scoped maintenance exceptions retain audited immutable dependencies.
-# Native bans below constrain its owning edge and stable versions; any source,
-# version, edge or compiler change reopens the PRD decision. Vulnerabilities stay checked.
+# Scoped advisory exceptions: three maintenance advisories (`RUSTSEC-2026-0542`,
+# `RUSTSEC-2024-0436`, `RUSTSEC-2026-0173`) plus one transitive public-key-only
+# ECDSA timing advisory (`RUSTSEC-2026-0387` via `cesr-rs 0.14.0`). Native bans
+# below pin each advisory crate's version and owning wrapper chain so any
+# upgrade or new direct edge fails `[bans]` and reopens review; all other
+# advisories remain denied.
 ignore = [
   { id = "RUSTSEC-2026-0542", reason = "Audited humantime 2.4.0 timestamp uses only via uhlc 0.8.2 and zenoh-util 1.10.1; runtime maintenance risk and reopening conditions: static-remote-actors PRD." },
   { id = "RUSTSEC-2024-0436", reason = "Audited paste 1.0.15 only via token-cell 2.1.1; see static-remote-actors PRD and owning bans." },
+  { id = "RUSTSEC-2026-0173", reason = "Inactive cfg(hax)-only proc-macro-error2 2.0.1 via hax-lib-macros 0.3.7 under core-models 0.0.7 / libcrux-ml-dsa 0.0.13 (never compiled on non-hax targets); constrained by owning bans below." },
+  { id = "RUSTSEC-2026-0387", reason = "Transitive crypto-bigint 0.5.5 via cesr-rs 0.14.0 (p256 0.13.2 / k256 0.13.4 public-key verification only in Bombay; TLS carrier uses aws-lc-rs); pinned to =0.5.5 below until cesr-rs upgrades to p256/k256 0.14 on non-yanked crypto-bigint >=0.7.9 (patched in >=0.7.6; 0.7.6-0.7.8 yanked)." },
 ]
 
 [licenses]
@@ -89,6 +94,23 @@ deny = [
   { name = "paste", version = ">1.0.15", reason = "Reopen maintenance review before upgrade" },
   { name = "token-cell", version = "<2.1.1", reason = "Only the qualified stable owner" },
   { name = "token-cell", version = ">2.1.1", reason = "Reopen compatibility review before upgrade" },
+  { name = "proc-macro-error2", wrappers = ["hax-lib-macros"], reason = "Only the inactive cfg(hax) libcrux formal-verification macro owner" },
+  { name = "proc-macro-error2", version = "<2.0.1", reason = "Only the locked cfg(hax) macro version" },
+  { name = "proc-macro-error2", version = ">2.0.1", reason = "Reopen maintenance review before upgrade" },
+  { name = "hax-lib-macros", version = "<0.3.7", reason = "Only the locked cfg(hax) owner versions" },
+  { name = "hax-lib-macros", version = ">0.4.2", reason = "Reopen cfg(hax) macro review before upgrade" },
+  { name = "crypto-bigint", wrappers = ["elliptic-curve"], reason = "Only transitive cesr-rs 0.14.0 elliptic-curve 0.13.8 owner until cesr-rs upgrades to p256/k256 0.14" },
+  { name = "crypto-bigint", version = "<0.5.5", reason = "Forbid older crypto-bigint versions" },
+  { name = "crypto-bigint", version = ">0.5.5", reason = "Reopen RUSTSEC-2026-0387 review on upgrade and require non-yanked >=0.7.9" },
+  { name = "elliptic-curve", wrappers = ["ecdsa", "k256", "p256", "primeorder"], reason = "Only transitive cesr-rs 0.14.0 ECDSA verification curve crates" },
+  { name = "elliptic-curve", version = "<0.13.8", reason = "Only the locked cesr-rs 0.14.0 elliptic-curve owner" },
+  { name = "elliptic-curve", version = ">0.13.8", reason = "Reopen RUSTSEC-2026-0387 review when upgrading elliptic-curve" },
+  { name = "ecdsa", wrappers = ["k256", "p256"], reason = "Only transitive cesr-rs 0.14.0 curve verification owners" },
+  { name = "primeorder", wrappers = ["p256"], reason = "Only transitive cesr-rs 0.14.0 p256 owner" },
+  { name = "p256", wrappers = ["cesr-rs"], reason = "Forbid direct p256 signing dependencies under RUSTSEC-2026-0387 exception" },
+  { name = "k256", wrappers = ["cesr-rs"], reason = "Forbid direct k256 signing dependencies under RUSTSEC-2026-0387 exception" },
+  { name = "zenoh-shm", reason = "Forbid POSIX shared-memory dependencies in Bombay (#972)" },
+  { name = "bombay-zenoh-shm", reason = "Forbid POSIX shared-memory dependencies in Bombay (#972)" },
 ]
 
 [sources]

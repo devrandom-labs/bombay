@@ -1,26 +1,19 @@
 //! Typed durable writer resolutions, authority errors, and cache states (`B5`).
 
+use core::fmt;
 use std::sync::Arc;
 
 use mnesis::{AggregateRoot, Version};
 use mnesis_store::inbox::{PolicyRevision, RecordedCommand};
 use mnesis_store::{AllPosition, AppendError, StreamKey};
 
-use crate::domain::durable::StreamVersion;
-use crate::domain::placement::PeerHealth;
-use crate::ports::identity::{DeploymentId, ProtocolName};
-use crate::ports::reminder::ReminderRefusal;
-
 use super::command::record::{self, MalformedRecord, UnreadableRecord};
 use super::command::{PrepareError, ReceiptMismatch};
 use super::error_cause::{RecordedPosition, SharedError};
-use super::migration::stream_head;
-use super::namespace::ScopeError;
-use super::placement::{
-    AdmissionRefusal, Assignment, FenceRefusal, Holder, PlacementClaim, PlacementScope,
-};
-use super::reminder::MnesisRemindersError;
+use super::job::JobRefusal;
+use super::ledger::InboxFailure;
 use super::replay::{IncompatibleEvent, Quarantine};
+use super::sharding::ShardRefusal;
 use super::{
     Accepted, AdvanceError, DeduplicationStop, Hosted, HostingEpoch, InboxViolation, PolicyError,
     RecordedEvidence, TransferError, VersionedState,
@@ -75,6 +68,8 @@ pub enum RecordError {
 }
 
 /// Whether the command ran, recovered an original result, or stopped with typed evidence.
+#[derive(thiserror::Error)]
+#[error("the call ended with `{}`", self.reason())]
 pub enum Resolution<A: Hosted> {
     /// The guarded inbox committed the command.
     Committed {
@@ -95,14 +90,10 @@ pub enum Resolution<A: Hosted> {
     HostingEpoch(Option<HostingEpoch>),
     /// This activation acquired or verified its active writer claim at this `HostingEpoch`.
     Activated(HostingEpoch),
-    /// A claimed reminder arrived on a cold/passivated activation whose stream still holds this epoch.
-    WriterNotActive {
-        observed: HostingEpoch,
-    },
-    /// A reminder delivery or recovery failed Layer 2a authority, claim, or scope checks.
-    ReminderRefused(ReminderRefusal),
-    /// Reading or verifying reminder state failed in the native reminder store.
-    ReminderStore(MnesisRemindersError<SharedError>),
+    /// A job this Entity set for itself was not applied; nothing was written.
+    JobRefused(#[source] JobRefusal),
+    /// The store proves the call did nothing, for a passing cause. The same call may be repeated.
+    NotApplied(SharedError),
     /// The command was committed earlier; its recorded decision.
     Recovered {
         /// Whether the original command appended events.
@@ -149,6 +140,65 @@ pub enum Resolution<A: Hosted> {
     Uncertain(AppendError<SharedError>),
     /// The store family was fail-closed poisoned by an earlier fatal durability fault (`B5`).
     StorePoisoned,
+}
+
+impl<A: Hosted> From<InboxFailure> for Resolution<A> {
+    fn from(failure: InboxFailure) -> Self {
+        match failure {
+            InboxFailure::NotApplied(cause) => Self::NotApplied(cause),
+            InboxFailure::Store(cause) => Self::Read(cause),
+        }
+    }
+}
+
+impl<A: Hosted> Resolution<A> {
+    /// The name of this resolution without its evidence.
+    pub(in crate::durable) const fn reason(&self) -> &'static str {
+        match self {
+            Self::Committed { .. } => "Committed",
+            Self::Rejected(_) => "Rejected",
+            Self::Current(_) => "Current",
+            Self::Version(_) => "Version",
+            Self::HostingEpoch(_) => "HostingEpoch",
+            Self::Activated(_) => "Activated",
+            Self::JobRefused(JobRefusal::IntakeBehind) => "JobRefused(IntakeBehind)",
+            Self::JobRefused(JobRefusal::Superseded) => "JobRefused(Superseded)",
+            Self::NotApplied(_) => "NotApplied",
+            Self::Recovered { .. } => "Recovered",
+            Self::Missing => "Missing",
+            Self::Advance(_) => "Advance",
+            Self::Retention(_) => "Retention",
+            Self::Unreadable(_) => "Unreadable",
+            Self::Read(_) => "Read",
+            Self::Policy { .. } => "Policy",
+            Self::PolicyChanged { .. } => "PolicyChanged",
+            Self::Inbox(_) => "Inbox",
+            Self::Authority(_) => "Authority",
+            Self::Conflict { .. } => "Conflict",
+            Self::Regressed { .. } => "Regressed",
+            Self::ReplayRead { .. } => "ReplayRead",
+            Self::Quarantined(_) => "Quarantined",
+            Self::Prepare(_) => "Prepare",
+            Self::Uncertain(_) => "Uncertain",
+            Self::StorePoisoned => "StorePoisoned",
+        }
+    }
+}
+
+/// Names the resolution only: an aggregate's state and error need not be `Debug`.
+impl<A: Hosted> fmt::Debug for Resolution<A> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.reason())
+    }
+}
+
+impl<A: Hosted> From<AdvanceError> for Resolution<A> {
+    fn from(error: AdvanceError) -> Self {
+        match error {
+            AdvanceError::NotApplied(cause) => Self::NotApplied(cause),
+            refused => Self::Advance(refused),
+        }
+    }
 }
 
 impl<A: Hosted> Resolution<A> {
@@ -214,12 +264,6 @@ impl<A: Hosted> Resolution<A> {
             | Self::StorePoisoned => true,
             Self::Uncertain(append_error) => matches!(append_error, AppendError::Store(_)),
             Self::Advance(advance_error) => advance_error.is_fatal_store_fault(),
-            Self::ReminderStore(rem_error) => matches!(
-                rem_error,
-                MnesisRemindersError::Read(_)
-                    | MnesisRemindersError::Malformed(_)
-                    | MnesisRemindersError::HeadRegressed { .. }
-            ),
             Self::Committed {
                 receipt_check: Ok(()),
                 ..
@@ -229,8 +273,8 @@ impl<A: Hosted> Resolution<A> {
             | Self::Version(_)
             | Self::HostingEpoch(_)
             | Self::Activated(_)
-            | Self::WriterNotActive { .. }
-            | Self::ReminderRefused(_)
+            | Self::JobRefused(_)
+            | Self::NotApplied(_)
             | Self::Recovered { .. }
             | Self::Missing
             | Self::Retention(_)
@@ -246,85 +290,26 @@ impl<A: Hosted> Resolution<A> {
 /// Failure to acquire or retain the precise writer claim.
 #[derive(Debug)]
 pub enum AuthorityError {
-    Scope(ScopeError<SharedError>),
-    PlacementMap(SharedError),
-    MissingHostIdentity,
-    WrongDeployment {
-        expected: DeploymentId,
-        observed: DeploymentId,
-    },
-    Reserve(SharedError),
-    WrongScope {
-        expected: PlacementScope,
-        reservation: Box<Assignment>,
-    },
-    WrongTarget {
-        expected: Holder,
-        reservation: Box<Assignment>,
-    },
-    WrongFamily {
-        expected: ProtocolName,
-        reservation: Box<Assignment>,
-    },
-    WrongPrior {
-        observed: Option<HostingEpoch>,
-        reservation: Box<Assignment>,
-    },
+    /// The Entity's canonical ID starts with the key prefix the store reserves for framed
+    /// streams. Nothing was read or written.
+    ReservedId,
+    /// The store did not move the stream's writer epoch on from `prior`.
     Transfer {
         prior: Option<HostingEpoch>,
-        reservation: Option<Box<Assignment>>,
         cause: TransferError,
     },
-    Confirm {
-        epoch: HostingEpoch,
-        reservation: Box<Assignment>,
-        cause: SharedError,
-    },
-    WrongClaim {
-        reservation: Box<Assignment>,
-        observed: Box<PlacementClaim>,
-    },
-    Observe(SharedError),
-    Blocked {
-        reason: AdmissionRefusal,
-        authority: Result<(), FenceRefusal>,
-    },
+    /// A later writer holds the stream; this activation retires.
     Stale {
         offered: HostingEpoch,
         current: Option<HostingEpoch>,
     },
+    /// The store reports an epoch older than the one this writer claimed.
     EpochRegressed {
         offered: HostingEpoch,
         current: Option<HostingEpoch>,
     },
-}
-
-pub(super) enum Claim {
-    Local(HostingEpoch),
-    Assigned(Box<AssignedClaim>),
-}
-
-pub(super) struct AssignedClaim {
-    pub(super) exact: Arc<PlacementClaim>,
-    pub(super) continuity: Option<PeerHealth>,
-    /// The recorded final version of a planned handoff this claim adopted (`FAIL-07`).
-    pub(super) recovery: Option<StreamVersion>,
-}
-
-impl Claim {
-    pub(super) fn epoch(&self) -> HostingEpoch {
-        match self {
-            Self::Local(epoch) => *epoch,
-            Self::Assigned(claim) => claim.exact.epoch,
-        }
-    }
-
-    pub(super) const fn recovery(&self) -> Option<StreamVersion> {
-        match self {
-            Self::Local(_) => None,
-            Self::Assigned(claim) => claim.recovery,
-        }
-    }
+    /// This node does not hold the Entity's shard. The command did not run here.
+    Shard(ShardRefusal),
 }
 
 pub(super) enum Cache<A: Hosted> {
@@ -334,22 +319,35 @@ pub(super) enum Cache<A: Hosted> {
 }
 
 pub(super) struct Writer<A: Hosted> {
-    pub(super) claim: Claim,
+    /// The writer epoch this activation claimed on its stream.
+    pub(super) epoch: HostingEpoch,
     pub(super) floor: Option<Version>,
     pub(super) revision: PolicyRevision,
     pub(super) cache: Cache<A>,
 }
 
 impl<A: Hosted> Writer<A> {
-    /// A fresh writer whose floor is the observed head, raised to a planned handoff's
-    /// recorded version, so a store head below it is refused as `Regressed` (`FAIL-07`).
-    pub(super) fn new(claim: Claim, head: Option<Version>, revision: PolicyRevision) -> Self {
-        let floor = head.max(claim.recovery().and_then(stream_head));
+    /// A fresh writer whose floor is the observed head, so a store head below it is
+    /// refused as `Regressed`.
+    pub(super) const fn new(
+        epoch: HostingEpoch,
+        head: Option<Version>,
+        revision: PolicyRevision,
+    ) -> Self {
         Self {
-            claim,
-            floor,
+            epoch,
+            floor: head,
             revision,
             cache: Cache::Reload,
+        }
+    }
+
+    /// The root that the last load left behind.
+    pub(super) fn verified_root(&self) -> Result<&AggregateRoot<A>, Resolution<A>> {
+        match &self.cache {
+            Cache::Ready(root) => Ok(root),
+            Cache::Reload => Err(Resolution::Prepare(PrepareError::Unloaded)),
+            Cache::Quarantined(record) => Err(Resolution::Quarantined(Arc::clone(record))),
         }
     }
 

@@ -1,0 +1,24 @@
+id: no-ca-roots
+language: Rust
+severity: error
+message: X.509 CA trust stores, WebPKI CA verifiers, CA certificates (`IsCa::Ca`), and `deployment_roots` are forbidden; Bombay uses CA-free KERI self-certifying TLS 1.3 (`TransportBindingProof`).
+note: |-
+  Source: IdentityPass Laws 1-6 & Cycle B CA-Free KERI Self-Certifying TLS 1.3 Spec.
+  Fix: Use ephemeral leaf-only `IsCa::NoCa` X.509v3 carrier certificates with `KeriClientCertVerifier` / `KeriServerCertVerifier` and ACDC admission (`MeshAdmission::AcdcIssuedBy` / `app.dial`).
+files:
+  - crates/**/*.rs
+  - examples/**/*.rs
+  - tests/**/*.rs
+  - zenoh/**/*.rs
+  - io/**/*.rs
+  - commons/**/*.rs
+rule:
+  any:
+    - kind: identifier
+      regex: '^(RootCertStore|WebPkiServerVerifier|WebPkiClientVerifier|deployment_roots)$'
+    - kind: field_identifier
+      regex: '^deployment_roots$'
+    - kind: scoped_identifier
+      regex: '::(RootCertStore|WebPkiServerVerifier|WebPkiClientVerifier)$'
+    - kind: scoped_identifier
+      regex: '\bIsCa::Ca$'

@@ -320,9 +320,14 @@ async fn fixed_supervisor_keeps_readiness_that_overtakes_its_startup_receipt() {
     run_supervisor(StartupOrder::ReportFirst).await;
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn run_supervisor(order: StartupOrder) {
     let (activation_sender, activation_received) = oneshot::channel();
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let mut lifecycle = app
         .external::<Lifecycle>()
         .expect("the lifecycle observer is established");

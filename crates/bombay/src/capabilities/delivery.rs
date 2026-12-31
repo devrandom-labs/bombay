@@ -1,14 +1,15 @@
 use crate::address::MailAddr;
 use crate::capabilities::ApplicationCapabilities;
 use crate::capabilities::children::{ChildAuthority, ChildBindingAt};
-use crate::local::endpoint::{ExtractLocalEndpoint, InstalledActor};
-use crate::topology::Hosts;
+use crate::local::endpoint::{ActorRef, ExtractLocalEndpoint, InstalledActor};
+use crate::topology::{FindSpace, Hosts};
 use behavior::{
     ActionItem, Behavior, BehaviorMessage, ChildDelivery, ChildDeliveryReason, ChildHead,
     ChildInput, ChildInputIngress, ChildInputReason, CreationCorrelation, CreationId, Delivery,
     EstablishedActor, EstablishedDelivery, EstablishedRecipient, ExactDeliveryReason, Here,
-    InjectEvent, InterpretItem, ItemSettlement, LogicalDeliveryReason, Never, Protocol, Recipient,
-    ResolveChildOccurrence, ResolvedChild, ResolvedChildPosition,
+    InjectEvent, InterpretItem, ItemSettlement, LogicalDeliveryReason, Never, Offer, OfferOutcome,
+    OfferRejection, Offers, OffersSettled, Protocol, Recipient, ReplyRoute, ResolveChildOccurrence,
+    ResolvedChild, ResolvedChildPosition,
 };
 use behavior_actors::diagnostic::{DiagnosticAccepted, DiagnosticAction};
 use behavior_actors::pool::{AssignWorker, Assignment, CustomerDelivery};
@@ -17,19 +18,46 @@ use behavior_actors::worker::{
     InitializeWorker, StartupPlan, WorkerInitializationOutcome, WorkerInitializationReport,
 };
 use behavior_actors::{ChildStopped, ReplyDelivery};
-use communication::ControlClosed;
+use communication::{ControlClosed, TrySendError};
 use core::convert::Infallible;
 use core::future::Future;
 use std::time::Instant;
+
+impl<C, N, P, Bindings, Services> ApplicationCapabilities<C, N, P, Bindings, Services>
+where
+    C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+{
+    /// The live actor at a logical `address`, or `None` when nobody is there.
+    ///
+    /// The namespace is one this actor resolved when it was constructed. Only
+    /// a protocol outside that list asks the host.
+    fn resolve_logical<Target>(&self, address: MailAddr) -> Option<ActorRef<Target>>
+    where
+        Target: Protocol<Addr = MailAddr> + 'static,
+        N: Hosts<Target>,
+        Bindings: FindSpace,
+    {
+        let resolved = self
+            .child_bindings
+            .as_ref()
+            .and_then(FindSpace::find::<Target>);
+        let actor = match resolved {
+            Some(space) => space.resolve(&address),
+            None => Hosts::<Target>::space(self.actor_spaces.as_ref()).resolve(&address),
+        };
+        actor.map(|actor| actor.as_ref().clone())
+    }
+}
 
 impl<C, N, P, Bindings, Target, RootEvent, Path, Services>
     InterpretItem<Delivery<Target>, RootEvent, Path>
     for ApplicationCapabilities<C, N, P, Bindings, Services>
 where
     C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
-    Target: Protocol<Addr = MailAddr>,
+    Target: Protocol<Addr = MailAddr> + 'static,
     Target::Msg: Send,
     N: Hosts<Target> + Send + Sync,
+    Bindings: FindSpace,
     Self: Send,
 {
     #[expect(
@@ -52,13 +80,8 @@ where
                 return;
             };
             let settlement = 'settlement: {
-                let address = delivery.to.address();
-                let Some(actor) = self
-                    .actor_spaces
-                    .space()
-                    .resolve(&address)
-                    .map(|actor| actor.as_ref().clone())
-                else {
+                let Some(actor) = self.resolve_logical::<Target>(delivery.to.address()) else {
+                    self.note_refused_delivery();
                     break 'settlement ItemSettlement::Rejected {
                         item: delivery,
                         reason: LogicalDeliveryReason::UnknownAddress,
@@ -67,10 +90,13 @@ where
                 let Delivery { to, message } = delivery;
                 match actor.send_from(self.address, message).await {
                     Ok(()) => ItemSettlement::Accepted(()),
-                    Err(error) => ItemSettlement::Rejected {
-                        item: Delivery::new(to, error.into_message()),
-                        reason: LogicalDeliveryReason::ClosedRecipient,
-                    },
+                    Err(error) => {
+                        self.note_refused_delivery();
+                        ItemSettlement::Rejected {
+                            item: Delivery::new(to, error.into_message()),
+                            reason: LogicalDeliveryReason::ClosedRecipient,
+                        }
+                    }
                 }
             };
             *received = Some(settlement);
@@ -111,13 +137,79 @@ where
                 let endpoint = to.clone().interpret(&mut ExtractLocalEndpoint);
                 match endpoint.send_from(self.address, message).await {
                     Ok(()) => ItemSettlement::Accepted(()),
-                    Err(error) => ItemSettlement::Rejected {
-                        item: EstablishedDelivery::new(to, error.into_message()),
-                        reason: ExactDeliveryReason::ClosedRecipient,
-                    },
+                    Err(error) => {
+                        self.note_refused_delivery();
+                        ItemSettlement::Rejected {
+                            item: EstablishedDelivery::new(to, error.into_message()),
+                            reason: ExactDeliveryReason::ClosedRecipient,
+                        }
+                    }
                 }
             };
             *received = Some(settlement);
+        }
+    }
+}
+
+impl<C, N, P, Bindings, Target, Tag, RootEvent, Path, Services>
+    InterpretItem<Offers<Target, Tag>, RootEvent, Path>
+    for ApplicationCapabilities<C, N, P, Bindings, Services>
+where
+    C: Behavior<Protocol: Protocol<Addr = MailAddr>>,
+    Target: Protocol<Addr = MailAddr> + 'static,
+    Target::Msg: Send,
+    Tag: Send,
+    N: Hosts<Target> + Send + Sync,
+    Bindings: FindSpace,
+    Self: Send,
+{
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "retain the original receiving-loan opaque future; an async function captures unused route tags and would require new lifetime bounds"
+    )]
+    fn interpret_item<'a>(
+        &'a mut self,
+        input: <Offers<Target, Tag> as ActionItem>::Input<'a>,
+        received: &'a mut Option<<Offers<Target, Tag> as ActionItem>::Reply>,
+    ) -> impl Future<Output = ()> + Send + 'a
+    where
+        Offers<Target, Tag>: 'a,
+    {
+        async move {
+            if received.is_some() {
+                return;
+            }
+            let Some(Offers { tag, offers }) = input.take() else {
+                return;
+            };
+            let outcomes = offers
+                .into_iter()
+                .map(|Offer { to, message }| {
+                    let address = to.address();
+                    let actor = match to {
+                        ReplyRoute::Logical(_) => self.resolve_logical::<Target>(address),
+                        ReplyRoute::Established(recipient) => {
+                            Some(recipient.interpret(&mut ExtractLocalEndpoint))
+                        }
+                    };
+                    let result = match actor {
+                        None => Err(OfferRejection::UnknownAddress),
+                        Some(actor) => {
+                            actor
+                                .try_send_from(self.address, message)
+                                .map_err(|refused| match refused {
+                                    TrySendError::Full(_) => OfferRejection::RecipientFull,
+                                    TrySendError::Closed(_) => OfferRejection::ClosedRecipient,
+                                })
+                        }
+                    };
+                    OfferOutcome {
+                        to: address,
+                        result,
+                    }
+                })
+                .collect();
+            *received = Some(ItemSettlement::Accepted(OffersSettled { tag, outcomes }));
         }
     }
 }
@@ -489,6 +581,12 @@ where
                     .creation(delivery.creation)
                 {
                     Some(ChildAuthority::Established { endpoint, .. }) => endpoint.clone(),
+                    Some(ChildAuthority::Ended(_)) => {
+                        break 'settlement ItemSettlement::Rejected {
+                            item: delivery,
+                            reason: ChildDeliveryReason::ClosedRecipient,
+                        };
+                    }
                     Some(ChildAuthority::Unavailable(correlation)) => {
                         let prerequisite = CreationCorrelation::new(correlation);
                         break 'settlement ItemSettlement::Blocked {
@@ -514,7 +612,7 @@ where
                     },
                 }
             };
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -560,6 +658,12 @@ where
                     .creation(input.creation)
                 {
                     Some(ChildAuthority::Established { control, .. }) => control.clone(),
+                    Some(ChildAuthority::Ended(_)) => {
+                        break 'settlement ItemSettlement::Rejected {
+                            item: input,
+                            reason: ChildInputReason::ClosedControlLane,
+                        };
+                    }
                     Some(ChildAuthority::Unavailable(correlation)) => {
                         let prerequisite = CreationCorrelation::new(correlation);
                         break 'settlement ItemSettlement::Blocked {
@@ -580,8 +684,13 @@ where
                 match control.send(event) {
                     Ok(()) => ItemSettlement::Accepted(()),
                     Err(ControlClosed(event)) => {
-                        let input = <Child::Event as ChildInputIngress<Source, Input>>::recover_child_input(event)
-                            .unwrap_or_else(|_| unreachable!("the selected child-input port recovers the event it constructed"));
+                        let Ok(input) =
+                            <Child::Event as ChildInputIngress<Source, Input>>::recover_child_input(
+                                event,
+                            )
+                        else {
+                            panic!("a child-input port recovers the event it constructed");
+                        };
                         ItemSettlement::Rejected {
                             item: ChildInput::after(creation, input),
                             reason: ChildInputReason::ClosedControlLane,
@@ -589,7 +698,7 @@ where
                     }
                 }
             };
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -618,38 +727,47 @@ where
         ChildInputReason,
         Never,
     > {
-        let Some(ChildAuthority::Established {
-            endpoint,
-            control,
-            retirement,
-            ..
-        }) = self
+        let (actor, control) = match self
             .child_bindings
             .as_ref()
             .expect("live child bindings remain installed")
             .creation(creation)
-        else {
-            return ItemSettlement::Rejected {
-                item: request,
-                reason: ChildInputReason::MissingBinding,
-            };
+        {
+            Some(ChildAuthority::Established {
+                endpoint,
+                control,
+                retirement,
+                ..
+            }) => (
+                EstablishedActor::<StableProxy<Worker, Plan>>::issued(InstalledActor::new(
+                    endpoint.clone(),
+                    control.clone(),
+                    retirement.clone(),
+                )),
+                control,
+            ),
+            Some(ChildAuthority::Ended(_)) => {
+                return ItemSettlement::Rejected {
+                    item: request,
+                    reason: ChildInputReason::ClosedControlLane,
+                };
+            }
+            Some(ChildAuthority::Unavailable(_)) | None => {
+                return ItemSettlement::Rejected {
+                    item: request,
+                    reason: ChildInputReason::MissingBinding,
+                };
+            }
         };
-        let actor = EstablishedActor::<StableProxy<Worker, Plan>>::issued(InstalledActor::new(
-            endpoint.clone(),
-            control.clone(),
-            retirement.clone(),
-        ));
         let event = <StableProxy<Worker, Plan> as Behavior>::Event::child_input(request);
         match control.send(event) {
             Ok(()) => ItemSettlement::Accepted(actor),
             Err(ControlClosed(event)) => {
-                let request =
+                let Ok(request) =
                     <StableProxy<Worker, Plan> as Behavior>::Event::recover_child_input(event)
-                        .unwrap_or_else(|_| {
-                            unreachable!(
-                                "the selected proxy-input port recovers the event it constructed"
-                            )
-                        });
+                else {
+                    panic!("a proxy-input port recovers the event it constructed");
+                };
                 ItemSettlement::Rejected {
                     item: request,
                     reason: ChildInputReason::ClosedControlLane,
@@ -690,7 +808,8 @@ where
             let Some(control) = control.take() else {
                 return;
             };
-            *received = Some(self.admit_proxy_control(creation, control));
+            let settlement = self.admit_proxy_control(creation, control);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -820,7 +939,7 @@ mod child_input_custody {
     use behavior_actors::supervisor::directory::{DynamicLifecycle, DynamicSupervisor};
     use behavior_actors::worker::ImmediateStartup;
     use behavior_actors::{Activate, StopOnShutdown};
-    use communication::{Config, mailbox_channel};
+    use communication::{Config, Mailbox, mailbox_channel};
     use tokio::sync::oneshot;
 
     use crate::address::{ApplicationAddresses, MailAddr};
@@ -869,7 +988,12 @@ mod child_input_custody {
         let pending = sequence.issue().expect("original pending proxy ID");
         let established = sequence.issue().expect("original established proxy ID");
         let missing = sequence.issue().expect("known unbound proxy ID");
-        let (control, source_owner, source_mailbox, source_receiver) = mailbox_channel::<
+        let Mailbox {
+            control,
+            owner: source_owner,
+            actor_ref: source_mailbox,
+            consumer: source_receiver,
+        } = mailbox_channel::<
             <LedgerSupervisor as Behavior>::Event,
             behavior::User<MailAddr, BehaviorMessage<LedgerSupervisor>>,
         >(Config::new(1));
@@ -942,7 +1066,12 @@ mod child_input_custody {
             .child_bindings
             .as_mut()
             .expect("creator owns original registry");
-        let (control, read_owner, read_mailbox, read_receiver) = mailbox_channel::<
+        let Mailbox {
+            control,
+            owner: read_owner,
+            actor_ref: read_mailbox,
+            consumer: read_receiver,
+        } = mailbox_channel::<
             <LedgerSupervisor as Behavior>::Event,
             behavior::User<MailAddr, BehaviorMessage<LedgerSupervisor>>,
         >(Config::new(1));
@@ -1141,7 +1270,8 @@ mod child_input_custody {
             ActorRetirementReport::new(
                 RetirementAssessment::Established,
                 ActorFailureAssessment::FailuresFound
-            ),
+            )
+            .with_unrecovered_failures(ActorFailureAssessment::FailuresFound),
             "the established proxy joins cleanly; the never-acknowledged pending proxy joins as an abandoned binding"
         );
         assert!(retirement.retirement_failures.is_empty());
@@ -1258,3 +1388,6 @@ mod child_input_custody {
 #[cfg(test)]
 #[path = "../../tests/capabilities_whitebox/assign_worker.rs"]
 mod assign_worker_tests;
+
+#[cfg(test)]
+mod resolved_targets;

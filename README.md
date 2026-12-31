@@ -30,12 +30,13 @@ types, and without trusting the network in between:
   (`NodeAid`), principals by `PrincipalAid`, and the identity provider
   (`MeshIdentity`, built on the `IdentityPort` contract) owns keys and proofs.
   A remote actor is addressed by its node's AID, not by host and port.
-- **Transport is mutual TLS by default.** `App::identity(..)` starts a
-  Zenoh session over mTLS; every request and reply carries a proof the other
-  side verifies.
-- **Types are static end to end.** The application's actors, store and
-  identity are part of `App`'s type; a call to an actor that was never
-  registered does not compile.
+- **Transport is mutual TLS 1.3 without a certificate authority.** Each node
+  makes its TLS key in memory and signs it with its AID. Peers verify that
+  signature during the handshake, and every request and reply carries a proof
+  the other side verifies.
+- **Types are static end to end.** Starting an actor returns its typed
+  reference, so there is no reference to an actor that never started and no
+  lookup by name.
 - **Uncertainty is never hidden.** A call whose outcome is unknown says so
   (`Uncertain`); it is never reported as "did not run".
 
@@ -59,8 +60,9 @@ impl Counter {
 
 #[bombay::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let app = App::new().actor(Counter::default()).start().await?;
-    let counter: ActorRef<Counter> = app.actor();
+    let mut app = App::begin().open().await?;
+    let counter = app.actor(Counter::default()).await?;
+    let app = app.ready().await?;
     assert_eq!(counter.increment(1).await?, 1);
     app.shutdown().await?;
     Ok(())
@@ -80,37 +82,52 @@ fn increments() {
 
 ## One builder, two concepts, progressive scaling
 
-An application grows by adding calls to the same `App`. Each call extends
-`App<Actors, Store, Identity>`, so a missing registration, a missing
-`.store(..)` or a missing `.identity(..)` is a `cargo check` error with a
-tailored `#[diagnostic::on_unimplemented]` message, not a runtime failure.
+An application starts in three steps:
+
+1. `App::begin()` takes the store and the identity, if there are any.
+2. `.open().await?` opens them and returns an `OpenApp`. Each registration on it
+   starts at once and returns a typed handle, which a later registration can hold.
+3. `app.ready().await?` lets peers call the exposed actors and returns the
+   `RunningApp`, a plain type without parameters.
+
+Whatever fails before `ready` retires everything that had started, newest first.
+Dropping the `OpenApp` does the same. A missing `.store(..)` or `.identity(..)`
+is a `cargo check` error, not a runtime failure.
 
 ### 1. Pools, supervision and behavior templates
 
 ```rust,ignore
-let app = App::new()
-    .actor(Hasher.workers(4))          // four clones behind one bounded FIFO queue
-    .actor(Worker::default().supervise()) // restarted from its registered state on panic
-    .start()
-    .await?;
+let mut app = App::begin().open().await?;
+let hasher = app.actor(Hasher.workers(4)).await?;
+let worker = app.actor(Worker::default().supervise()).await?;
+let app = app.ready().await?;
 ```
 
 `.workers(n)` builds on the `FifoPool` template, `.supervise()` on
 `FixedSupervisor` with a `StableProxy` (so the same `ActorRef` reaches each
-replacement), and `App::supervisor(SupervisorGroup::rest_for_one()..)` groups
-heterogeneous actors under one correlated OTP restart policy while
-`app.inspect()` snapshots mailbox occupancy, restart counters and entity
+replacement), and `OpenApp::supervisor(SupervisorGroup::rest_for_one()..)` groups
+heterogeneous actors under one correlated OTP restart policy.
+`OpenApp::actor_cyclic(..)` starts two actors that hold each other's reference.
+`app.supervision_tree()` snapshots mailbox occupancy, restart counters and entity
 residency without locking or messaging any actor. Async work off-turn uses
 `Answer::then(future, on_ready)` for non-reentrant turn continuations (holding
 the mailbox until the future settles) or
 `Answer::pipe(limit, future, on_outcome)` for bounded, cooperatively cancelled
-non-blocking background continuations. Every template of
+non-blocking background continuations. `#[bombay(priority = "high")]` lets a
+method's calls overtake normal ones, and `#[bombay(stash_unless = ..)]` with
+`#[bombay(unstash_all)]` holds calls until the actor is ready, except those
+marked `#[bombay(bypass_stash)]`. Under load,
+`.max_queue_dwell(..)`, `.fair()`, `.batch_workers(..)` and
+`.rate_limited(..)` bound how long calls wait, whose turn it is, how many
+calls one turn serves and how often one flow may call; `#[bombay(flow_key)]`
+marks the argument that names the flow. `OpenApp::pubsub` hosts a
+bounded in-process hub whose publishers never wait for a subscriber. Every template of
 [`bombay-behavior-actors`](https://crates.io/crates/bombay-behavior-actors)
 (`Machine`, `Stash`, `KeyedPool`, `DynamicSupervisor`, timers, workflows, ...)
 and any `#[bombay::actor]` with a raw `fn receive(&mut self, ..)` registers as
 `behavior.stop_on_shutdown()` or starts later with `app.launch(behavior)`.
 
-### 2. Durable entities, projections, sagas and state tables (`feature = "durable"`)
+### 2. Durable entities, jobs, projections, sagas and state (`feature = "durable"`)
 
 ```rust,ignore
 #[mnesis::aggregate(state = Balance, error = Infallible, id = String)]
@@ -127,15 +144,11 @@ impl StateTableSchema for Nonces {
     const NAME: &'static str = "nonces";
 }
 
-let app = App::new()
-    .store(store)
-    .actor(Account)
-    .state_table(StateTableHosting::<Nonces>::new())
-    .start()
-    .await?;
-let accounts: Entities<Account> = app.entities();
+let mut app = App::begin().store(store).open().await?;
+let accounts = app.entity(Account).await?;
+let nonces = app.state_table(StateTableHosting::<Nonces>::new()).await?;
+let app = app.ready().await?;
 let decision = accounts.get("alice").handle(Deposit(5)).await?;
-let nonces: StateTable<Nonces> = app.state_table();
 ```
 
 `.store(..)` takes any `mnesis-store` `PolicyInbox` backend, such as
@@ -144,27 +157,52 @@ let nonces: StateTable<Nonces> = app.state_table();
 `bombay-rs`, and `Entities<A>`, `EntityRef<A>` and `StateTable<T>` erase the
 store backend so domain crates stay completely driver-free:
 
-- **Aggregates (`App::actor(Aggregate)`):** Each entity ID is one actor,
+- **Aggregates (`OpenApp::entity`):** Each entity ID is one actor,
   activated on its first command and rehydrated from its events (with optional
   `.snapshot_every(..)` and `.idle_passivate_after(..)`). Commands to one ID
   run in arrival order through an epoch-fenced guarded commit. A write whose
   outcome is unknown returns `EntityError::Uncertain { command, cause }`, and
   `recover(command, &[])` reads back what was recorded. `Account.family(name)`
   (from `Hosted`) isolates one aggregate's streams on a shared store.
-- **Read models (`App::projection`, `App::table_projection`, `App::projection_sink`):**
-  `App::projection` folds `$all` into a checkpointed in-memory `ProjectionRef<P>`
-  snapshot (bounded by optional `.max_state_bytes(..)`); `App::table_projection`
+- **Read models (`OpenApp::projection`, `OpenApp::table_projection`, `OpenApp::projection_sink`):**
+  `OpenApp::projection` folds `$all` into a checkpointed in-memory `ProjectionRef<P>`
+  snapshot (bounded by optional `.max_state_bytes(..)`); `OpenApp::table_projection`
   commits `$all` checkpoints and multi-table `StateTable` mutations atomically in
-  one ACID transaction with `O(1)` RAM footprint; and `App::projection_sink`
+  one ACID transaction with `O(1)` RAM footprint; and `OpenApp::projection_sink`
   drives idempotent external indexes with `SinkRef<S>::catch_up(timeout)`
   read-your-own-writes barriers.
-- **Sagas (`App::saga`):** Event-sourced process managers react at most once per
-  upstream event through `0x05`-tagged receipts, stage external commands
-  atomically in `MnesisOutbox`, and fence cursor ownership across takeovers.
-- **Operational state tables (`App::state_table`):** Mutable, ephemeral,
+- **Sagas (`OpenApp::saga`):** Event-sourced process managers react at most once per
+  upstream event through `0x05`-tagged receipts, run their commands as jobs of
+  the queue given to `SagaHosting::on_queue`, and fence cursor ownership across
+  takeovers.
+- **Job queues (`OpenApp::job_queue`):** Work that must survive a restart, including
+  timers and repeating jobs. A `JobSource` derives jobs from committed events, a
+  `JobWorker` runs each at least once, and `EntityRef::handle_job` applies one to
+  an aggregate at most once. Several processes may host one queue.
+- **Durable state (`OpenApp::durable_state`):** Entities stored whole, one row per ID,
+  with no event history. A pure `StateCommand` decides a `StateEffect`, which can
+  enqueue a job in the same atomic write (`StateEffect::with_job`).
+- **Operational state tables (`OpenApp::state_table`):** Mutable, ephemeral,
   range-indexed or TTL-expiring records (`StateTable<T>` / `ReadOnlyStateTable<T>`)
   share the same store through optimistic compare-and-set (`TableBatchBuilder`)
-  and `scan_expired` without append-only stream growth.
+  and `scan_expired` without append-only stream growth. `get_live` and
+  `scan_live` leave out expired rows, and `app.table_transaction()` changes
+  several tables and enqueues jobs in one atomic write.
+- **Transactions (`app.transaction()`):** Read and write several durable states,
+  and enqueue jobs, in one atomic write. The transaction holds each entity's turn
+  while it runs, taken in one fixed order so that two transactions cannot
+  deadlock. The states must share a shard, which `DurableState::shard_key` names.
+- **Clusters (`.cluster_sharded(ShardLeaseConfig::standard())`):** The nodes of a
+  deployment divide the entities of a family. A node serves an entity only while
+  it holds the lease of the entity's shard, and the store refuses writes of an
+  earlier holder. `read_linearizable` answers from memory under that lease.
+
+`open()` records format `1` in the row `format` of the system table
+`__bombay_store_format` of an empty store, and checks it on every later open.
+A store that records another format, or that holds events and records none, is
+refused with `StartupError::IncompatibleStoreFormat { found, expected }` before
+anything starts. A store written by Bombay 0.27 records no format and nothing
+converts one, so start 0.28 on a new store.
 
 ### 3. Cryptographic mesh (`feature = "remote"`)
 
@@ -174,7 +212,9 @@ impl Counter {
     fn increment(&mut self, by: u64) -> u64 { self.value += by; self.value }
 }
 
-let app = App::new().identity(identity).actor(Counter::default().expose()).start().await?;
+let mut app = App::begin().identity(identity).open().await?;
+let _counter = app.actor(Counter::default().expose()).await?;
+let app = app.ready().await?;
 match app.remote::<Counter>(peer_aid).increment(1).await {
     Ok(value) => println!("the peer's counter is {value}"),
     Err(RemoteCallError::Uncertain(_)) => println!("the call may have run"),
@@ -182,35 +222,48 @@ match app.remote::<Counter>(peer_aid).increment(1).await {
 }
 ```
 
-`.identity(..)` starts the mTLS Zenoh session automatically; peers address
-exposed actors by their `NodeAid`. `Network` supports all three first-class
-Zenoh roles:
+`open` starts the Zenoh session over TLS 1.3 with a post-quantum hybrid key
+exchange; peers address exposed actors by their `NodeAid`. A deployment has no
+certificate authority and no certificate files. `running.rotate_tls_carrier()`
+replaces the in-memory TLS key without dropping links. `MeshAdmission` decides who
+may join: any node of the deployment, or only nodes holding a grant that a named
+issuer signed.
 
-- `Network::client(connect, roots)` (`NetworkLayout::Client`) — outbound-only
+`.expose()` lets nodes of the same mesh call an actor. `.expose_federated()` also
+lets a node of another domain call it, through
+`running.dial::<Counter>(locator, expected_aid).await?`. The handshake fails
+unless the node at `locator` proves `expected_aid`.
+
+`Network` supports all three first-class Zenoh roles:
+
+- `Network::client(connect)` (`NetworkLayout::Client`) — outbound-only
   clients (phones, laptops, NAT'd edge nodes) that dial routers or peers over
   mTLS (`ConnectStrategy::All`, `LinkKeepAlive::standard()`) and remain
   addressable inbound by `NodeAid` without opening a listening port.
-- `Network::client_with_strategy(connect, strategy, roots)`
+- `Network::client_with_strategy(connect, strategy)`
   (`NetworkLayout::Client`) — outbound-only clients selecting
   `ConnectStrategy::PriorityFailover` to dial listed addresses in priority order
   (stopping at the first connection; call
   `app.mesh_control().reprobe_preferred_endpoints()` to fail back when a
   preferred endpoint returns) with `LinkKeepAlive::standard()`.
-- `Network::mobile_client(connect, roots)` (`NetworkLayout::Client`) — roaming
+- `Network::mobile_client(connect)` (`NetworkLayout::Client`) — roaming
   clients pairing `ConnectStrategy::PriorityFailover` with
   `LinkKeepAlive::cellular()` (60 s lease, 15 s outbound keep-alive interval;
   custom values validate through `LinkKeepAlive::new`). Because Zenoh link
   leases are unidirectional, configure
   `link_keep_alive: LinkKeepAlive::cellular()` on **both** the mobile client and
   the serving router for bidirectional 60 s radio-handoff tolerance.
-- `Network::peer(listen, connect, roots)` (`NetworkLayout::Peer`) —
+- `Network::peer(listen, connect)` (`NetworkLayout::Peer`) —
   peer-to-peer mesh nodes listening, connecting, or both.
-- `Network::router(listen, connect, roots)` (`NetworkLayout::Router`) —
-  embedded mTLS Zenoh routers that forward traffic between clients and peers
-  (and optionally connect upstream to other routers) while also hosting their
-  own `.expose()`d actors in the same `App`.
+- `Network::router(listen)` (`NetworkLayout::Router`) — embedded Zenoh routers
+  that forward traffic between clients and peers (and with `.with_upstream(..)`
+  connect to other routers) while also hosting their own `.expose()`d actors in
+  the same `App`.
 
-`.expose()` and `app.remote` do not compile on an `App` without an identity.
+`.expose()` does not compile on an application without an identity, where
+`app.try_remote` is refused with `RemoteRefusal::NoIdentity`. A call to an actor
+this node exposes itself skips the network, but not the checks of revocation,
+permission and `authorize_inbound`.
 Every remote call ends in a value, a proof that the method did not run
 (`Protection`, `Refused`, `Overloaded`, or the host's authenticated `Denied`),
 or explicit `Uncertain`. Tests opt in to simulated proofs with
@@ -219,33 +272,51 @@ or explicit `Uncertain`. Tests opt in to simulated proofs with
 ### 4. Local single-node HTTP (`feature = "axum"`)
 
 ```rust,ignore
-App::new()
-    .actor(Counter::default())
-    .serve(address, |app| Router::new().route("/increment", post(increment)).with_state(app.actor()))
-    .await?;
+let mut app = App::begin().open().await?;
+let counter = app.actor(Counter::default()).await?;
+let router = Router::new().route("/increment", post(increment)).with_state(counter);
+app.ready().await?.serve(address, router).await?;
 ```
 
-`App::serve` is strictly for single-node local HTTP applications (where
+`RunningApp::serve` is strictly for single-node local HTTP applications (where
 Kubernetes or an external load balancer owns HTTP routing across instances);
-mesh nodes interact natively through Zenoh actor messages instead, so combining
-`.identity(..)` (or `.test_identity(..)`) with `.serve(..)` is rejected at
-compile time. `serve` binds before any actor starts, serves until the
-application is asked to stop or an actor terminates, then shuts every actor
-down and reports both results.
+mesh nodes interact natively through Zenoh actor messages instead, so `serve`
+refuses an application with an identity and shuts it down. Otherwise it binds,
+serves until the application is asked to stop or an actor terminates, then shuts
+every actor down and reports both results.
 
 ## Outcomes stay explicit
 
 | Boundary | "Did not commit / run" is proven by | "May have run" is reported as |
 | --- | --- | --- |
-| Local call | `Allocation`, `Closed`, `Refused`, `Returned`, `KeyedRefused`, `KeyedReturned`, `Unread` | `LocalCallError::Unanswered` |
-| Entity command | Pre-commit `EntityError` variants (`Allocation`, `Refused`, `Declined`, `Busy`, `Interrupted`, ...) and domain `Decision::Rejected` (commits nothing) | `EntityError::Uncertain { command, cause }` |
-| State table batch | `StateTableError::Rejected(TableRejection)` (`Conflict`, `EntryTooLarge`, ...) and `StateTableError::Stopped` | `StateTableError::Uncertain` |
+| Local call | `Allocation`, `Closed`, `Full`, `Refused`, `Returned`, `KeyedRefused`, `KeyedReturned`, `BatchRefused`, `Throttled`, `RatePartitionsExhausted`, `StashFull`, `Unread` | `LocalCallError::Unanswered` |
+| Entity command | Pre-commit `EntityError` variants (`Allocation`, `Refused`, `Declined`, `Busy`, `Interrupted`, `NotApplied`, ...) and domain `Decision::Rejected` (commits nothing) | `EntityError::Uncertain { command, cause }`; for a job, `EntityError::UncertainJob` |
+| State table batch | `StateTableError::Rejected(TableRejection)` (`Conflict`, `EntryTooLarge`, ...), `NotApplied` and `Stopped` | `StateTableError::Uncertain` |
+| Transaction (`transaction`, `table_transaction`) | Every other `TransactionError` (`Rejected`, `CrossShardUnsupported`, `LeaseTimeout`, `Conflict`, `NotApplied`, ...) | `TransactionError::Uncertain` |
+| Job queue call | `JobQueueError::{Encode, Rejected, Contended, NotApplied, Read, Stopped}` | `JobQueueError::Uncertain` |
+| Durable state command | `DurableStateError::{Rejected, Superseded, NotApplied, NotRun, Stopped, ...}` | `DurableStateError::Uncertain` |
 | Remote call | `Protection`, `Refused`, `Denied`, `Overloaded` | `RemoteCallError::Uncertain` |
 
 A call has no deadline of its own; an expired `bombay::time::timeout` around
 it proves nothing about execution. `RunningApp::shutdown` returns `Ok(())`
 only when every actor's retirement is established and no failure was found;
 `shutdown_with_report` returns the `ShutdownReport` for the caller to judge.
+`ShutdownReport::standing()` sums it up as `ShutdownStanding::Clean`,
+`RecoveredSupervisionFailuresOnly` (the only failures were contained by a
+supervisor or pool that was still running, such as a restarted panic) or
+`Unclean`. The entry points that wait for an operating system signal
+(`run_until_shutdown_signal`, `run_until_signal`, `serve_until_shutdown_signal`,
+...) return `Ok(ShutdownTrigger::Signal(_))` for the first two standings and an
+error for `Unclean` or when the application stopped by itself uncleanly; their
+`_with_report` variants return the report itself.
+
+`RunningApp` has no type parameters, so `try_remote`, `dial` and
+`serve_client_ingress` on an application without `.identity(..)` refuse at run
+time (`RemoteRefusal::NoIdentity`, `DialError::NoIdentity`,
+`ServeError::RequiresMeshIdentity`), and `serve` refuses one with an identity
+(`ServeError::MeshIdentity`). `OpenApp::transactions()` and `OpenApp::dialer()`
+exist only with a store or an identity, are `Clone`, and work before
+`app.ready().await`; hand those to actors and routes.
 
 ## How Bombay compares
 
@@ -257,7 +328,7 @@ crates (Actix, Kameo, Ractor). Its trade-offs are deliberate:
   Transitions are testable deterministically with no async runtime, lock or
   timer.
 - **Static wiring.** Messages travel as each actor's own typed protocol, and
-  lookups, stores and identities are checked at compile time. Bombay does not
+  stores and identities are checked at compile time. Bombay does not
   dispatch messages through `Box<dyn Any>`; type erasure appears only where
   Rust hands over an erased value (caught panic payloads, unread-mailbox
   evidence in a shutdown report) and in one per-protocol namespace map keyed by
@@ -285,7 +356,7 @@ each layer depending only on the layers below it:
 | 2a | Pure `sans-IO` domains: auth, wire, placement, durable |
 | 2b | Local runtime, entity directory, narrow ports (`IdentityPort`, `TransportPort`), deterministic cluster simulation |
 | 3 | Adapters: Zenoh (`remote`) and Axum (`http`) |
-| 4 | `bombay-rs`: `App`, conformance suites, examples |
+| 4 | `bombay-rs`: `App`, `bombay::testing`, examples |
 
 Layer boundaries are enforced by standalone manifests under `tests/layers/`.
 The [architecture overview](docs/arch/architecture.md) describes the layers
@@ -303,19 +374,19 @@ describes them and how to run them.
 | [`keyed-pool`](examples/keyed-pool/src/main.rs) | `actor.keyed_workers::<Key>(n).supervise()` with shard affinity and recovery | none |
 | [`supervision`](examples/supervision/src/main.rs) | `actor.supervise()` and a restart | none |
 | [`actor-templates`](examples/actor-templates/src/main.rs) | `app.launch` with `Machine` and `ActorExt` policies | none |
-| [`axum`](examples/axum/src/main.rs) | `App::serve` | `axum` |
+| [`axum`](examples/axum/src/main.rs) | `RunningApp::serve` | `axum` |
 | [`durable-entity`](examples/durable-entity/src/main.rs) | An `mnesis` aggregate over embedded Fjall, surviving `SIGKILL` | `durable` |
-| [`remote-counter`](examples/remote-counter/README.md) | Two processes over the mTLS mesh | `remote` |
+| [`durable-jobs`](examples/durable-jobs/src/main.rs) | A job queue that credits an aggregate once, a whole-stored state and a live hub | `durable` |
+| [`remote-counter`](examples/remote-counter/README.md) | Two processes over the mesh | `remote` |
 | [`remote-topic`](examples/remote-topic/README.md) | Verified pub/sub readings between two processes | `remote` |
 
 ## Cargo features
 
 | Feature | Adds |
 | --- | --- |
-| `durable` | `bombay::durable`: `App::store`, backend-erased `Entities<A>` / `EntityRef<A>`, `App::projection`, `App::table_projection`, `App::projection_sink`, `App::saga`, and `App::state_table` (`StateTable<T>`) |
-| `remote` | `bombay::remote`: `App::identity`, `#[bombay::actor(remote)]`, `.expose()`, `app.remote` |
-| `axum` | `bombay::http` and `App::serve` |
-| `conformance` | Portable conformance suites for identity-port implementations |
+| `durable` | `bombay::durable`: `App::store`, backend-erased `Entities<A>` / `EntityRef<A>`, `RunningApp::transaction`, `OpenApp::projection`, `OpenApp::table_projection`, `OpenApp::projection_sink`, `OpenApp::saga`, `OpenApp::job_queue`, `OpenApp::durable_state`, and `OpenApp::state_table` (`StateTable<T>`) |
+| `remote` | `bombay::remote`: `App::identity`, `#[bombay::actor(remote)]`, `.expose()`, `app.remote`, `app.dial`; with `durable`, `TopicProducer` |
+| `axum` | `bombay::http` and `RunningApp::serve` |
 
 The default feature set is empty.
 
@@ -356,8 +427,9 @@ impl lists `rustc` prints:
 - **Workspace feature set (without `durable`):** authoritative for every
   non-durable compile-fail suite (`cargo test --workspace`, which unifies
   `remote` and `axum`, as well as default features and the Rust 1.99 MSRV
-  checks in `flake.nix`). `examples/durable-entity` stays in its own workspace
-  so `durable` does not unify into the root graph. Five targets
+  checks in `flake.nix`). `examples/durable-jobs` enables `durable`, so run this
+  set with `--exclude bombay-example-durable-jobs`; `examples/durable-entity`
+  stays in its own workspace. Five targets
   (`application_client_authoring`, `application_shutdown`,
   `infallible_testing`, `interpreter_selection`, `worker_factory`) ignore their
   compile-fail tests when `durable` is enabled because `durable` adds

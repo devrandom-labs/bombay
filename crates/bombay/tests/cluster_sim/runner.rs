@@ -663,7 +663,6 @@ impl Collector {
             host::Observation::Inapplicable(precondition) => {
                 Row::Control(ControlRow::Inapplicable(inapplicable(precondition)))
             }
-            #[cfg(feature = "conformance")]
             host::Observation::PublicationRefused { attempt, cause } => sent(SubmissionRow {
                 attempt,
                 boot,
@@ -816,7 +815,6 @@ fn caller_outcome(outcome: Outcome) -> CallerOutcome {
     match outcome {
         Outcome::Uncertain => CallerOutcome::Uncertain,
         Outcome::Completed => CallerOutcome::Completed,
-        #[cfg(feature = "conformance")]
         Outcome::Denied(_) => CallerOutcome::Denied,
         Outcome::Refused(cause) => CallerOutcome::Refused(link_cause(cause)),
         Outcome::Authorization(cause) => CallerOutcome::Authorization(format!("{cause:?}")),

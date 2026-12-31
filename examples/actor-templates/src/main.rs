@@ -8,9 +8,9 @@ use processor::{ProcessorMessage, ProcessorPhase, ProcessorState, transition};
 
 mod processor;
 
-#[tokio::main(flavor = "current_thread")]
+#[bombay::main(current_thread)]
 async fn main() -> Result<(), Box<dyn core::error::Error>> {
-    let mut app = App::new().start().await?;
+    let mut app = App::begin().open().await?.ready().await?;
     // A template stack built from closures has no type to register and look
     // up by, so it is launched and reached through the returned endpoint.
     let timed = app

@@ -24,9 +24,6 @@ pub use crate::domain::auth::{
     TopicIngressState, TopicName, TopicOperation, TopicProvenanceConfig, TopicProvenanceTracker,
     TopicPublicationBinding, TopicPublisherId, TopicSequenceProvenance,
 };
-pub use crate::local::topic_checkpoints::{
-    InMemoryTopicCheckpoints, InMemoryTopicCheckpointsConfig,
-};
 
 /// Composite primary key for one subscriber's durable progress checkpoint for
 /// one logical publisher on a distributed topic (`TOPIC-05`).
@@ -181,6 +178,10 @@ pub enum TopicCheckpointError<Cause: Error + Send + Sync + 'static = Infallible>
     /// before retrying.
     #[error("topic checkpoint commit outcome uncertain")]
     Uncertain(#[source] Cause),
+    /// The store did not answer in time. The commit may or may not have
+    /// persisted; caller MUST reload before retrying.
+    #[error("topic checkpoint store did not answer within {within:?}")]
+    TimedOut { within: Duration },
 }
 
 /// Narrow driver-free persistence port for durable subscriber topic
@@ -260,6 +261,12 @@ pub enum TopicConfigError {
     /// Periodic authority recheck interval cannot be `Duration::ZERO`.
     #[error("topic authority recheck interval must be non-zero when enabled")]
     ZeroRecheckInterval,
+    /// A publication's transport handoff needs time to complete.
+    #[error("topic publication handoff timeout must be non-zero")]
+    ZeroPutTimeout,
+    /// A checkpoint commit needs time to complete.
+    #[error("topic checkpoint commit timeout must be non-zero")]
+    ZeroCheckpointCommitTimeout,
 }
 
 /// Maximum bounded replay frames a publisher-boundary [`TopicSubscriberGate`] may retain (`4,096`).
@@ -363,14 +370,18 @@ pub struct TopicPublisherConfig {
     actor_name: Option<ActorName>,
     authority_recheck_interval: Option<Duration>,
     subscriber_gate: TopicSubscriberGate,
+    put_within: Duration,
 }
 
 impl TopicPublisherConfig {
     /// Default background authority recheck cadence (1 second).
     pub const DEFAULT_AUTHORITY_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 
+    /// How long one publication's transport handoff may take by default.
+    pub const DEFAULT_PUT_WITHIN: Duration = Duration::from_secs(5);
+
     /// Standard publisher preset: `Ephemeral`, schema version `1`, 1-second
-    /// authority recheck.
+    /// authority recheck, 5-second transport handoff.
     pub const fn standard() -> Self {
         Self {
             contract: TopicContract::Ephemeral,
@@ -378,6 +389,7 @@ impl TopicPublisherConfig {
             actor_name: None,
             authority_recheck_interval: Some(Self::DEFAULT_AUTHORITY_RECHECK_INTERVAL),
             subscriber_gate: TopicSubscriberGate::Disabled,
+            put_within: Self::DEFAULT_PUT_WITHIN,
         }
     }
 
@@ -394,6 +406,7 @@ impl TopicPublisherConfig {
             actor_name: None,
             authority_recheck_interval: Some(Self::DEFAULT_AUTHORITY_RECHECK_INTERVAL),
             subscriber_gate: TopicSubscriberGate::Disabled,
+            put_within: Self::DEFAULT_PUT_WITHIN,
         }
     }
 
@@ -430,6 +443,28 @@ impl TopicPublisherConfig {
         }
         self.authority_recheck_interval = interval;
         Ok(self)
+    }
+
+    /// Bound how long one publication waits for its transport handoff. A
+    /// publication still waiting at the bound ends as
+    /// [`TopicPublishUncertainty::PutTimedOut`], and closing the publisher
+    /// waits no longer than this for it. A transport that blocks its thread
+    /// instead of waiting is not interrupted.
+    ///
+    /// # Errors
+    /// Returns [`TopicConfigError::ZeroPutTimeout`] for [`Duration::ZERO`].
+    pub fn with_put_within(mut self, put_within: Duration) -> Result<Self, TopicConfigError> {
+        if put_within.is_zero() {
+            return Err(TopicConfigError::ZeroPutTimeout);
+        }
+        self.put_within = put_within;
+        Ok(self)
+    }
+
+    /// Read the bound on one publication's transport handoff.
+    #[must_use]
+    pub const fn put_within(&self) -> Duration {
+        self.put_within
     }
 
     /// Read the topic contract.
@@ -485,9 +520,13 @@ pub struct TopicSubscriberConfig {
     schema_version: NonZeroU64,
     actor_name: Option<ActorName>,
     authority_recheck_interval: Option<Duration>,
+    checkpoint_commit_within: Duration,
 }
 
 impl TopicSubscriberConfig {
+    /// How long one checkpoint commit may take by default.
+    pub const DEFAULT_CHECKPOINT_COMMIT_WITHIN: Duration = Duration::from_secs(5);
+
     /// Default bounded subscriber buffer capacity (64 samples).
     pub const DEFAULT_CAPACITY: NonZeroUsize =
         const { NonZeroUsize::new(64).expect("default subscriber capacity is non-zero") };
@@ -504,6 +543,7 @@ impl TopicSubscriberConfig {
             authority_recheck_interval: Some(
                 TopicPublisherConfig::DEFAULT_AUTHORITY_RECHECK_INTERVAL,
             ),
+            checkpoint_commit_within: Self::DEFAULT_CHECKPOINT_COMMIT_WITHIN,
         }
     }
 
@@ -551,6 +591,30 @@ impl TopicSubscriberConfig {
         }
         self.authority_recheck_interval = interval;
         Ok(self)
+    }
+
+    /// Bound one checkpoint commit, reload included. A commit still pending at
+    /// the bound ends as [`TopicCheckpointError::TimedOut`], and the next one
+    /// reloads the stored checkpoint first.
+    ///
+    /// # Errors
+    /// Returns [`TopicConfigError::ZeroCheckpointCommitTimeout`] for
+    /// [`Duration::ZERO`].
+    pub fn with_checkpoint_commit_within(
+        mut self,
+        commit_within: Duration,
+    ) -> Result<Self, TopicConfigError> {
+        if commit_within.is_zero() {
+            return Err(TopicConfigError::ZeroCheckpointCommitTimeout);
+        }
+        self.checkpoint_commit_within = commit_within;
+        Ok(self)
+    }
+
+    /// Read the bound on one checkpoint commit.
+    #[must_use]
+    pub const fn checkpoint_commit_within(&self) -> Duration {
+        self.checkpoint_commit_within
     }
 
     /// Read the bounded ingress buffer capacity.
@@ -691,6 +755,10 @@ pub struct TopicPublishReceipt {
 pub enum TopicPublishRefusal {
     /// Local publish authority refused or revoked.
     Revoked(AuthorizationRefusal),
+    /// The application does not run yet, so no peer could authorize against it.
+    NotReady,
+    /// This application did not start the owning actor.
+    UnknownOwner,
     /// Owning actor already retired.
     OwnerRetired,
     /// Mesh is closing or closed.
@@ -717,6 +785,11 @@ pub enum TopicPublishUncertainty {
     /// peers may or may not have received the publication.
     #[error("topic publication transport submission outcome is uncertain")]
     Transport(#[source] Box<dyn Error + Send + Sync>),
+    /// Transport `put` was still pending at the publisher's
+    /// [`put_within`](TopicPublisherConfig::put_within) bound; remote peers may
+    /// or may not have received the publication.
+    #[error("topic publication was still being handed to the transport after {within:?}")]
+    PutTimedOut { within: Duration },
 }
 
 /// Pure `Behavior` `OwnedItem` requesting one verified topic publication
@@ -745,23 +818,27 @@ pub struct TopicSubscriptionReceipt {
 
 /// Definitive pre-subscription refusal of a [`SubscribeTopicEffect`].
 #[must_use]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum TopicSubscribeRefusal {
     /// [`TopicContract::ReplayableHistory`] requested without a
     /// [`TopicCheckpointPort`].
     CheckpointsRequired,
     /// Local subscribe authority refused or revoked.
     Revoked(AuthorizationRefusal),
+    /// This application did not start the owning actor.
+    UnknownOwner,
     /// Owning actor already retired.
     OwnerRetired,
     /// Mesh is closing or closed.
     MeshClosed,
     /// Identity provider assurance changed since startup.
     Assurance,
+    /// The identity provider failed to answer whether the subscription is allowed.
+    Provider(Arc<dyn Error + Send + Sync>),
     /// Topic key failed single-segment concrete key construction.
     InvalidKey,
     /// Initial checkpoint load failed definitively before subscription opened.
-    CheckpointLoadFailed,
+    CheckpointLoadFailed(Arc<dyn Error + Send + Sync>),
     /// Transport refused to declare the subscriber.
     TransportUnavailable,
 }
@@ -841,7 +918,6 @@ mod tests {
 
     const NODE_AID: &str = "EGhvc3QAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     const CONTROLLER_AID: &str = "DGNvbnRyb2xsZXIAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    const OTHER_NODE_AID: &str = "EGdhdGV3YXktMQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
     fn assert_boundary_traits<T: Send + Sync + Unpin + 'static>() {}
 
@@ -886,8 +962,6 @@ mod tests {
         assert_boundary_traits::<TopicCheckpoint>();
         assert_boundary_traits::<TopicCheckpointExpectation>();
         assert_boundary_traits::<TopicCheckpointError<Infallible>>();
-        assert_boundary_traits::<InMemoryTopicCheckpointsConfig>();
-        assert_boundary_traits::<InMemoryTopicCheckpoints>();
         assert_boundary_traits::<TopicConfigError>();
         assert_boundary_traits::<TopicPublisherConfig>();
         assert_boundary_traits::<TopicSubscriberConfig>();
@@ -915,7 +989,7 @@ mod tests {
     }
 
     #[test]
-    fn config_presets_and_zero_recheck_validation() {
+    fn publisher_config_presets_and_validation() {
         let publisher = TopicPublisherConfig::default();
         assert_eq!(publisher, TopicPublisherConfig::standard());
         assert_eq!(publisher.contract(), TopicContract::Ephemeral);
@@ -934,14 +1008,32 @@ mod tests {
                 .with_authority_recheck_interval(Some(Duration::ZERO)),
             Err(TopicConfigError::ZeroRecheckInterval)
         );
+        assert_eq!(publisher.put_within(), Duration::from_secs(5));
+        assert_eq!(
+            publisher.clone().with_put_within(Duration::ZERO),
+            Err(TopicConfigError::ZeroPutTimeout)
+        );
         let disabled = publisher
             .with_authority_recheck_interval(None)
             .expect("None disables recheck");
         assert_eq!(disabled.authority_recheck_interval(), None);
+    }
 
+    #[test]
+    fn subscriber_config_presets_and_validation() {
         let subscriber = TopicSubscriberConfig::default();
         assert_eq!(subscriber, TopicSubscriberConfig::standard());
         assert_eq!(subscriber.capacity().get(), 64);
+        assert_eq!(
+            subscriber.checkpoint_commit_within(),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            subscriber
+                .clone()
+                .with_checkpoint_commit_within(Duration::ZERO),
+            Err(TopicConfigError::ZeroCheckpointCommitTimeout)
+        );
         assert_eq!(
             subscriber.overflow_policy(),
             SubscriberOverflowPolicy::DropNewest
@@ -1040,272 +1132,6 @@ mod tests {
         assert!(
             check_checkpoint_advance::<Infallible>(&volatile_stored, &volatile_restart).is_ok()
         );
-    }
-
-    #[tokio::test]
-    async fn in_memory_checkpoints_enforce_cas_and_regression() {
-        let store = InMemoryTopicCheckpoints::default();
-        let key_a = sample_key("pub-a", "orders/created", NODE_AID);
-        let rt1 = RuntimeSessionId::try_from(Box::from("rt-1")).expect("valid runtime");
-
-        let missing = store
-            .commit(
-                TopicCheckpointExpectation::Revision(NonZeroU64::MIN),
-                TopicCheckpointAdvance::new(
-                    key_a.clone(),
-                    DiscoveryEpoch::Volatile,
-                    rt1.clone(),
-                    1,
-                )
-                .expect("valid"),
-            )
-            .await;
-        assert!(matches!(
-            missing,
-            Err(TopicCheckpointError::Conflict {
-                expected: TopicCheckpointExpectation::Revision(rev),
-                stored: None,
-            }) if rev == NonZeroU64::MIN
-        ));
-
-        let cp1 = store
-            .commit(
-                TopicCheckpointExpectation::Initial,
-                TopicCheckpointAdvance::new(
-                    key_a.clone(),
-                    DiscoveryEpoch::Volatile,
-                    rt1.clone(),
-                    5,
-                )
-                .expect("valid"),
-            )
-            .await
-            .expect("initial commit succeeds");
-        assert_eq!(cp1.revision.get(), 1);
-        assert_eq!(store.load(&key_a).await.expect("load"), Some(cp1.clone()));
-
-        let dup_init = store
-            .commit(
-                TopicCheckpointExpectation::Initial,
-                TopicCheckpointAdvance::new(
-                    key_a.clone(),
-                    DiscoveryEpoch::Volatile,
-                    rt1.clone(),
-                    6,
-                )
-                .expect("valid"),
-            )
-            .await;
-        assert!(matches!(
-            dup_init,
-            Err(TopicCheckpointError::Conflict {
-                expected: TopicCheckpointExpectation::Initial,
-                stored: Some(rev),
-            }) if rev.get() == 1
-        ));
-
-        let eq_seq = store
-            .commit(
-                TopicCheckpointExpectation::Revision(cp1.revision),
-                TopicCheckpointAdvance::new(
-                    key_a.clone(),
-                    DiscoveryEpoch::Volatile,
-                    rt1.clone(),
-                    5,
-                )
-                .expect("valid"),
-            )
-            .await;
-        assert!(matches!(eq_seq, Err(TopicCheckpointError::Regression)));
-
-        // Non-Initial revision mismatch returns Conflict even when sequence also regresses
-        // (CAS checked FIRST, regression checked SECOND).
-        let wrong_rev = NonZeroU64::new(2).expect("non-zero");
-        let stale_rev_and_regressed = store
-            .commit(
-                TopicCheckpointExpectation::Revision(wrong_rev),
-                TopicCheckpointAdvance::new(key_a, DiscoveryEpoch::Volatile, rt1, 4)
-                    .expect("valid"),
-            )
-            .await;
-        assert!(matches!(
-            stale_rev_and_regressed,
-            Err(TopicCheckpointError::Conflict {
-                expected: TopicCheckpointExpectation::Revision(rev),
-                stored: Some(stored_rev),
-            }) if rev == wrong_rev && stored_rev == cp1.revision
-        ));
-    }
-
-    #[tokio::test]
-    async fn in_memory_checkpoints_load_topic_isolates_every_scope_field() {
-        let store = InMemoryTopicCheckpoints::default();
-        let rt1 = RuntimeSessionId::try_from(Box::from("rt-1")).expect("valid runtime");
-        let base = sample_key("pub-a", "orders/created", NODE_AID);
-
-        let mut diff_deployment = base.clone();
-        diff_deployment.deployment = DeploymentId::try_from(Box::from("staging")).expect("valid");
-        let mut diff_tenant = base.clone();
-        diff_tenant.tenant = TenantId::try_from(Box::from("tenant-b")).expect("valid");
-        let mut diff_subscriber = base.clone();
-        diff_subscriber.subscriber.name = ActorName::try_from(Box::from("other-sub")).expect("ok");
-        let mut diff_topic = base.clone();
-        diff_topic.topic = TopicName::try_from("orders/cancelled").expect("valid");
-
-        for key in [
-            base.clone(),
-            diff_deployment,
-            diff_tenant,
-            diff_subscriber,
-            diff_topic,
-        ] {
-            store
-                .commit(
-                    TopicCheckpointExpectation::Initial,
-                    TopicCheckpointAdvance::new(key, DiscoveryEpoch::Volatile, rt1.clone(), 1)
-                        .expect("valid"),
-                )
-                .await
-                .expect("seed distinct scope entry");
-        }
-
-        let scope = TopicCheckpointScope {
-            deployment: &base.deployment,
-            tenant: &base.tenant,
-            subscriber: &base.subscriber,
-            topic: &base.topic,
-        };
-        let loaded = store
-            .load_topic(scope, NonZeroUsize::new(10).expect("non-zero"))
-            .await
-            .expect("load_topic");
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].key, base);
-    }
-
-    #[tokio::test]
-    async fn in_memory_checkpoints_enforce_capacity_and_scope_limits() {
-        let cap = NonZeroUsize::new(2).expect("non-zero");
-        let store = InMemoryTopicCheckpoints::new(
-            InMemoryTopicCheckpointsConfig::standard().with_max_entries(cap),
-        );
-        let key_a = sample_key("pub-a", "orders/created", NODE_AID);
-        let key_b = sample_key("pub-b", "orders/created", OTHER_NODE_AID);
-        let key_c = sample_key("pub-c", "orders/other", NODE_AID);
-        let rt1 = RuntimeSessionId::try_from(Box::from("rt-1")).expect("valid runtime");
-
-        let cp1 = store
-            .commit(
-                TopicCheckpointExpectation::Initial,
-                TopicCheckpointAdvance::new(
-                    key_a.clone(),
-                    DiscoveryEpoch::Volatile,
-                    rt1.clone(),
-                    5,
-                )
-                .expect("valid"),
-            )
-            .await
-            .expect("first key fits");
-        let cp_b = store
-            .commit(
-                TopicCheckpointExpectation::Initial,
-                TopicCheckpointAdvance::new(
-                    key_b.clone(),
-                    DiscoveryEpoch::Volatile,
-                    rt1.clone(),
-                    1,
-                )
-                .expect("valid"),
-            )
-            .await
-            .expect("second key fits");
-        assert_eq!(cp_b.revision.get(), 1);
-        assert_eq!(store.len(), 2);
-        assert!(!store.is_empty());
-
-        // Existing key update at len == max_entries MUST succeed.
-        let cp2 = store
-            .commit(
-                TopicCheckpointExpectation::Revision(cp1.revision),
-                TopicCheckpointAdvance::new(
-                    key_a.clone(),
-                    DiscoveryEpoch::Volatile,
-                    rt1.clone(),
-                    6,
-                )
-                .expect("valid"),
-            )
-            .await
-            .expect("existing key update succeeds at capacity");
-        assert_eq!(cp2.revision.get(), 2);
-
-        // New third key at len == max_entries MUST fail with CapacityExhausted.
-        let overflow = store
-            .commit(
-                TopicCheckpointExpectation::Initial,
-                TopicCheckpointAdvance::new(key_c, DiscoveryEpoch::Volatile, rt1, 1)
-                    .expect("valid"),
-            )
-            .await;
-        assert!(matches!(
-            overflow,
-            Err(TopicCheckpointError::CapacityExhausted)
-        ));
-
-        let scope = TopicCheckpointScope {
-            deployment: &key_a.deployment,
-            tenant: &key_a.tenant,
-            subscriber: &key_a.subscriber,
-            topic: &key_a.topic,
-        };
-        assert_eq!(
-            store
-                .load_topic(scope, NonZeroUsize::MIN)
-                .await
-                .expect("load_topic")
-                .len(),
-            1
-        );
-        assert_eq!(
-            store
-                .load_topic(scope, NonZeroUsize::new(10).expect("non-zero"))
-                .await
-                .expect("load_topic")
-                .len(),
-            2
-        );
-    }
-
-    #[tokio::test]
-    async fn in_memory_checkpoints_report_revision_exhausted() {
-        let store = InMemoryTopicCheckpoints::default();
-        let key = sample_key("pub-a", "orders/created", NODE_AID);
-        let rt1 = RuntimeSessionId::try_from(Box::from("rt-1")).expect("valid runtime");
-        let max_rev = NonZeroU64::new(u64::MAX).expect("u64::MAX is non-zero");
-        {
-            let mut entries = store.entries.lock();
-            entries.insert(
-                key.clone(),
-                TopicCheckpoint {
-                    key: key.clone(),
-                    epoch: DiscoveryEpoch::Volatile,
-                    publisher_runtime: rt1.clone(),
-                    last_sequence: 1,
-                    revision: max_rev,
-                },
-            );
-        }
-        let exhausted = store
-            .commit(
-                TopicCheckpointExpectation::Revision(max_rev),
-                TopicCheckpointAdvance::new(key, DiscoveryEpoch::Volatile, rt1, 2).expect("valid"),
-            )
-            .await;
-        assert!(matches!(
-            exhausted,
-            Err(TopicCheckpointError::RevisionExhausted)
-        ));
     }
 
     #[test]

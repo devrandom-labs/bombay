@@ -66,9 +66,13 @@ async fn a_closed_customer_leaves_refused_invoices_as_retirement_failures() {
 async fn invoices(mode: Customer) {
     let capacity = MailboxCapacity::new(2).expect("two effective invoice slots");
     assert_eq!(capacity.get(), 2);
-    let mut app = App::new()
+    let app = App::begin()
         .mailbox_capacity(capacity)
-        .start()
+        .open()
+        .await
+        .expect("an application without registrations starts");
+    let mut app = app
+        .ready()
         .await
         .expect("an application without registrations starts");
     let mut refused = app
@@ -225,8 +229,12 @@ impl Ledger {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_replay_selector_panic_crashes_before_booking_any_held_invoice() {
-    let mut app = App::new()
-        .start()
+    let app = App::begin()
+        .open()
+        .await
+        .expect("an application without registrations starts");
+    let mut app = app
+        .ready()
         .await
         .expect("an application without registrations starts");
     let mut bookings = app

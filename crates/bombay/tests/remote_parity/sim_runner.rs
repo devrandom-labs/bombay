@@ -22,7 +22,8 @@ use behavior::{
     MessageProtocol, Never, NoBirths, SourceCustody, User,
 };
 use bombay_engine::{
-    ActionsOf, ActiveEnvironment, Completion, Driver, DriverError, DriverRetirement, Environment,
+    ActionsOf, Activated, Activation, ActiveEnvironment, Completion, Driver, DriverError,
+    DriverRetirement, Environment, RetirementLoans,
 };
 use serde_json::{Value, json};
 use timers::TimerQueue;
@@ -36,7 +37,7 @@ use crate::ports::identity::{
     VerificationInput, check_compatibility,
 };
 use crate::ports::transport::{Datagram, Endpoint, Handoff, TransportPort};
-use crate::remote::{CredentialSource, MeshIdentity, Network};
+use crate::remote::{MeshIdentity, Network};
 use crate::remote_adapter::envelope;
 use crate::sim::{
     ClusterSimulator, DropReason, HostId, HostInput, HostStep, LinkState, PacketAction, PacketId,
@@ -96,7 +97,7 @@ pub(super) fn sim_deployment() -> DeploymentId {
 }
 
 pub(super) fn sim_network() -> Network {
-    Network::peer(None, None, CredentialSource::Base64(Box::from("")))
+    Network::peer(None, None)
 }
 
 pub(super) fn protocol_name(name: &str) -> ProtocolName {
@@ -321,18 +322,17 @@ impl ActiveEnvironment<SimCounterBehavior> for SimCounterEnv {
         clippy::unused_async_trait_impl,
         reason = "defer trait-port work until the future is polled"
     )]
-    async fn retire(
-        environment: &mut Option<Self>,
-        actions: &mut Option<ActionsOf<SimCounterBehavior>>,
-        interpretation: &mut Option<Interpretation<Self::Settlement>>,
-        source: &mut Option<SourceCustody<Self::Settlement>>,
-        source_index: &mut Option<usize>,
-        ingress: &mut Option<
-            ControlFlow<Self::RetirementRequest, Option<<SimCounterBehavior as Behavior>::Event>>,
-        >,
-        settlements: &mut Option<Vec<Self::Settlement>>,
-        received: &mut Option<Self::Residual>,
-    ) {
+    async fn retire(loans: RetirementLoans<'_, Self, SimCounterBehavior>) {
+        let RetirementLoans {
+            environment,
+            actions,
+            interpretation,
+            source,
+            source_index,
+            ingress,
+            settlements,
+            received,
+        } = loans;
         if received.is_some()
             || actions.is_some()
             || interpretation.is_some()
@@ -362,9 +362,7 @@ impl Environment<SimCounterBehavior> for SimCounterEnv {
     async fn activate(
         environment: &mut Option<Self>,
         actions: &mut Option<ActionsOf<SimCounterBehavior>>,
-        received: &mut Option<
-            Result<(Self::Active, Interpretation<Self::Settlement>), (Self::Error, Self::Residual)>,
-        >,
+        received: &mut Option<Activation<Self, SimCounterBehavior>>,
     ) {
         if received.is_some() {
             return;
@@ -377,7 +375,10 @@ impl Environment<SimCounterBehavior> for SimCounterEnv {
         };
         assert_eq!(actions.sends, [] as [u64; 0]);
         assert!(actions.creates.is_empty());
-        *received = Some(Ok((active, Interpretation::Complete(Vec::new()))));
+        *received = Some(Ok(Activated {
+            active,
+            interpretation: Interpretation::Complete(Vec::new()),
+        }));
     }
 
     async fn retire(

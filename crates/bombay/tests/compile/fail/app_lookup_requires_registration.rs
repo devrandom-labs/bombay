@@ -1,6 +1,6 @@
-use bombay::prelude::{ActorRef, RunningApp};
+use bombay::prelude::{ActorRef, App, StartupError, SupervisorGroup};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Counter {
     value: u64,
 }
@@ -22,12 +22,14 @@ impl Unregistered {
     }
 }
 
-fn registered(app: &RunningApp<(Counter, ())>) {
-    let _counter: ActorRef<Counter> = app.actor::<Counter, _>();
-}
-
-fn unregistered_actor(app: &RunningApp<(Counter, ())>) {
-    let _missing = app.actor::<Unregistered, _>();
+async fn lookups() -> Result<(), StartupError> {
+    let mut app = App::begin().open().await?;
+    let group = app
+        .supervisor(SupervisorGroup::one_for_one().actor(Counter::default()))
+        .await?;
+    let _counter: ActorRef<Counter> = group.actor::<Counter, _>();
+    let _missing = group.actor::<Unregistered, _>();
+    Ok(())
 }
 
 fn main() {}

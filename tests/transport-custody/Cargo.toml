@@ -5,10 +5,18 @@ edition = "2024"
 publish = false
 
 [dependencies]
+blake3 = { version = "1.8.9", default-features = false, features = ["std"] }
 bombay = { package = "bombay-rs", path = "../../crates/bombay" }
-tokio = { version = "=1.53.3", features = ["macros", "rt-multi-thread", "time"] }
-zenoh = { package = "bombay-zenoh", version = "=1.13.0", default-features = false, features = [
+bytes = { version = "1.12.2", default-features = false, features = ["std"] }
+rcgen = "0.14.12"
+rustls = { version = "0.23.46", default-features = false, features = [
+  "aws-lc-rs",
+  "std",
+] }
+tokio = { version = "=1.55.1", features = ["macros", "rt-multi-thread", "time"] }
+zenoh = { package = "bombay-zenoh", version = "=1.14.0", default-features = false, features = [
   "transport_tls",
+  "unstable",
 ] }
 
 [features]

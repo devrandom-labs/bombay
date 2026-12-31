@@ -21,21 +21,23 @@ use bombay::ports::identity::{
     VerificationContext, VerificationFailure, VerificationInput,
 };
 use bombay::remote::{
-    CallOutput, ConfiguredIdentity, ConnectionEndpoints, CredentialSource,
-    DEFAULT_MESH_WIRE_LIMITS, DispatchError, InboundCall, MeshIdentity, MeshStartupError, Network,
-    NetworkLayout, RemoteActor, RemoteCallError, RemoteCaller, RemoteProtocol, RemoteRef,
-    RemoteRefusal, RemoteUncertainty, TransportStartupError, json,
+    AidSignatureRefusal, CallOutput, DEFAULT_MESH_WIRE_LIMITS, DispatchError, InboundCall,
+    MeshIdentity, MeshStartupError, Network, NetworkLayout, RemoteActor, RemoteCallError,
+    RemoteCallOptions, RemoteCaller, RemoteProtocol, RemoteRef, RemoteRefusal, RemoteUncertainty,
+    TransportBindingProof, TransportStartupError, json,
 };
 use bombay::testing::{SimulatedMeshIdentity, SimulatedProofError};
 use bombay::{
     ActorRef, App, ExternalActor, LocalCallError, LocalClient, MailAddr, MailboxCapacity,
-    RegisteredActor, RunningApp, StartupError, TrySendError,
+    RegisteredActor, RunningApp, StartupError, TrySendError, calls,
 };
+use bytes::Bytes;
+use core::fmt;
 use core::future::Future;
 use core::mem::size_of;
 use core::num::NonZeroUsize;
 use core::time::Duration;
-use network_support::certificates::{self, Holder, deployment_roots, endpoints};
+use network_support::network::endpoints;
 use network_support::network::{client_layout, reserve_listener};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -303,11 +305,11 @@ impl Drop for GatedRoundRegistration {
     }
 }
 
-struct HostedGatedClient<Id: MeshIdentity> {
-    caller: RemoteCaller<Id>,
+struct HostedGatedClient {
+    caller: RemoteCaller,
 }
 
-impl<Id: MeshIdentity> Clone for HostedGatedClient<Id> {
+impl Clone for HostedGatedClient {
     fn clone(&self) -> Self {
         Self {
             caller: self.caller.clone(),
@@ -315,26 +317,36 @@ impl<Id: MeshIdentity> Clone for HostedGatedClient<Id> {
     }
 }
 
-impl<Id: MeshIdentity> From<RemoteCaller<Id>> for HostedGatedClient<Id> {
-    fn from(caller: RemoteCaller<Id>) -> Self {
+impl From<RemoteCaller> for HostedGatedClient {
+    fn from(caller: RemoteCaller) -> Self {
         Self { caller }
     }
 }
 
-impl<Id: MeshIdentity> HostedGatedClient<Id> {
-    async fn hold(
-        &self,
-        round_id: u64,
-        call_id: u64,
-        amount: u64,
-    ) -> Result<u64, RemoteCallError<Id::Error>> {
+impl AsRef<RemoteCaller> for HostedGatedClient {
+    fn as_ref(&self) -> &RemoteCaller {
+        &self.caller
+    }
+}
+
+impl fmt::Debug for HostedGatedClient {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HostedGatedClient")
+            .field("caller", &self.caller)
+            .finish()
+    }
+}
+
+impl HostedGatedClient {
+    async fn hold(&self, round_id: u64, call_id: u64, amount: u64) -> Result<u64, RemoteCallError> {
         self.caller.call("hold", (round_id, call_id, amount)).await
     }
 }
 
 impl RemoteProtocol for HostedGated {
     const PROTOCOL: &'static str = "HostedGated";
-    type RemoteClient<Id: MeshIdentity> = HostedGatedClient<Id>;
+    type RemoteClient = HostedGatedClient;
 
     fn operation_permission(method: &str) -> Option<OperationPermission> {
         match method {
@@ -361,7 +373,7 @@ impl RemoteActor for HostedGated {
                 };
                 let reply_rx = progress.register_reply(call_id);
                 progress.record_dispatched();
-                ActorRef::local(actor)
+                calls::local(actor)
                     .send(GatedCall::Hold { call_id, amount })
                     .await?;
                 progress.record_enqueued();
@@ -428,6 +440,7 @@ enum ByteContributor {
     ReassemblyBytes,
     BatchBytes,
     MaxPendingLinks,
+    MaxDialedSessions,
     HostingRetainedQueries,
     ProofBytes,
     TokenBytes,
@@ -496,8 +509,17 @@ enum VerifyHook {
     PauseReply(Arc<PauseGate>),
 }
 
+/// Whether the node proves that it bound its TLS key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LinkBinding {
+    Signed,
+    /// Signs other bytes than its binding, and does not notice.
+    Forged,
+}
+
 struct ControlledIdentity {
     inner: SimulatedMeshIdentity,
+    binding: LinkBinding,
     wire: json::Limits,
     hook: VerifyHook,
     last_protected_len: Arc<Mutex<Option<usize>>>,
@@ -507,6 +529,7 @@ impl ControlledIdentity {
     fn new(inner: SimulatedMeshIdentity, wire: json::Limits, hook: VerifyHook) -> Self {
         Self {
             inner,
+            binding: LinkBinding::Signed,
             wire,
             hook,
             last_protected_len: Arc::new(Mutex::new(None)),
@@ -521,10 +544,16 @@ impl ControlledIdentity {
     ) -> Self {
         Self {
             inner,
+            binding: LinkBinding::Signed,
             wire,
             hook,
             last_protected_len,
         }
+    }
+
+    const fn with_forged_binding(mut self) -> Self {
+        self.binding = LinkBinding::Forged;
+        self
     }
 }
 
@@ -553,6 +582,23 @@ impl MeshIdentity for ControlledIdentity {
 
     fn wire_limits(&self) -> json::Limits {
         self.wire
+    }
+
+    fn sign_transport_binding(&self, message: &[u8]) -> Result<Bytes, AidSignatureRefusal> {
+        match self.binding {
+            LinkBinding::Signed => self.inner.sign_transport_binding(message),
+            LinkBinding::Forged => self.inner.sign_transport_binding(&message[1..]),
+        }
+    }
+
+    fn verify_transport_binding(
+        &self,
+        proof: &TransportBindingProof,
+    ) -> Result<(), AidSignatureRefusal> {
+        match self.binding {
+            LinkBinding::Signed => self.inner.verify_transport_binding(proof),
+            LinkBinding::Forged => Ok(()),
+        }
     }
 
     fn protect<'a>(
@@ -622,44 +668,41 @@ fn network_buffer_bytes(
     message_envelope: usize,
     omit: Option<ByteContributor>,
 ) -> Result<usize, CeilingOverflow> {
-    let Network {
-        layout: _,
-        deployment_roots: _,
-        link_keep_alive: _,
-        max_retained_queries,
-        max_sessions,
-        max_pending_links,
-        max_tls_connections,
-        batch_bytes,
-        receive_buffer_bytes,
-        reassembly_bytes,
-        tx_data_batches,
-        wait_before_drop: _,
-        open_timeout: _,
-    } = network;
-    let active_links = max_sessions.get().min(max_tls_connections.get());
+    let max_dialed_sessions = network.max_dialed_sessions();
+    let active_links = network
+        .max_sessions
+        .get()
+        .min(network.max_tls_connections.get());
     let pending_links = match omit {
         Some(ByteContributor::MaxPendingLinks) => 0,
-        _ => max_pending_links.get(),
+        _ => network.max_pending_links.get(),
     };
-    let total_links = checked_add(active_links, pending_links)?;
+    let dialed_links = match omit {
+        Some(ByteContributor::MaxDialedSessions) => 0,
+        _ => max_dialed_sessions.get(),
+    };
+    let total_links = checked_add(checked_add(active_links, pending_links)?, dialed_links)?;
     let receive = match omit {
         Some(ByteContributor::ReceiveBufferBytes) => 0,
-        _ => usize::try_from(receive_buffer_bytes.get()).map_err(|_overflow| CeilingOverflow)?,
+        _ => usize::try_from(network.receive_buffer_bytes.get())
+            .map_err(|_overflow| CeilingOverflow)?,
     };
     let reassembly_per_link = match omit {
         Some(ByteContributor::ReassemblyBytes) => 0,
-        _ => reassembly_bytes.get(),
+        _ => network.reassembly_bytes.get(),
     };
     let reassembly = checked_mul(total_links, reassembly_per_link)?;
     let batch_per_link = match omit {
         Some(ByteContributor::BatchBytes) => 0,
-        _ => checked_mul(tx_data_batches.get(), usize::from(batch_bytes.get()))?,
+        _ => checked_mul(
+            network.tx_data_batches.get(),
+            usize::from(network.batch_bytes.get()),
+        )?,
     };
     let tx_batches = checked_mul(total_links, batch_per_link)?;
     let retained_queries = match (role, omit) {
         (NetworkRole::Hosting, Some(ByteContributor::HostingRetainedQueries)) => 0,
-        _ => checked_mul(max_retained_queries.get(), message_envelope)?,
+        _ => checked_mul(network.max_retained_queries.get(), message_envelope)?,
     };
     checked_add(
         checked_add(receive, reassembly)?,
@@ -811,53 +854,22 @@ fn fresh_listen_endpoint() -> ReservedEndpoint {
 }
 
 fn bounded_peer_network(locator: String) -> Network {
-    Network::peer(
-        Some(endpoints(&Holder::Recipient, vec![locator])),
-        None,
-        deployment_roots(),
-    )
+    Network::peer(Some(endpoints(vec![locator])), None)
 }
 
 fn bounded_client_network(locator: String) -> Network {
-    Network::client(
-        endpoints(&Holder::Caller, vec![locator]),
-        deployment_roots(),
-    )
-}
-
-fn foreign_client_network(locator: String) -> Network {
-    let foreign = certificates::directory().join("foreign");
-    Network::client(
-        ConnectionEndpoints {
-            addresses: vec![locator],
-            certificate: CredentialSource::File(foreign.join("localhost-certificate.pem")),
-            private_key: CredentialSource::File(foreign.join("localhost-private-key.pem")),
-        },
-        deployment_roots(),
-    )
+    Network::client(endpoints(vec![locator]))
 }
 
 fn clone_network(source: &Network, layout: NetworkLayout) -> Network {
-    Network {
-        layout,
-        deployment_roots: deployment_roots(),
-        link_keep_alive: source.link_keep_alive,
-        max_retained_queries: source.max_retained_queries,
-        max_sessions: source.max_sessions,
-        max_pending_links: source.max_pending_links,
-        max_tls_connections: source.max_tls_connections,
-        batch_bytes: source.batch_bytes,
-        receive_buffer_bytes: source.receive_buffer_bytes,
-        reassembly_bytes: source.reassembly_bytes,
-        tx_data_batches: source.tx_data_batches,
-        wait_before_drop: source.wait_before_drop,
-        open_timeout: source.open_timeout,
-    }
+    let mut cloned = source.clone();
+    cloned.layout = layout;
+    cloned
 }
 
 fn limits_for_limit(limit: Limit, locator: &str) -> DeploymentLimits {
-    let mut hosting = bounded_peer_network(locator.to_owned());
-    let mut calling = bounded_client_network(locator.to_owned());
+    let mut hosting = bounded_peer_network(locator.to_owned()).with_max_dialed_sessions(OTHER);
+    let mut calling = bounded_client_network(locator.to_owned()).with_max_dialed_sessions(OTHER);
     hosting.max_sessions = OTHER;
     hosting.max_tls_connections = OTHER;
     hosting.max_pending_links = OTHER;
@@ -898,8 +910,9 @@ fn limits_for_limit(limit: Limit, locator: &str) -> DeploymentLimits {
 fn whole_deployment_limits(locator: &str) -> DeploymentLimits {
     let link_slots = NonZeroUsize::new(4).expect("four link slots");
     let query_slots = NonZeroUsize::new(16).expect("sixteen query slots");
-    let mut hosting = bounded_peer_network(locator.to_owned());
-    let mut calling = bounded_client_network(locator.to_owned());
+    let mut hosting = bounded_peer_network(locator.to_owned()).with_max_dialed_sessions(link_slots);
+    let mut calling =
+        bounded_client_network(locator.to_owned()).with_max_dialed_sessions(link_slots);
     hosting.max_sessions = link_slots;
     hosting.max_tls_connections = link_slots;
     hosting.max_pending_links = link_slots;
@@ -917,26 +930,37 @@ fn whole_deployment_limits(locator: &str) -> DeploymentLimits {
     }
 }
 
-type ControlledMesh = ConfiguredIdentity<ControlledIdentity>;
+/// The hosting application and the counter it exposes.
+struct CounterHost {
+    app: RunningApp,
+    counter: ActorRef<Counter>,
+}
 
 async fn start_counter_host(
     network: Network,
     wire: json::Limits,
     mailbox: MailboxCapacity,
     hook: VerifyHook,
-) -> RunningApp<(bombay::remote::Exposed<Counter>, ()), (), ControlledMesh> {
+) -> CounterHost {
     let identity = ControlledIdentity::new(
         SimulatedMeshIdentity::new(aid(HOST), deployment(), network, SECRET),
         wire,
         hook,
     );
-    App::new()
+    let mut app = App::begin()
         .mailbox_capacity(mailbox)
         .test_identity(identity)
-        .actor(Counter::default().expose())
-        .start()
+        .open()
         .await
-        .expect("counter host starts")
+        .expect("counter host starts");
+    let counter = app
+        .actor(Counter::default().expose())
+        .await
+        .expect("counter host starts");
+    CounterHost {
+        app: app.ready().await.expect("counter host starts"),
+        counter,
+    }
 }
 
 async fn try_start_caller(
@@ -945,13 +969,18 @@ async fn try_start_caller(
     wire: json::Limits,
     hook: VerifyHook,
     len_tracker: Option<Arc<Mutex<Option<usize>>>>,
-) -> Result<RunningApp<(), (), ControlledMesh>, StartupError> {
+) -> Result<RunningApp, StartupError> {
     let sim = SimulatedMeshIdentity::new(aid(caller_aid), deployment(), network, SECRET);
     let identity = match len_tracker {
         Some(tracker) => ControlledIdentity::with_len_tracker(sim, wire, hook, tracker),
         None => ControlledIdentity::new(sim, wire, hook),
     };
-    App::new().test_identity(identity).start().await
+    open_caller(identity).await
+}
+
+async fn open_caller(identity: ControlledIdentity) -> Result<RunningApp, StartupError> {
+    let app = App::begin().test_identity(identity).open().await?;
+    app.ready().await
 }
 
 fn caller_aid_for(index: usize) -> &'static str {
@@ -982,7 +1011,7 @@ async fn exercise_link_limit(limit: Limit, target_links: usize) -> LinkOutcome {
     for index in 0..target_links {
         let client_network = clone_network(
             &calling_limits,
-            client_layout(endpoints(&Holder::Caller, vec![endpoint.locator.clone()])),
+            client_layout(endpoints(vec![endpoint.locator.clone()])),
         );
         match try_start_caller(
             caller_aid_for(index),
@@ -1018,7 +1047,7 @@ async fn exercise_link_limit(limit: Limit, target_links: usize) -> LinkOutcome {
     for peer in connected {
         peer.shutdown().await.expect("calling peer retires");
     }
-    host.shutdown().await.expect("hosting app retires");
+    host.app.shutdown().await.expect("hosting app retires");
     LinkOutcome { admitted, refused }
 }
 
@@ -1031,7 +1060,7 @@ struct QueryOutcome {
 
 async fn send_extra_queries(
     limit: Limit,
-    counter: &RemoteRef<Counter, ControlledIdentity>,
+    counter: &RemoteRef<Counter>,
     extra_count: usize,
 ) -> QueryOutcome {
     let mut refused_transport = 0_usize;
@@ -1069,7 +1098,7 @@ async fn send_extra_queries(
 
 async fn collect_admitted_increments(
     limit: Limit,
-    admitted_calls: &mut JoinSet<Result<Option<u64>, RemoteCallError<SimulatedProofError>>>,
+    admitted_calls: &mut JoinSet<Result<Option<u64>, RemoteCallError>>,
 ) -> usize {
     let mut succeeded = 0_usize;
     while let Some(joined) = admitted_calls.join_next().await {
@@ -1089,11 +1118,11 @@ async fn collect_admitted_increments(
 /// transitions to `GateState::Released`, no call is ever retried; `send_extra_queries`
 /// also stays strictly single-shot.
 async fn send_admitted_increment(
-    target: RemoteRef<Counter, ControlledIdentity>,
+    target: RemoteRef<Counter>,
     limit: Limit,
     pause: Arc<PauseGate>,
     deadline: Instant,
-) -> Result<Option<u64>, RemoteCallError<SimulatedProofError>> {
+) -> Result<Option<u64>, RemoteCallError> {
     let mut retries = 0_usize;
     let mut backoff = QUIESCENCE_POLL;
     loop {
@@ -1118,7 +1147,7 @@ async fn wait_for_paused_admissions(
     limit: Limit,
     pause: &PauseGate,
     expected_entered: usize,
-    admitted_calls: &mut JoinSet<Result<Option<u64>, RemoteCallError<SimulatedProofError>>>,
+    admitted_calls: &mut JoinSet<Result<Option<u64>, RemoteCallError>>,
 ) {
     let mut entered_rx = pause.subscribe_entered();
     loop {
@@ -1148,7 +1177,7 @@ async fn start_query_callers(
     calling_limits: &Network,
     locator: &str,
     wire: json::Limits,
-) -> Vec<RunningApp<(), (), ControlledMesh>> {
+) -> Vec<RunningApp> {
     let caller_aids: &[&str] = match limit {
         // Two calling sessions split 64 HostInFlight calls into 32 each so even
         // a warm-up retry stays well inside the 64-bit per-caller ReplayWindow.
@@ -1159,7 +1188,7 @@ async fn start_query_callers(
     for caller_aid in caller_aids {
         let network = clone_network(
             calling_limits,
-            client_layout(endpoints(&Holder::Caller, vec![locator.to_owned()])),
+            client_layout(endpoints(vec![locator.to_owned()])),
         );
         callers.push(
             try_start_caller(caller_aid, network, wire, VerifyHook::PassThrough, None)
@@ -1170,14 +1199,14 @@ async fn start_query_callers(
     callers
 }
 
-async fn warm_up_query_refs(refs: &[RemoteRef<Counter, ControlledIdentity>]) {
+async fn warm_up_query_refs(refs: &[RemoteRef<Counter>]) {
     for target in refs {
         let initial = target.value().await.expect("warm-up discovery call");
         assert_eq!(initial, 0);
     }
 }
 
-async fn shutdown_query_callers(callers: Vec<RunningApp<(), (), ControlledMesh>>) {
+async fn shutdown_query_callers(callers: Vec<RunningApp>) {
     for caller in callers {
         caller.shutdown().await.expect("caller retires");
     }
@@ -1205,7 +1234,7 @@ async fn exercise_query_limit(
     )
     .await;
     let callers = start_query_callers(limit, &limits.calling, &endpoint.locator, wire).await;
-    let refs: Vec<RemoteRef<Counter, ControlledIdentity>> = callers
+    let refs: Vec<RemoteRef<Counter>> = callers
         .iter()
         .map(|peer| peer.remote::<Counter>(aid(HOST)).with_timeout(CALL_TIMEOUT))
         .collect();
@@ -1255,7 +1284,7 @@ async fn exercise_query_limit(
     // host actor directly avoids racing caller-side Zenoh `ReplyFinal` permit release).
     let expected_value = u64::try_from(admitted_count).expect("admitted count fits u64");
     assert_eq!(
-        host.actor::<Counter, _>()
+        host.counter
             .value()
             .await
             .expect("final host counter value after query limit test"),
@@ -1264,7 +1293,7 @@ async fn exercise_query_limit(
     );
 
     shutdown_query_callers(callers).await;
-    host.shutdown().await.expect("host retires");
+    host.app.shutdown().await.expect("host retires");
     outcome
 }
 
@@ -1328,7 +1357,7 @@ async fn exercise_wire_input_bytes(target_protected_bytes: usize) -> WireOutcome
     };
 
     caller.shutdown().await.expect("caller retires");
-    host.shutdown().await.expect("host retires");
+    host.app.shutdown().await.expect("host retires");
     outcome
 }
 
@@ -1375,8 +1404,8 @@ async fn abort_client_hello_against(port: u16) {
 struct HeldWorkload {
     gate: ExternalActor<GateProtocol>,
     reply_pause: Arc<PauseGate>,
-    blocked_senders: JoinSet<Result<u64, RemoteCallError<SimulatedProofError>>>,
-    held_replies: JoinSet<Result<Option<u64>, RemoteCallError<SimulatedProofError>>>,
+    blocked_senders: JoinSet<Result<u64, RemoteCallError>>,
+    held_replies: JoinSet<Result<Option<u64>, RemoteCallError>>,
     mailbox_slots: usize,
 }
 
@@ -1386,11 +1415,8 @@ async fn start_client_from_template(
     locator: &str,
     wire: json::Limits,
     hook: VerifyHook,
-) -> RunningApp<(), (), ControlledMesh> {
-    let network = clone_network(
-        template,
-        client_layout(endpoints(&Holder::Caller, vec![locator.to_owned()])),
-    );
+) -> RunningApp {
+    let network = clone_network(template, client_layout(endpoints(vec![locator.to_owned()])));
     try_start_caller(caller_aid, network, wire, hook, None)
         .await
         .expect("calling peer starts")
@@ -1405,13 +1431,10 @@ async fn connect_recovering_slot(
     locator: &str,
     wire: json::Limits,
     expected_counter: u64,
-) -> RunningApp<(), (), ControlledMesh> {
+) -> RunningApp {
     let started = Instant::now();
     loop {
-        let network = clone_network(
-            template,
-            client_layout(endpoints(&Holder::Caller, vec![locator.to_owned()])),
-        );
+        let network = clone_network(template, client_layout(endpoints(vec![locator.to_owned()])));
         match try_start_caller(caller_aid, network, wire, VerifyHook::PassThrough, None).await {
             Ok(peer) => {
                 let observed = peer
@@ -1437,14 +1460,8 @@ async fn connect_recovering_slot(
     }
 }
 
-type WholeHostActors = (
-    bombay::remote::Exposed<Counter>,
-    (bombay::remote::Exposed<HostedGated>, ()),
-);
-type WholeHostApp = RunningApp<WholeHostActors, (), ControlledMesh>;
-
 struct StartedWholeHost {
-    host: WholeHostApp,
+    host: RunningApp,
     gate: ExternalActor<GateProtocol>,
     actor_recipient: EstablishedRecipient<bombay::ProtocolOf<HostedGated>>,
     round: GatedRoundRegistration,
@@ -1475,10 +1492,13 @@ async fn start_whole_deployment_host(
         wire,
         VerifyHook::PassThrough,
     );
-    let host_builder = App::new()
+    let mut host = App::begin()
         .mailbox_capacity(mailbox)
-        .test_identity(host_identity);
-    let gate = host_builder
+        .test_identity(host_identity)
+        .open()
+        .await
+        .expect("whole-deployment host starts");
+    let gate = host
         .external::<GateProtocol>()
         .expect("external gate actor");
     let gate_recipient = gate.recipient();
@@ -1494,19 +1514,22 @@ async fn start_whole_deployment_host(
         "gate mailbox is full before start"
     );
 
-    let replies = host_builder
+    let replies = host
         .external::<HoldReplyProtocol>()
         .expect("external hold-reply actor");
     let reply_recipient = replies.recipient();
     let reply_router = tokio::spawn(route_hold_replies(replies, Arc::clone(&round.progress)));
 
-    let host = host_builder
+    let gated = host
         .actor(HostedGated::new(gate_recipient, reply_recipient).expose())
-        .actor(Counter::default().expose())
-        .start()
         .await
         .expect("whole-deployment host starts");
-    let actor_recipient = ActorRef::local(&host.actor::<HostedGated, _>())
+    let _counter = host
+        .actor(Counter::default().expose())
+        .await
+        .expect("whole-deployment host starts");
+    let host = host.ready().await.expect("whole-deployment host starts");
+    let actor_recipient = calls::local(&gated)
         .recipient()
         .expect("single exposed actor has an exact recipient");
     StartedWholeHost {
@@ -1518,7 +1541,7 @@ async fn start_whole_deployment_host(
     }
 }
 
-/// Exercises retiring live TLS links, a refused foreign mTLS handshake, an aborted
+/// Exercises retiring live TLS links, a refused forged KERI-TLS handshake, an aborted
 /// raw TCP `ClientHello` directly against the hosting listener, and 4/4 link-slot
 /// recovery while mailbox backpressure and unconsumed replies remain held.
 async fn exercise_retiring_and_refused_tls_links(
@@ -1540,24 +1563,30 @@ async fn exercise_retiring_and_refused_tls_links(
         .await
         .expect("replacement peer retires");
 
-    // Refused foreign mTLS handshake directly against the hosting App's TLS listener.
-    let foreign_refused = try_start_caller(
-        CALLER_C,
-        foreign_client_network(endpoint.locator.clone()),
-        wire,
-        VerifyHook::PassThrough,
-        None,
+    // Refused KERI-TLS handshake with a forged binding directly against the hosting App's TLS listener.
+    let forged_refused = open_caller(
+        ControlledIdentity::new(
+            SimulatedMeshIdentity::new(
+                aid(CALLER_C),
+                deployment(),
+                bounded_client_network(endpoint.locator.clone()),
+                SECRET,
+            ),
+            wire,
+            VerifyHook::PassThrough,
+        )
+        .with_forged_binding(),
     )
     .await;
     assert!(
         matches!(
-            foreign_refused,
+            forged_refused,
             Err(StartupError::Mesh {
                 error: MeshStartupError::Transport(TransportStartupError::Open { .. }),
                 ..
             })
         ),
-        "foreign client certificate must be refused by hosting mTLS listener: {foreign_refused:?}"
+        "a client that did not sign its TLS binding must be refused by the hosting listener: {forged_refused:?}"
     );
 
     // Aborted raw TCP ClientHello directly against the hosting App's TLS listener.
@@ -1625,8 +1654,8 @@ async fn release_and_verify_held_workload(
 }
 
 struct ActivePeers {
-    first: RunningApp<(), (), ControlledMesh>,
-    second: RunningApp<(), (), ControlledMesh>,
+    first: RunningApp,
+    second: RunningApp,
 }
 
 async fn hold_backpressure_and_replies(
@@ -1728,7 +1757,7 @@ fn assert_boundaries_still_held(
 /// Runs one complete simultaneous whole-deployment `AtCapacity` round (Design §4c):
 /// 1. Blocked mailbox senders on `HostedGated` (pure async via `EstablishedDelivery` to full `gate`).
 /// 2. Unconsumed replies held simultaneously at Calling Peer #2 (`VerifyHook::PauseReply`).
-/// 3. Genuinely retiring live TLS links + refused foreign mTLS handshake + aborted TCP `ClientHello`
+/// 3. Genuinely retiring live TLS links + refused forged KERI-TLS handshake + aborted TCP `ClientHello`
 ///    against the hosting listener, followed by full 4/4 link capacity recovery, all while (1) and (2)
 ///    remain held!
 async fn run_whole_deployment_at_capacity_round() -> DeploymentCeiling {
@@ -1826,6 +1855,15 @@ fn ceiling_derivation_rejects_overflow_on_every_arithmetic_step() {
         DeploymentCeiling::from_limits(&overflowing_pending),
         Err(CeilingOverflow)
     );
+
+    let mut overflowing_dialed = whole_deployment_limits(&endpoint.locator);
+    overflowing_dialed.calling = overflowing_dialed
+        .calling
+        .with_max_dialed_sessions(NonZeroUsize::MAX);
+    assert_eq!(
+        DeploymentCeiling::from_limits(&overflowing_dialed),
+        Err(CeilingOverflow)
+    );
 }
 
 #[test]
@@ -1838,6 +1876,7 @@ fn omitting_any_byte_budget_contributor_strictly_lowers_buffer_bytes() {
         ByteContributor::ReassemblyBytes,
         ByteContributor::BatchBytes,
         ByteContributor::MaxPendingLinks,
+        ByteContributor::MaxDialedSessions,
         ByteContributor::HostingRetainedQueries,
         ByteContributor::ProofBytes,
         ByteContributor::TokenBytes,

@@ -20,7 +20,7 @@ use mnesis_store::{
 use tokio::runtime::Handle as RuntimeHandle;
 use tokio::sync::oneshot;
 use tokio::sync::{Semaphore, mpsc};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use crate::application::{App, RunningApp};
 use crate::entity::durable::{
@@ -29,8 +29,7 @@ use crate::entity::durable::{
 };
 use crate::entity::{
     DirectoryConfig, DrainStage, Entities, EntityCapacity, EntityDefinition, EntityHost, EntityId,
-    EntityRef, EntityShutdown, FamilyRetirement, HostIdentity, InstalledEntityFamily,
-    RetirementMode,
+    EntityRef, EntityShutdown, FamilyRetirement, InstalledEntityFamily, RetirementMode,
 };
 use crate::interface::ExternalTarget;
 use crate::local::reply::{ApplicationCallResult, Reply};
@@ -38,8 +37,16 @@ use crate::local::reply::{ApplicationCallResult, Reply};
 use super::replay::{ReplayError, lookup, read, replay};
 use super::{IncompatibleEvent, Quarantine, SharedError};
 
+pub(crate) mod cluster;
+mod clustered_aggregate;
+mod conformance;
 pub(crate) mod native;
+mod projection_election;
+#[path = "../scripted_store/mod.rs"]
+mod scripted_store;
+mod sharding;
 mod simulation;
+mod state_transactions;
 
 const DEADLINE: Duration = Duration::from_secs(5);
 const KEY: CommandKey = CommandKey {
@@ -261,6 +268,7 @@ pub(crate) enum PanicAt {
 }
 
 pub(crate) enum ScanFailure {
+    NotApplied,
     Read,
     Quarantined(Quarantine<IncompatibleEvent<SharedError>>),
 }
@@ -430,6 +438,7 @@ impl DurablePort for Port {
                     replayed
                         .map(|root| root.state().expect("hydrated state").0)
                         .map_err(|failure| match failure {
+                            ReplayError::NotApplied(_) => ScanFailure::NotApplied,
                             ReplayError::Read { .. } => ScanFailure::Read,
                             ReplayError::Quarantined(evidence) => {
                                 ScanFailure::Quarantined(evidence)
@@ -487,20 +496,22 @@ impl<D: EntityDefinition> Live<D> {
             definition,
             DirectoryConfig::default(),
             EntityCapacity::standard(),
-            None,
         )
         .await
     }
 
-    /// Install `definition` on a host that may carry one authenticated identity.
+    /// Install `definition` with its own directory and resident capacity.
     pub(crate) async fn start_family(
         definition: D,
         directory: DirectoryConfig,
         capacity: EntityCapacity,
-        identity: Option<HostIdentity>,
     ) -> Self {
-        let callers = App::new()
-            .start()
+        let callers = App::begin()
+            .open()
+            .await
+            .expect("the caller application starts");
+        let callers = callers
+            .ready()
             .await
             .expect("the caller application starts");
         let host = callers.host();
@@ -513,7 +524,6 @@ impl<D: EntityDefinition> Live<D> {
                 allocations: host.allocations.clone(),
                 executor: RuntimeHandle::current(),
                 mailbox_capacity: host.mailbox_capacity,
-                identity: identity.map(Arc::new),
             },
         );
         Self {
@@ -534,7 +544,7 @@ impl<D: EntityDefinition> Live<D> {
     /// Retire the family, then shut the caller application down once every
     /// spawned caller released it.
     pub(crate) async fn retire(self) -> FamilyRetirement<D::Id> {
-        let retired = self.family.retire().await;
+        let retired = self.family.retire(Instant::now() + DEADLINE).await;
         let callers =
             Arc::into_inner(self.callers).expect("every spawned caller released the application");
         let shutdown = callers.shutdown().await;
@@ -573,7 +583,7 @@ async fn forced_retirement_keeps_a_live_reply_and_returns_the_next_unstarted_req
     let capacity = EntityCapacity::new(one, one).expect("one resident and one job");
     let definition = DurableEntity::new(port).losing_fence();
     timeout(DEADLINE, async move {
-        let live = Live::start_family(definition, DirectoryConfig::default(), capacity, None).await;
+        let live = Live::start_family(definition, DirectoryConfig::default(), capacity).await;
         let counter = live.family().entity("counter".into());
         let client = live.caller();
         let original = counter.clone();
@@ -981,7 +991,7 @@ async fn capacity_one_stays_charged_during_orphaned_session_disposal() {
     let definition = DurableEntity::new(port).losing_fence();
     let capacity = EntityCapacity::new(one, one).expect("capacity one");
     timeout(DEADLINE, async move {
-        let live = Live::start_family(definition, DirectoryConfig::default(), capacity, None).await;
+        let live = Live::start_family(definition, DirectoryConfig::default(), capacity).await;
         let counter = live.family().entity("orphan".into());
         let source = counter.clone();
         let client = live.caller();

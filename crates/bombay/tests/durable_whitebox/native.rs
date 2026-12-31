@@ -1,6 +1,5 @@
 //! The public Entity path with the actual Mnesis aggregate and inbox adapters.
 
-use core::convert::Infallible;
 use core::marker::PhantomData;
 use core::num::{NonZeroU64, NonZeroU128};
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -14,15 +13,13 @@ use crate::entity::EntityId;
 use crate::ports::identity::{DeploymentId, PrincipalAid, ProtocolName, TenantId};
 
 use super::super::family_port::ErasedCommand;
-use super::super::mnesis_port::{Assigned, FamilyPort, Mnesis, Streams};
+use super::super::mnesis_port::{FamilyPort, Mnesis, Streams};
 use super::super::replay::NoSnapshots;
 use super::super::{
-    AssignedKeys, CommandGeneration, CommandId, CommandOffer, DurabilityMode, DurableRequest,
-    Namespace, NoMigration, OrdinaryCommandId, Typed, WithMigration,
+    CommandGeneration, CommandId, CommandOffer, DurableRequest, Namespace, OrdinaryCommandId, Typed,
 };
 use super::{Codec, Counter, Increment};
 
-pub(crate) mod assignment;
 pub(crate) mod inbox;
 mod transactions;
 
@@ -139,17 +136,13 @@ pub(crate) fn execute<Identity: Id>(
     }
 }
 
-pub(crate) type WalletPort<
-    Backend,
-    Identity = String,
-    Authority = Infallible,
-    Migration = NoMigration,
-> = Mnesis<Backend, Wallet<Identity>, Codec, Authority, NoSnapshots, Migration>;
+pub(crate) type WalletPort<Backend, Identity = String> =
+    Mnesis<Backend, Wallet<Identity>, Codec, NoSnapshots>;
 
-fn hosted<Backend, Identity: Id, Authority, Migration>(
+fn hosted<Backend, Identity: Id>(
     store: Store<Backend>,
-    streams: Streams<Authority>,
-) -> WalletPort<Backend, Identity, Authority, Migration> {
+    streams: Streams,
+) -> WalletPort<Backend, Identity> {
     Mnesis::hosted(Arc::new(FamilyPort {
         store,
         codec: Arc::new(Codec(Increment)),
@@ -157,7 +150,6 @@ fn hosted<Backend, Identity: Id, Authority, Migration>(
         fault_monitor: Arc::new(crate::durable::fault_escalation::StoreFaultMonitor::new(
             crate::durable::StoreFaultEscalation::default(),
         )),
-        migration: PhantomData,
     }))
 }
 
@@ -171,43 +163,5 @@ pub(crate) fn scoped_local<Backend>(
     store: Store<Backend>,
     namespace: Namespace,
 ) -> WalletPort<Backend> {
-    hosted(
-        store,
-        Streams::Shared {
-            namespace,
-            mode: DurabilityMode::Local,
-        },
-    )
-}
-
-/// A shared store whose writer `authority` assigns.
-pub(crate) fn assigned<Backend, Identity: Id, Authority>(
-    store: Store<Backend>,
-    namespace: Namespace,
-    authority: Authority,
-    keys: AssignedKeys,
-) -> WalletPort<Backend, Identity, Authority> {
-    hosted(
-        store,
-        Streams::Shared {
-            namespace,
-            mode: DurabilityMode::Assigned(Assigned::new(authority, keys)),
-        },
-    )
-}
-
-/// A shared store whose writer `authority` assigns and migrates between hosts.
-pub(crate) fn migratable<Backend, Identity: Id, Authority>(
-    store: Store<Backend>,
-    namespace: Namespace,
-    authority: Authority,
-    keys: AssignedKeys,
-) -> WalletPort<Backend, Identity, Authority, WithMigration> {
-    hosted(
-        store,
-        Streams::Shared {
-            namespace,
-            mode: DurabilityMode::Assigned(Assigned::new(authority, keys)),
-        },
-    )
+    hosted(store, Streams::Shared(namespace))
 }

@@ -26,7 +26,7 @@ use retained::{INLINE_CAP, RetainedKeyHasher, SLOT_POOL_CAP, SlotEntry, SmallMap
     unused_imports,
     reason = "keyed ObservationSpace and Subject are tested standalone in observe-tests"
 )]
-pub use retained::{ObservationSpace, Subject, SubjectExists, UnknownSubject};
+pub use retained::{ObservationSpace, Subject, SubjectError, SubjectExists, UnknownSubject};
 
 #[cfg(loom)]
 use loom::cell::UnsafeCell;

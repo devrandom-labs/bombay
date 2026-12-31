@@ -1,6 +1,6 @@
 # Remote Counter
 
-One program serves a `Counter`; another calls it over Bombay's mTLS mesh.
+One program serves a `Counter`; another calls it over Bombay's mesh.
 The whole remote surface is `.identity(...)`, `#[bombay::actor(remote)]`,
 `.expose()` and `app.remote::<Counter>(server_aid)`.
 
@@ -19,13 +19,13 @@ To run the roles yourself, start the server, then the customer:
 
 ```sh
 nix develop -c cargo run --locked -p bombay-example-remote-counter -- \
-  serve localhost:7447 tests/transport-custody/certificates 1337
+  serve localhost:7447 1337
 nix develop -c cargo run --locked -p bombay-example-remote-counter -- \
-  call 3000 localhost:7447 tests/transport-custody/certificates 1337
+  call 3000 localhost:7447 1337
 ```
 
-The certificate directory supplies `root-ca.pem` and the `recipient-` (server)
-or `caller-` (customer) `certificate.pem` and `private-key.pem`. The server
+Nodes of a mesh need no certificate files. Each run makes a TLS certificate in
+memory, and the node's identity signs the public key in it. The server
 prints `counter serving` once its route is declared and serves until its
 standard input closes.
 
@@ -38,6 +38,5 @@ standard input closes.
 | May have run: no verified reply within `WAIT_MS` | `counter uncertain: ...` | 2 |
 | The call ran and replied, but local shutdown failed | `counter value: N` / `counter shutdown refused: ...` | 3 |
 
-A customer with a foreign certificate is refused before anything is sent. A
-customer proving with the wrong secret is dropped unanswered by the server and
-reports uncertainty: it never claims the call did not run.
+A customer proving with the wrong secret cannot verify the server, so its call is
+refused before anything is sent.

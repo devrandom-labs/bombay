@@ -1,37 +1,28 @@
 //! Key-routed mesh exposure of virtual actor families (`B4`, `B15`).
 
-use core::future::Future;
 use core::hash::Hash;
-use core::marker::PhantomData;
-use core::num::NonZeroU64;
-use std::sync::Arc;
 
 use behavior::Protocol;
-use behavior_actors::StopOnShutdown;
 
 use super::{
-    DefaultVirtualFactory, StartedVirtualActors, VirtualActorFactory, VirtualActors,
-    VirtualActorsKey, VirtualActorsSpec, VirtualEntityBehavior,
+    DefaultVirtualFactory, VirtualActorFactory, VirtualActors, VirtualActorsKey, VirtualActorsSpec,
+    VirtualEntityBehavior,
 };
 use crate::address::MailAddr;
-use crate::application::Custody;
 use crate::application::actor::{ActorRef, BehaviorOf, ProtocolOf, RegisteredActor};
-use crate::application::identity::AppIdentity;
-use crate::application::registration::{
-    Registration, RegistrationSlot, Standalone, StartEntry, StartupRefusal,
-};
-use crate::application::remote::{
-    ExposedRegistration, KeyedActorTarget, KeyedDispatcher, KeyedRemoteActor, Meshed,
-};
-use crate::application::remote_refs::RemoteProtocol;
-use crate::remote_adapter::{Exposure, Mesh, MeshIdentity, MeshStartupError};
+use crate::application::mesh_identity::{HasIdentity, OpenedMesh};
+use crate::application::registration::{EntryKey, Registration, StartEntry, StartupRefusal};
+use crate::application::remote::{KeyedActorTarget, KeyedRemoteActor};
+use crate::application::{Custody, actor_name};
+use crate::remote_adapter::{ExposedProtocol, ExposureReach, MeshIdentity};
 
-impl<Actor, Key> KeyedActorTarget<Actor, Key> for VirtualActors<Actor, Key>
+impl<Actor, Key, Factory> KeyedActorTarget<Actor, Key> for VirtualActors<Actor, Key, Factory>
 where
+    Factory: VirtualActorFactory<Actor, Key>,
     Actor: RegisteredActor,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg: Send + 'static>,
     Key: Clone + Eq + Hash + Send + Sync + 'static,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
 {
     fn for_key(&self, key: Key) -> ActorRef<Actor> {
         Self::for_key(self, &key)
@@ -42,6 +33,7 @@ where
 #[derive(Debug)]
 pub struct ExposedVirtualActors<Actor, Key, Factory = DefaultVirtualFactory<Actor>> {
     registration: VirtualActorsSpec<Actor, Key, Factory>,
+    reach: ExposureReach,
 }
 
 impl<Actor, Key, Factory> VirtualActorsSpec<Actor, Key, Factory> {
@@ -53,91 +45,74 @@ impl<Actor, Key, Factory> VirtualActorsSpec<Actor, Key, Factory> {
         Actor: KeyedRemoteActor<RouteKey = Key>,
         Key: Ord + Hash + Clone + Send + Sync + 'static,
     {
-        ExposedVirtualActors { registration: self }
-    }
-}
-
-impl<Actor, Key, Factory, Store, Identity> Registration<Store, Identity, ExposedRegistration>
-    for ExposedVirtualActors<Actor, Key, Factory>
-where
-    Actor: KeyedRemoteActor<RouteKey = Key>,
-    Key: Ord + Hash + Clone + Send + Sync + 'static,
-    Factory: VirtualActorFactory<Actor, Key>,
-    ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg = Actor::Call>,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
-    VirtualActorsSpec<Actor, Key, Factory>: StartEntry<Identity>
-        + RegistrationSlot<
-            Key = VirtualActorsKey<Actor, Key>,
-            Started = StartedVirtualActors<Actor, Key>,
-        >,
-    Identity: Meshed,
-{
-    type Entry = Self;
-
-    fn entry(self, _store: &Store) -> Self {
-        self
-    }
-}
-
-impl<Actor, Key, Factory, Identity> StartEntry<Identity>
-    for ExposedVirtualActors<Actor, Key, Factory>
-where
-    Actor: KeyedRemoteActor<RouteKey = Key>,
-    Key: Ord + Hash + Clone + Send + Sync + 'static,
-    Factory: VirtualActorFactory<Actor, Key>,
-    ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg = Actor::Call>,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
-    VirtualActorsSpec<Actor, Key, Factory>: StartEntry<Identity>
-        + RegistrationSlot<
-            Key = VirtualActorsKey<Actor, Key>,
-            Started = StartedVirtualActors<Actor, Key>,
-        >,
-    Identity: AppIdentity,
-{
-    fn check(&self) -> Result<(), StartupRefusal> {
-        StartEntry::<Identity>::check(&self.registration)
+        ExposedVirtualActors {
+            registration: self,
+            reach: ExposureReach::Cluster,
+        }
     }
 
-    fn start<'a>(
-        self,
-        custody: &'a mut Custody,
-        identity: &'a Identity::Running,
-    ) -> impl Future<Output = Result<StartedVirtualActors<Actor, Key>, StartupRefusal>> + Send + 'a
+    /// [`expose_keyed`](Self::expose_keyed), and also let nodes of other meshes that
+    /// [`dial`](crate::RunningApp::dial) this one call it.
+    pub fn expose_keyed_federated(self) -> ExposedVirtualActors<Actor, Key, Factory>
+    where
+        Actor: KeyedRemoteActor<RouteKey = Key>,
+        Key: Ord + Hash + Clone + Send + Sync + 'static,
     {
-        StartEntry::<Identity>::start(self.registration, custody, identity)
+        ExposedVirtualActors {
+            registration: self,
+            reach: ExposureReach::Federated,
+        }
     }
 }
 
-impl<Actor, Key, Factory> RegistrationSlot for ExposedVirtualActors<Actor, Key, Factory>
+impl<Actor, Key, Factory, Id> Registration<HasIdentity<Id>>
+    for ExposedVirtualActors<Actor, Key, Factory>
 where
+    Id: MeshIdentity,
     Actor: KeyedRemoteActor<RouteKey = Key>,
     Key: Ord + Hash + Clone + Send + Sync + 'static,
     Factory: VirtualActorFactory<Actor, Key>,
     ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg = Actor::Call>,
-    StopOnShutdown<BehaviorOf<Actor>>: VirtualEntityBehavior<ProtocolOf<Actor>>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
+    VirtualActorsSpec<Actor, Key, Factory>:
+        StartEntry<HasIdentity<Id>, Started = VirtualActors<Actor, Key, Factory>>,
 {
-    type Key = VirtualActorsKey<Actor, Key>;
-    type Started = StartedVirtualActors<Actor, Key>;
-    type Start = Standalone;
+    type Started = VirtualActors<Actor, Key, Factory>;
+}
 
-    fn exposed_protocol() -> Option<&'static str> {
-        Some(<Actor as RemoteProtocol>::PROTOCOL)
+impl<Actor, Key, Factory, Id> StartEntry<HasIdentity<Id>>
+    for ExposedVirtualActors<Actor, Key, Factory>
+where
+    Id: MeshIdentity,
+    Actor: KeyedRemoteActor<RouteKey = Key>,
+    Key: Ord + Hash + Clone + Send + Sync + 'static,
+    Factory: VirtualActorFactory<Actor, Key>,
+    ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg = Actor::Call>,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
+    VirtualActorsSpec<Actor, Key, Factory>:
+        StartEntry<HasIdentity<Id>, Started = VirtualActors<Actor, Key, Factory>>,
+{
+    fn keys() -> Vec<EntryKey> {
+        vec![EntryKey::of::<VirtualActorsKey<Actor, Key>>()]
     }
 
-    fn exposed_schema_version() -> NonZeroU64 {
-        <Actor as RemoteProtocol>::SCHEMA_VERSION
+    fn check(&self) -> Result<(), StartupRefusal> {
+        self.registration.check()
     }
 
-    async fn expose<Id: MeshIdentity>(
-        started: &StartedVirtualActors<Actor, Key>,
-        mesh: &Arc<Mesh<Id>>,
-    ) -> Result<Option<Exposure>, MeshStartupError> {
-        let responder = KeyedDispatcher::<Actor, _> {
-            target: VirtualActors::from_started(started),
-            actor: PhantomData,
+    async fn start(
+        self,
+        custody: &mut Custody,
+        opened: &mut OpenedMesh<Id>,
+    ) -> Result<Self::Started, StartupRefusal> {
+        opened.claim_protocol(Actor::PROTOCOL, actor_name::<Actor>())?;
+        let family = self.registration.start(custody, opened).await?;
+        let exposed = ExposedProtocol {
+            name: Actor::PROTOCOL,
+            schema_version: Actor::SCHEMA_VERSION,
+            reach: self.reach,
         };
-        mesh.expose(<Actor as RemoteProtocol>::PROTOCOL, responder)
-            .await
-            .map(Some)
+        opened.expose_when_ready(exposed, family.clone())?;
+        Ok(family)
     }
 }

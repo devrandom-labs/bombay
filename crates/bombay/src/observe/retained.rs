@@ -1,12 +1,7 @@
 //! Key-indexed retained completion namespaces (`ObservationSpace` and `Subject`).
 
 use core::hash::{BuildHasherDefault, Hash, Hasher};
-#[cfg(loom)]
-use loom::sync::atomic::AtomicUsize;
 use std::collections::HashMap;
-#[cfg(not(loom))]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 
 use super::{Arc, Observation, RwLock, Slot, read_lock, write_lock};
 
@@ -57,7 +52,7 @@ impl Hasher for RetainedKeyHasher {
 type BuildRetainedKeyHasher = BuildHasherDefault<RetainedKeyHasher>;
 
 pub(super) struct SlotEntry<O> {
-    pub(super) generation: usize,
+    pub(super) generation: u64,
     pub(super) slot: Arc<Slot<O>>,
 }
 
@@ -135,7 +130,7 @@ impl<K: Eq + Hash, O> SmallMap<K, O> {
     }
 
     /// Remove the entry at `key` iff it is exactly `generation`.
-    pub(super) fn remove_if(&mut self, key: &K, generation: usize) -> bool {
+    pub(super) fn remove_if(&mut self, key: &K, generation: u64) -> bool {
         match self {
             Self::Inline(entries) => {
                 if let Some(index) = entries.iter().position(|slot| &slot.key == key)
@@ -164,6 +159,9 @@ impl<K: Eq + Hash, O> SmallMap<K, O> {
 /// The key table plus the recycled-slot pool, guarded by one mutex so the
 /// pool needs no lock of its own (a single `&mut` through the guard).
 pub(super) struct RetainedSubjects<K, O> {
+    // The last generation issued. It only grows, so an entry's generation
+    // names one registration for the lifetime of the space.
+    pub(super) last_generation: u64,
     pub(super) map: SmallMap<K, O>,
     // Recycled slots without live observers, with bounded pool retention.
     // A retiring subject's Arc can remain until its fields finish dropping;
@@ -172,11 +170,6 @@ pub(super) struct RetainedSubjects<K, O> {
 }
 
 pub(super) struct Inner<K, O> {
-    // Monotonic generation source. `fetch_add` is a read-modify-write, so
-    // every call observes a distinct value regardless of ordering; the value
-    // is only compared under the `entries` mutex, whose acquire/release
-    // orders the entry's publication. Relaxed is therefore sufficient.
-    pub(super) next_generation: AtomicUsize,
     pub(super) entries: RwLock<RetainedSubjects<K, O>>,
 }
 
@@ -209,10 +202,14 @@ impl<K, O> ObservationSpace<K, O> {
     /// Construct an empty observation namespace.
     #[must_use]
     pub fn new() -> Self {
+        Self::issued_through(0)
+    }
+
+    fn issued_through(last_generation: u64) -> Self {
         Self {
             inner: Arc::new(Inner {
-                next_generation: AtomicUsize::new(1),
                 entries: RwLock::new(RetainedSubjects {
+                    last_generation,
                     map: SmallMap::default(),
                     pool: Vec::new(),
                 }),
@@ -226,6 +223,17 @@ impl<K, O> ObservationSpace<K, O> {
 #[error("a subject already exists for key {0:?}")]
 pub struct SubjectExists<K>(pub K);
 
+/// Why [`ObservationSpace::subject`] registered nothing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SubjectError<K> {
+    /// A subject is still retained at this key.
+    #[error(transparent)]
+    Exists(#[from] SubjectExists<K>),
+    /// Every generation of this space has been issued. No key can register again.
+    #[error("the observation space has issued every generation")]
+    GenerationsExhausted,
+}
+
 /// No retained subject exists at this key.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("no subject retained for key {0:?}")]
@@ -238,15 +246,16 @@ where
     /// Register one new subject generation.
     ///
     /// # Errors
-    /// Returns [`SubjectExists`] while the current generation remains retained.
+    /// Returns [`SubjectError::Exists`] while the current generation remains
+    /// retained, and [`SubjectError::GenerationsExhausted`] once the space has
+    /// issued `u64::MAX` generations.
     ///
     /// # Panics
-    /// Panics if the process exhausts all generations.
     /// Propagates a retained outcome's or waiter's destructor panic during reuse.
-    pub fn subject(&self, key: K) -> Result<Subject<K, O>, SubjectExists<K>> {
+    pub fn subject(&self, key: K) -> Result<Subject<K, O>, SubjectError<K>> {
         let mut entries = write_lock(&self.inner.entries);
         if !entries.map.is_vacant(&key) {
-            return Err(SubjectExists(key));
+            return Err(SubjectExists(key).into());
         }
         let slot = if let Some(slot) = entries.pool.pop() {
             drop(entries);
@@ -255,14 +264,17 @@ where
             // A contender can register the key while user destructors run.
             if !entries.map.is_vacant(&key) {
                 drop(entries);
-                return Err(SubjectExists(key));
+                return Err(SubjectExists(key).into());
             }
             slot
         } else {
             Arc::new(Slot::new())
         };
-        let generation = self.inner.next_generation.fetch_add(1, Ordering::Relaxed);
-        assert_ne!(generation, usize::MAX, "observation generation exhausted");
+        let generation = entries
+            .last_generation
+            .checked_add(1)
+            .ok_or(SubjectError::GenerationsExhausted)?;
+        entries.last_generation = generation;
         entries.map.insert_vacant(
             key.clone(),
             SlotEntry {
@@ -300,7 +312,7 @@ where
 {
     pub(super) inner: Arc<Inner<K, O>>,
     pub(super) key: K,
-    pub(super) generation: usize,
+    pub(super) generation: u64,
     pub(super) slot: Arc<Slot<O>>,
 }
 
@@ -331,5 +343,27 @@ where
                 entries.pool.push(self.slot.clone());
             }
         }
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::{ObservationSpace, SubjectError};
+
+    #[test]
+    fn exhausted_generations_are_refused_and_never_reissued() {
+        let space = ObservationSpace::<u8, ()>::issued_through(u64::MAX - 1);
+        let last = space
+            .subject(1)
+            .expect("the final generation is still issued");
+        assert_eq!(last.generation, u64::MAX);
+
+        for _attempt in 0..2 {
+            let refused = space.subject(2).map(|subject| subject.generation);
+            assert_eq!(refused, Err(SubjectError::GenerationsExhausted));
+        }
+        drop(last);
+        let refused = space.subject(1).map(|subject| subject.generation);
+        assert_eq!(refused, Err(SubjectError::GenerationsExhausted));
     }
 }

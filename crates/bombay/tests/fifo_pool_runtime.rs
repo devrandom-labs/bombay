@@ -3,13 +3,15 @@ use application_support::{retired_clean, within};
 use bombay::composition::replies::ExactReplies;
 use bombay::{ActorNotificationReceipts, App, ExternalActor, ShutdownReport};
 use core::convert::Infallible;
+use std::time::Instant;
 
 use behavior_actors::Exit;
 use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue::{self, AdmissionRejection, FifoCommand, FifoOutcome, FifoPool};
 use behavior_actors::pool::{
-    BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery, SubmissionId,
+    Admission, BacklogCapacity, PoolFailureReaction, PoolRecovery, RetryOnInterruption,
+    SubmissionId,
 };
 use behavior_actors::worker::{OrderedRoles, StartupLimit, StartupPlan, WorkerSubmission};
 use bombay::behavior::{Actions, MessageProtocol, Never};
@@ -82,6 +84,7 @@ type Pool = FifoPool<
     SearchJob,
     SearchResult,
     ExactReplies,
+    RetryOnInterruption,
 >;
 
 type Outcomes = MessageProtocol<MailAddr, FifoOutcome<WorkerRole, SearchJob, SearchResult>>;
@@ -109,7 +112,8 @@ fn prepared_pool(
             startup: StartupLimit::new(1).expect("one activation is positive capacity"),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog,
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -152,7 +156,8 @@ async fn fifo_pool_admits_queued_job_before_activation_and_drains_worker() {
         release_received,
         BacklogCapacity::new(8),
     );
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app.launch(pool).await.expect("the pool launches");
     let pool = root.established_recipient();
     within(activation_received)
@@ -171,6 +176,7 @@ async fn fifo_pool_admits_queued_job_before_activation_and_drains_worker() {
                     needle: 'b',
                 },
                 caller.recipient(),
+                Admission::at(Instant::now()),
             ),
         )
         .await
@@ -208,7 +214,8 @@ async fn fifo_pool_returns_the_exact_payload_when_backlog_is_full() {
         release_received,
         BacklogCapacity::new(1),
     );
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app.launch(pool).await.expect("the pool launches");
     let pool = root.established_recipient();
     within(activation_received)
@@ -227,6 +234,7 @@ async fn fifo_pool_returns_the_exact_payload_when_backlog_is_full() {
                     needle: 'b',
                 },
                 caller.recipient(),
+                Admission::at(Instant::now()),
             ),
         )
         .await
@@ -248,6 +256,7 @@ async fn fifo_pool_returns_the_exact_payload_when_backlog_is_full() {
                 SubmissionId::new(8),
                 rejected_job.clone(),
                 caller.recipient(),
+                Admission::at(Instant::now()),
             ),
         )
         .await
@@ -290,14 +299,16 @@ async fn fifo_search_completes_and_drains_its_worker() {
             startup: StartupLimit::new(1).expect("one activation is positive capacity"),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(8),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
     )
     .build()
     .unwrap_or_else(|_| panic!("the declared search worker is prepared"));
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app.launch(pool).await.expect("the pool launches");
     let pool = root.established_recipient();
     let mut customer = app
@@ -313,6 +324,7 @@ async fn fifo_search_completes_and_drains_its_worker() {
                     needle: 'b',
                 },
                 customer.recipient(),
+                Admission::at(Instant::now()),
             ),
         )
         .await

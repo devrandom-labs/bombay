@@ -20,7 +20,7 @@ triomphe = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
-trybuild = "1"
+trybuild = "1.0.128"
 
 [target.'cfg(loom)'.dependencies]
-loom = { version = "0.7.2", features = ["futures"] }
+loom = { version = "0.7.3", features = ["futures"] }

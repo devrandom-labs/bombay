@@ -24,24 +24,24 @@ use bombay::ports::identity::{
     VerificationFailure, VerificationInput,
 };
 use bombay::ports::topic::{
-    InMemoryTopicCheckpoints, PublishTopicEffect, SubscribeTopicEffect, SubscriberOverflowNotice,
-    SubscriberOverflowPolicy, TopicCheckpoint, TopicCheckpointAdvance, TopicCheckpointError,
-    TopicCheckpointExpectation, TopicCheckpointKey, TopicCheckpointPort, TopicCheckpointScope,
-    TopicContract, TopicEffectDelivery, TopicEffectEvent, TopicName, TopicOperation,
-    TopicPublicationBinding, TopicPublishReceipt, TopicPublishRefusal, TopicPublishUncertainty,
-    TopicPublisherConfig, TopicPublisherId, TopicSequenceProvenance, TopicSubscribeRefusal,
-    TopicSubscribeUncertainty, TopicSubscriberConfig, TopicSubscriptionEnd, TopicSubscriptionId,
-    TopicSubscriptionReceipt, TopicUnsubscribeReceipt, TopicUnsubscribeUncertainty,
-    UnsubscribeTopicEffect,
+    PublishTopicEffect, SubscribeTopicEffect, SubscriberOverflowNotice, SubscriberOverflowPolicy,
+    TopicCheckpoint, TopicCheckpointAdvance, TopicCheckpointError, TopicCheckpointExpectation,
+    TopicCheckpointKey, TopicCheckpointPort, TopicCheckpointScope, TopicContract,
+    TopicEffectDelivery, TopicEffectEvent, TopicName, TopicOperation, TopicPublicationBinding,
+    TopicPublishReceipt, TopicPublishRefusal, TopicPublishUncertainty, TopicPublisherConfig,
+    TopicPublisherId, TopicSequenceProvenance, TopicSubscribeRefusal, TopicSubscribeUncertainty,
+    TopicSubscriberConfig, TopicSubscriptionEnd, TopicSubscriptionId, TopicSubscriptionReceipt,
+    TopicUnsubscribeReceipt, TopicUnsubscribeUncertainty, UnsubscribeTopicEffect,
 };
 use bombay::prelude::*;
 use bombay::remote::{
-    NetworkLayout, TopicCheckpointCommitError, TopicMatchError, TopicPublishError, TopicPublisher,
-    TopicRecv, TopicSubscribeError, TopicSubscriber, TopicSubscriberMatch, topic_wire,
+    InMemoryTopicCheckpoints, MeshTopics, NetworkLayout, TopicCheckpointCommitError,
+    TopicMatchError, TopicPublishError, TopicPublisher, TopicRecv, TopicSubscribeError,
+    TopicSubscriber, TopicSubscriberMatch, topic_wire,
 };
 use bombay::testing::{SimulatedMeshIdentity, SimulatedTopicAuthority};
 use bombay::{MailboxCapacity, RunningApp, TrySendError};
-use network_support::certificates::{Holder, endpoints};
+use network_support::network::endpoints;
 use network_support::network::{EndpointRole, configuration, network, reserve_localhost_addresses};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
@@ -146,21 +146,45 @@ async fn wait_for_unmatched<Payload, Id: MeshIdentity>(publisher: &TopicPublishe
     let () = outcome;
 }
 
-type TestApp =
-    RunningApp<(TopicOwner, ()), (), bombay::remote::ConfiguredIdentity<SimulatedMeshIdentity>>;
+/// A running node and what its topic handles are opened with.
+struct TopicNode {
+    app: RunningApp,
+    owner: ActorRef<TopicOwner>,
+    topics: MeshTopics<SimulatedMeshIdentity>,
+}
+
+async fn start_topic_node(
+    identity: SimulatedMeshIdentity,
+    mailbox_capacity: MailboxCapacity,
+) -> TopicNode {
+    let mut app = within(
+        App::begin()
+            .mailbox_capacity(mailbox_capacity)
+            .test_identity(identity)
+            .open(),
+    )
+    .await
+    .expect("the topic node opens");
+    let owner = within(app.actor(TopicOwner::default()))
+        .await
+        .expect("the topic owner starts");
+    let topics = app.topics();
+    let app = within(app.ready()).await.expect("the topic node is ready");
+    TopicNode { app, owner, topics }
+}
 
 struct MeshPair {
     address: String,
-    publisher_app: TestApp,
-    subscriber_app: TestApp,
+    publisher: TopicNode,
+    subscriber: TopicNode,
 }
 
 impl MeshPair {
     async fn shutdown(self) {
-        within(self.publisher_app.shutdown())
+        within(self.publisher.app.shutdown())
             .await
             .expect("publisher shutdown");
-        within(self.subscriber_app.shutdown())
+        within(self.subscriber.app.shutdown())
             .await
             .expect("subscriber shutdown");
     }
@@ -182,14 +206,7 @@ async fn start_mesh_pair(
     if let Some(auth) = sub_authority {
         sub_id = sub_id.with_topic_authority(auth);
     }
-    let subscriber_app = within(
-        App::new()
-            .test_identity(sub_id)
-            .actor(TopicOwner::default())
-            .start(),
-    )
-    .await
-    .expect("subscriber app starts");
+    let subscriber_node = start_topic_node(sub_id, MailboxCapacity::default()).await;
 
     let mut pub_id = SimulatedMeshIdentity::new(
         node(PUBLISHER_AID),
@@ -201,19 +218,12 @@ async fn start_mesh_pair(
     if let Some(auth) = pub_authority {
         pub_id = pub_id.with_topic_authority(auth);
     }
-    let publisher_app = within(
-        App::new()
-            .test_identity(pub_id)
-            .actor(TopicOwner::default())
-            .start(),
-    )
-    .await
-    .expect("publisher app starts");
+    let publisher_node = start_topic_node(pub_id, MailboxCapacity::default()).await;
 
     MeshPair {
         address: tls_addr,
-        publisher_app,
-        subscriber_app,
+        publisher: publisher_node,
+        subscriber: subscriber_node,
     }
 }
 
@@ -222,13 +232,11 @@ async fn ephemeral_and_replayable_contract_separation_and_live_delivery() {
     let pair = start_mesh_pair(None, None, DiscoveryEpoch::Volatile).await;
     let events_topic = topic("orders/created");
 
-    let publisher = within(
-        pair.publisher_app
-            .topic_publisher::<TopicOwner, OrderEvent, _>(
-                events_topic.clone(),
-                TopicPublisherConfig::ephemeral().with_actor_name(actor_name("order-pub")),
-            ),
-    )
+    let publisher = within(pair.publisher.topics.publisher::<TopicOwner, OrderEvent>(
+        &pair.publisher.owner,
+        events_topic.clone(),
+        TopicPublisherConfig::ephemeral().with_actor_name(actor_name("order-pub")),
+    ))
     .await
     .expect("ephemeral publisher opens");
 
@@ -238,37 +246,33 @@ async fn ephemeral_and_replayable_contract_separation_and_live_delivery() {
         .expect("wait completes");
     assert_eq!(initial_wait, TopicSubscriberMatch::TimedOut);
 
-    let mut subscriber = within(
-        pair.subscriber_app
-            .topic_subscriber::<TopicOwner, OrderEvent, _>(
-                events_topic.clone(),
-                TopicSubscriberConfig::standard().with_actor_name(actor_name("order-sub")),
-            ),
-    )
+    let mut subscriber = within(pair.subscriber.topics.subscriber::<TopicOwner, OrderEvent>(
+        &pair.subscriber.owner,
+        events_topic.clone(),
+        TopicSubscriberConfig::standard().with_actor_name(actor_name("order-sub")),
+    ))
     .await
     .expect("ephemeral subscriber opens");
     expect_matched(&publisher).await;
 
     // Cross-contract (ReplayableHistory) and wrong schema_version publications MUST NOT deliver.
-    let wrong_contract_pub = within(
-        pair.publisher_app
-            .topic_publisher::<TopicOwner, OrderEvent, _>(
-                events_topic.clone(),
-                TopicPublisherConfig::replayable().with_actor_name(actor_name("wrong-contract")),
-            ),
-    )
+    let wrong_contract_pub = within(pair.publisher.topics.publisher::<TopicOwner, OrderEvent>(
+        &pair.publisher.owner,
+        events_topic.clone(),
+        TopicPublisherConfig::replayable().with_actor_name(actor_name("wrong-contract")),
+    ))
     .await
     .expect("replayable publisher opens");
     drop(publish_order(&wrong_contract_pub, 999, "wrong-contract").await);
 
     let wrong_schema_pub = within(
-        pair.publisher_app
-            .topic_publisher::<TopicOwner, OrderEvent, _>(
-                events_topic,
-                TopicPublisherConfig::ephemeral()
-                    .with_schema_version(NonZeroU64::new(2).expect("non-zero"))
-                    .with_actor_name(actor_name("wrong-schema")),
-            ),
+        pair.publisher.topics.publisher::<TopicOwner, OrderEvent>(
+            &pair.publisher.owner,
+            events_topic,
+            TopicPublisherConfig::ephemeral()
+                .with_schema_version(NonZeroU64::new(2).expect("non-zero"))
+                .with_actor_name(actor_name("wrong-schema")),
+        ),
     )
     .await
     .expect("v2 publisher opens");
@@ -327,13 +331,11 @@ async fn permission_gating_pre_open_refusal_and_remote_denial() {
     )
     .await;
 
-    let publish_err = within(
-        pair.publisher_app
-            .topic_publisher::<TopicOwner, OrderEvent, _>(
-                gated_topic.clone(),
-                TopicPublisherConfig::ephemeral(),
-            ),
-    )
+    let publish_err = within(pair.publisher.topics.publisher::<TopicOwner, OrderEvent>(
+        &pair.publisher.owner,
+        gated_topic.clone(),
+        TopicPublisherConfig::ephemeral(),
+    ))
     .await
     .expect_err("revoked publisher must be refused");
     assert!(matches!(
@@ -341,13 +343,11 @@ async fn permission_gating_pre_open_refusal_and_remote_denial() {
         TopicPublishError::Revoked(AuthorizationRefusal::Hosting)
     ));
 
-    let subscribe_err = within(
-        pair.subscriber_app
-            .topic_subscriber::<TopicOwner, OrderEvent, _>(
-                gated_topic.clone(),
-                TopicSubscriberConfig::standard(),
-            ),
-    )
+    let subscribe_err = within(pair.subscriber.topics.subscriber::<TopicOwner, OrderEvent>(
+        &pair.subscriber.owner,
+        gated_topic.clone(),
+        TopicSubscriberConfig::standard(),
+    ))
     .await
     .expect_err("revoked subscriber must be refused");
     assert!(matches!(
@@ -357,22 +357,18 @@ async fn permission_gating_pre_open_refusal_and_remote_denial() {
 
     pub_auth.grant_local(&gated_topic, TopicOperation::Publish);
     sub_auth.grant_local(&gated_topic, TopicOperation::Subscribe);
-    let publisher = within(
-        pair.publisher_app
-            .topic_publisher::<TopicOwner, OrderEvent, _>(
-                gated_topic.clone(),
-                TopicPublisherConfig::ephemeral().with_actor_name(actor_name("pay-pub")),
-            ),
-    )
+    let publisher = within(pair.publisher.topics.publisher::<TopicOwner, OrderEvent>(
+        &pair.publisher.owner,
+        gated_topic.clone(),
+        TopicPublisherConfig::ephemeral().with_actor_name(actor_name("pay-pub")),
+    ))
     .await
     .expect("granted publisher opens");
-    let mut subscriber = within(
-        pair.subscriber_app
-            .topic_subscriber::<TopicOwner, OrderEvent, _>(
-                gated_topic.clone(),
-                TopicSubscriberConfig::standard().with_actor_name(actor_name("pay-sub")),
-            ),
-    )
+    let mut subscriber = within(pair.subscriber.topics.subscriber::<TopicOwner, OrderEvent>(
+        &pair.subscriber.owner,
+        gated_topic.clone(),
+        TopicSubscriberConfig::standard().with_actor_name(actor_name("pay-sub")),
+    ))
     .await
     .expect("granted subscriber opens");
     expect_matched(&publisher).await;
@@ -415,28 +411,28 @@ async fn live_revocation_tears_down_slow_consumer_and_idle_publisher() {
     .await;
 
     let publisher = within(
-        pair.publisher_app
-            .topic_publisher::<TopicOwner, OrderEvent, _>(
-                gated_topic.clone(),
-                TopicPublisherConfig::ephemeral()
-                    .with_actor_name(actor_name("pay-pub"))
-                    .with_authority_recheck_interval(Some(Duration::from_millis(25)))
-                    .expect("non-zero interval"),
-            ),
+        pair.publisher.topics.publisher::<TopicOwner, OrderEvent>(
+            &pair.publisher.owner,
+            gated_topic.clone(),
+            TopicPublisherConfig::ephemeral()
+                .with_actor_name(actor_name("pay-pub"))
+                .with_authority_recheck_interval(Some(Duration::from_millis(25)))
+                .expect("non-zero interval"),
+        ),
     )
     .await
     .expect("publisher opens");
     let mut subscriber = within(
-        pair.subscriber_app
-            .topic_subscriber::<TopicOwner, OrderEvent, _>(
-                gated_topic.clone(),
-                TopicSubscriberConfig::standard()
-                    .with_capacity(NonZeroUsize::new(2).expect("non-zero"))
-                    .with_overflow_policy(SubscriberOverflowPolicy::DropNewest)
-                    .with_actor_name(actor_name("pay-sub"))
-                    .with_authority_recheck_interval(Some(Duration::from_millis(25)))
-                    .expect("non-zero interval"),
-            ),
+        pair.subscriber.topics.subscriber::<TopicOwner, OrderEvent>(
+            &pair.subscriber.owner,
+            gated_topic.clone(),
+            TopicSubscriberConfig::standard()
+                .with_capacity(NonZeroUsize::new(2).expect("non-zero"))
+                .with_overflow_policy(SubscriberOverflowPolicy::DropNewest)
+                .with_actor_name(actor_name("pay-sub"))
+                .with_authority_recheck_interval(Some(Duration::from_millis(25)))
+                .expect("non-zero interval"),
+        ),
     )
     .await
     .expect("subscriber opens");
@@ -510,15 +506,19 @@ async fn actor_retirement_automatically_tears_down_publisher_and_subscriber() {
         configuration(&tls_addr, &EndpointRole::Receiver),
         SECRET,
     );
-    let subscriber_app = within(
-        App::new()
-            .test_identity(sub_id)
-            .actor(TopicOwner::default())
-            .actor(RetiringOwner::default())
-            .start(),
-    )
-    .await
-    .expect("subscriber app starts");
+    let mut subscriber_app = within(App::begin().test_identity(sub_id).open())
+        .await
+        .expect("subscriber app starts");
+    let subscriber_sibling = within(subscriber_app.actor(TopicOwner::default()))
+        .await
+        .expect("subscriber app starts");
+    let retiring_subscriber = within(subscriber_app.actor(RetiringOwner::default()))
+        .await
+        .expect("subscriber app starts");
+    let subscriber_topics = subscriber_app.topics();
+    let subscriber_app = within(subscriber_app.ready())
+        .await
+        .expect("subscriber app starts");
 
     let pub_id = SimulatedMeshIdentity::new(
         node(PUBLISHER_AID),
@@ -526,40 +526,41 @@ async fn actor_retirement_automatically_tears_down_publisher_and_subscriber() {
         configuration(&tls_addr, &EndpointRole::Caller),
         SECRET,
     );
-    let publisher_app = within(
-        App::new()
-            .test_identity(pub_id)
-            .actor(TopicOwner::default())
-            .actor(RetiringOwner::default())
-            .start(),
-    )
-    .await
-    .expect("publisher app starts");
+    let mut publisher_app = within(App::begin().test_identity(pub_id).open())
+        .await
+        .expect("publisher app starts");
+    let publisher_sibling = within(publisher_app.actor(TopicOwner::default()))
+        .await
+        .expect("publisher app starts");
+    let retiring_publisher = within(publisher_app.actor(RetiringOwner::default()))
+        .await
+        .expect("publisher app starts");
+    let publisher_topics = publisher_app.topics();
+    let publisher_app = within(publisher_app.ready())
+        .await
+        .expect("publisher app starts");
 
     let t = topic("lifecycle/retire");
-    let publisher = within(
-        publisher_app.topic_publisher::<RetiringOwner, OrderEvent, _>(
-            t.clone(),
-            TopicPublisherConfig::ephemeral().with_actor_name(actor_name("retire-pub")),
-        ),
-    )
+    let publisher = within(publisher_topics.publisher::<RetiringOwner, OrderEvent>(
+        &retiring_publisher,
+        t.clone(),
+        TopicPublisherConfig::ephemeral().with_actor_name(actor_name("retire-pub")),
+    ))
     .await
     .expect("publisher opens");
-    let mut subscriber = within(
-        subscriber_app.topic_subscriber::<RetiringOwner, OrderEvent, _>(
-            t,
-            TopicSubscriberConfig::standard().with_actor_name(actor_name("retire-sub")),
-        ),
-    )
+    let mut subscriber = within(subscriber_topics.subscriber::<RetiringOwner, OrderEvent>(
+        &retiring_subscriber,
+        t,
+        TopicSubscriberConfig::standard().with_actor_name(actor_name("retire-sub")),
+    ))
     .await
     .expect("subscriber opens");
     expect_matched(&publisher).await;
 
     // Retire RetiringOwner on the LIVE subscriber_app while Mesh and TopicOwner stay open.
-    let sub_retire_call =
-        within(subscriber_app.actor::<RetiringOwner, _>().retire_by_fault()).await;
+    let sub_retire_call = within(retiring_subscriber.retire_by_fault()).await;
     assert!(sub_retire_call.is_err());
-    let sub_ping = within(subscriber_app.actor::<TopicOwner, _>().ping())
+    let sub_ping = within(subscriber_sibling.ping())
         .await
         .expect("sibling actor stays live");
     assert_eq!(sub_ping, 0);
@@ -571,9 +572,9 @@ async fn actor_retirement_automatically_tears_down_publisher_and_subscriber() {
     wait_for_unmatched(&publisher).await;
 
     // Retire RetiringOwner on the LIVE publisher_app while Mesh and TopicOwner stay open.
-    let pub_retire_call = within(publisher_app.actor::<RetiringOwner, _>().retire_by_fault()).await;
+    let pub_retire_call = within(retiring_publisher.retire_by_fault()).await;
     assert!(pub_retire_call.is_err());
-    let pub_ping = within(publisher_app.actor::<TopicOwner, _>().ping())
+    let pub_ping = within(publisher_sibling.ping())
         .await
         .expect("sibling actor stays live");
     assert_eq!(pub_ping, 0);
@@ -657,36 +658,32 @@ async fn overflow_policies_drop_newest_drop_oldest_and_fail_subscription() {
         ("overflow/fail", SubscriberOverflowPolicy::FailSubscription),
     ] {
         let t = topic(name);
-        let publisher = within(
-            pair.publisher_app
-                .topic_publisher::<TopicOwner, OrderEvent, _>(
-                    t.clone(),
-                    TopicPublisherConfig::ephemeral().with_actor_name(actor_name("burst-pub")),
-                ),
-        )
+        let publisher = within(pair.publisher.topics.publisher::<TopicOwner, OrderEvent>(
+            &pair.publisher.owner,
+            t.clone(),
+            TopicPublisherConfig::ephemeral().with_actor_name(actor_name("burst-pub")),
+        ))
         .await
         .expect("publisher");
         let mut subscriber = within(
-            pair.subscriber_app
-                .topic_subscriber::<TopicOwner, OrderEvent, _>(
-                    t.clone(),
-                    TopicSubscriberConfig::standard()
-                        .with_capacity(cap)
-                        .with_overflow_policy(policy)
-                        .with_actor_name(actor_name("burst-sub")),
-                ),
+            pair.subscriber.topics.subscriber::<TopicOwner, OrderEvent>(
+                &pair.subscriber.owner,
+                t.clone(),
+                TopicSubscriberConfig::standard()
+                    .with_capacity(cap)
+                    .with_overflow_policy(policy)
+                    .with_actor_name(actor_name("burst-sub")),
+            ),
         )
         .await
         .expect("subscriber");
-        // Sentinel subscriber on the same subscriber session proves all 5 frames
-        // crossed Zenoh transport before draining `subscriber` (no fixed sleep).
-        let mut sentinel = within(
-            pair.subscriber_app
-                .topic_subscriber::<TopicOwner, OrderEvent, _>(
-                    t,
-                    TopicSubscriberConfig::standard().with_actor_name(actor_name("burst-sentinel")),
-                ),
-        )
+        // Declared after `subscriber`: Zenoh runs same-key callbacks on one session
+        // in declaration order, so a frame seen here was already offered to `subscriber`.
+        let mut sentinel = within(pair.subscriber.topics.subscriber::<TopicOwner, OrderEvent>(
+            &pair.subscriber.owner,
+            t,
+            TopicSubscriberConfig::standard().with_actor_name(actor_name("burst-sentinel")),
+        ))
         .await
         .expect("sentinel");
         expect_matched(&publisher).await;
@@ -698,8 +695,17 @@ async fn overflow_policies_drop_newest_drop_oldest_and_fail_subscription() {
             let observed = unwrap_delivery(within(sentinel.recv()).await);
             assert_eq!(observed.payload().id, expected_id);
         }
-        assert_overflow_outcome(policy, &mut subscriber).await;
         within(sentinel.close()).await.expect("close sentinel");
+        if policy == SubscriberOverflowPolicy::FailSubscription {
+            // `FailSubscription` screens frames asynchronously in `screen_samples`
+            // (so unverified forged packets cannot kill an honest subscription) and
+            // undeclares its Zenoh subscriber once the 3rd verified frame trips
+            // `Overflowed`. Closing `sentinel` first leaves `subscriber` as the sole
+            // local registration on the shared wire declaration, so `wait_for_unmatched`
+            // resolves strictly after `Overflowed` is latched.
+            wait_for_unmatched(&publisher).await;
+        }
+        assert_overflow_outcome(policy, &mut subscriber).await;
         within(publisher.close()).await.expect("close publisher");
         within(subscriber.close()).await.expect("close subscriber");
     }
@@ -722,57 +728,42 @@ async fn security_forgery_expiry_and_cross_topic_isolation() {
         node(THIRD_AID),
         deployment(),
         network(NetworkLayout::Peer {
-            connect: Some(endpoints(
-                &Holder::Caller,
-                vec![
-                    pair.address
-                        .strip_prefix("tls/")
-                        .expect("tls prefix")
-                        .to_owned(),
-                ],
-            )),
+            connect: Some(endpoints(vec![
+                pair.address
+                    .strip_prefix("tls/")
+                    .expect("tls prefix")
+                    .to_owned(),
+            ])),
             listen: None,
         }),
         SECRET ^ 0xFFFF,
     );
-    let rogue_app = within(
-        App::new()
-            .test_identity(rogue_id)
-            .actor(TopicOwner::default())
-            .start(),
-    )
-    .await
-    .expect("rogue app starts");
+    let rogue_node = start_topic_node(rogue_id, MailboxCapacity::default()).await;
 
     let t = topic("audit/events");
-    let mut subscriber = within(
-        pair.subscriber_app
-            .topic_subscriber::<TopicOwner, OrderEvent, _>(
-                t.clone(),
-                TopicSubscriberConfig::standard().with_actor_name(actor_name("audit-sub")),
-            ),
-    )
+    let mut subscriber = within(pair.subscriber.topics.subscriber::<TopicOwner, OrderEvent>(
+        &pair.subscriber.owner,
+        t.clone(),
+        TopicSubscriberConfig::standard().with_actor_name(actor_name("audit-sub")),
+    ))
     .await
     .expect("subscriber");
-    let honest_pub = within(
-        pair.publisher_app
-            .topic_publisher::<TopicOwner, OrderEvent, _>(
-                t.clone(),
-                TopicPublisherConfig::ephemeral().with_actor_name(actor_name("audit-pub")),
-            ),
-    )
+    let honest_pub = within(pair.publisher.topics.publisher::<TopicOwner, OrderEvent>(
+        &pair.publisher.owner,
+        t.clone(),
+        TopicPublisherConfig::ephemeral().with_actor_name(actor_name("audit-pub")),
+    ))
     .await
     .expect("honest publisher");
-    let other_topic_pub = within(
-        pair.publisher_app
-            .topic_publisher::<TopicOwner, OrderEvent, _>(
-                topic("audit/other"),
-                TopicPublisherConfig::ephemeral().with_actor_name(actor_name("other-pub")),
-            ),
-    )
+    let other_topic_pub = within(pair.publisher.topics.publisher::<TopicOwner, OrderEvent>(
+        &pair.publisher.owner,
+        topic("audit/other"),
+        TopicPublisherConfig::ephemeral().with_actor_name(actor_name("other-pub")),
+    ))
     .await
     .expect("other topic publisher");
-    let rogue_pub = within(rogue_app.topic_publisher::<TopicOwner, OrderEvent, _>(
+    let rogue_pub = within(rogue_node.topics.publisher::<TopicOwner, OrderEvent>(
+        &rogue_node.owner,
         t.clone(),
         TopicPublisherConfig::ephemeral().with_actor_name(actor_name("rogue-pub")),
     ))
@@ -810,7 +801,9 @@ async fn security_forgery_expiry_and_cross_topic_isolation() {
     within(other_topic_pub.close()).await.expect("close other");
     within(honest_pub.close()).await.expect("close honest");
     within(subscriber.close()).await.expect("close sub");
-    within(rogue_app.shutdown()).await.expect("rogue shutdown");
+    within(rogue_node.app.shutdown())
+        .await
+        .expect("rogue shutdown");
     pair.shutdown().await;
 }
 
@@ -915,23 +908,19 @@ async fn close_reopen_monotonic_sequence_and_epoch_fencing_rejects_stale_epoch()
     let pair = start_mesh_pair(Some(pub_auth.clone()), None, epoch_2).await;
     let t = topic("fencing/epochs");
 
-    let mut subscriber = within(
-        pair.subscriber_app
-            .topic_subscriber::<TopicOwner, OrderEvent, _>(
-                t.clone(),
-                TopicSubscriberConfig::standard().with_actor_name(actor_name("fence-sub")),
-            ),
-    )
+    let mut subscriber = within(pair.subscriber.topics.subscriber::<TopicOwner, OrderEvent>(
+        &pair.subscriber.owner,
+        t.clone(),
+        TopicSubscriberConfig::standard().with_actor_name(actor_name("fence-sub")),
+    ))
     .await
     .expect("subscriber");
 
-    let pub_a = within(
-        pair.publisher_app
-            .topic_publisher::<TopicOwner, OrderEvent, _>(
-                t.clone(),
-                TopicPublisherConfig::ephemeral().with_actor_name(actor_name("fence-pub")),
-            ),
-    )
+    let pub_a = within(pair.publisher.topics.publisher::<TopicOwner, OrderEvent>(
+        &pair.publisher.owner,
+        t.clone(),
+        TopicPublisherConfig::ephemeral().with_actor_name(actor_name("fence-pub")),
+    ))
     .await
     .expect("pub_a");
     expect_matched(&pub_a).await;
@@ -940,13 +929,11 @@ async fn close_reopen_monotonic_sequence_and_epoch_fencing_rejects_stale_epoch()
     within(pub_a.close()).await.expect("close pub_a");
 
     // Reopen publisher for the same (actor, topic): sequence MUST continue at 1.
-    let pub_b = within(
-        pair.publisher_app
-            .topic_publisher::<TopicOwner, OrderEvent, _>(
-                t,
-                TopicPublisherConfig::ephemeral().with_actor_name(actor_name("fence-pub")),
-            ),
-    )
+    let pub_b = within(pair.publisher.topics.publisher::<TopicOwner, OrderEvent>(
+        &pair.publisher.owner,
+        t,
+        TopicPublisherConfig::ephemeral().with_actor_name(actor_name("fence-pub")),
+    ))
     .await
     .expect("pub_b");
     expect_matched(&pub_b).await;
@@ -995,52 +982,46 @@ async fn close_reopen_monotonic_sequence_and_epoch_fencing_rejects_stale_epoch()
     pair.shutdown().await;
 }
 
-async fn start_second_runtime_publisher_app(address: &str) -> TestApp {
+async fn start_second_runtime_publisher(address: &str) -> TopicNode {
     let peer_addr = address.strip_prefix("tls/").expect("tls prefix").to_owned();
     let second_runtime_id = SimulatedMeshIdentity::new(
         node(PUBLISHER_AID),
         deployment(),
         network(NetworkLayout::Peer {
-            connect: Some(endpoints(&Holder::Caller, vec![peer_addr])),
+            connect: Some(endpoints(vec![peer_addr])),
             listen: None,
         }),
         SECRET,
     );
-    within(
-        App::new()
-            .test_identity(second_runtime_id)
-            .actor(TopicOwner::default())
-            .start(),
-    )
-    .await
-    .expect("second runtime app starts")
+    start_topic_node(second_runtime_id, MailboxCapacity::default()).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_stale_session_and_undecodable_payload_preserves_gap() {
     let pair = start_mesh_pair(None, None, DiscoveryEpoch::Volatile).await;
     let t = topic("fencing/volatile-and-gap");
-    let second_pub_app = start_second_runtime_publisher_app(&pair.address).await;
+    let second_pub_node = start_second_runtime_publisher(&pair.address).await;
 
-    let mut subscriber = within(
-        pair.subscriber_app
-            .topic_subscriber::<TopicOwner, OrderEvent, _>(
-                t.clone(),
-                TopicSubscriberConfig::standard().with_actor_name(actor_name("gap-sub")),
-            ),
-    )
+    let mut subscriber = within(pair.subscriber.topics.subscriber::<TopicOwner, OrderEvent>(
+        &pair.subscriber.owner,
+        t.clone(),
+        TopicSubscriberConfig::standard().with_actor_name(actor_name("gap-sub")),
+    ))
     .await
     .expect("subscriber");
     let pub_runtime_1 = within(
-        pair.publisher_app
-            .topic_publisher::<TopicOwner, serde_json::Value, _>(
+        pair.publisher
+            .topics
+            .publisher::<TopicOwner, serde_json::Value>(
+                &pair.publisher.owner,
                 t.clone(),
                 TopicPublisherConfig::ephemeral().with_actor_name(actor_name("gap-pub")),
             ),
     )
     .await
     .expect("pub_runtime_1");
-    let pub_runtime_2 = within(second_pub_app.topic_publisher::<TopicOwner, OrderEvent, _>(
+    let pub_runtime_2 = within(second_pub_node.topics.publisher::<TopicOwner, OrderEvent>(
+        &second_pub_node.owner,
         t,
         TopicPublisherConfig::ephemeral().with_actor_name(actor_name("gap-pub")),
     ))
@@ -1106,7 +1087,7 @@ async fn live_stale_session_and_undecodable_payload_preserves_gap() {
     within(pub_runtime_1.close()).await.expect("close r1");
     within(pub_runtime_2.close()).await.expect("close r2");
     within(subscriber.close()).await.expect("close sub");
-    within(second_pub_app.shutdown())
+    within(second_pub_node.app.shutdown())
         .await
         .expect("shutdown second pub");
     pair.shutdown().await;
@@ -1160,6 +1141,9 @@ fn map_infallible_err(
         TopicCheckpointError::CapacityExhausted => TopicCheckpointError::CapacityExhausted,
         TopicCheckpointError::Unavailable(never) | TopicCheckpointError::Uncertain(never) => {
             match *never {}
+        }
+        TopicCheckpointError::TimedOut { within } => {
+            TopicCheckpointError::TimedOut { within: *within }
         }
     }
 }
@@ -1333,8 +1317,10 @@ async fn verify_conflict_and_restart_resume(
     bump_checkpoint_to_seq_six(&store, reconciled, fenced_1).await;
 
     let mut restarted_sub = within(
-        pair.subscriber_app
-            .replayable_topic_subscriber::<TopicOwner, OrderEvent, _, _>(
+        pair.subscriber
+            .topics
+            .replayable_subscriber::<TopicOwner, OrderEvent, _>(
+                &pair.subscriber.owner,
                 t,
                 TopicSubscriberConfig::standard().with_actor_name(actor_name("dur-sub")),
                 store,
@@ -1356,18 +1342,18 @@ async fn replayable_checkpoint_resume_uncertain_recovery_conflict_and_fail_close
     let t = topic("durable/orders");
     let store = Arc::new(FaultInjectingCheckpoints::new());
 
-    let publisher = within(
-        pair.publisher_app
-            .topic_publisher::<TopicOwner, OrderEvent, _>(
-                t.clone(),
-                TopicPublisherConfig::replayable().with_actor_name(actor_name("dur-pub")),
-            ),
-    )
+    let publisher = within(pair.publisher.topics.publisher::<TopicOwner, OrderEvent>(
+        &pair.publisher.owner,
+        t.clone(),
+        TopicPublisherConfig::replayable().with_actor_name(actor_name("dur-pub")),
+    ))
     .await
     .expect("replayable pub");
     let mut sub = within(
-        pair.subscriber_app
-            .replayable_topic_subscriber::<TopicOwner, OrderEvent, _, _>(
+        pair.subscriber
+            .topics
+            .replayable_subscriber::<TopicOwner, OrderEvent, _>(
+                &pair.subscriber.owner,
                 t.clone(),
                 TopicSubscriberConfig::standard().with_actor_name(actor_name("dur-sub")),
                 Arc::clone(&store),
@@ -1376,8 +1362,10 @@ async fn replayable_checkpoint_resume_uncertain_recovery_conflict_and_fail_close
     .await
     .expect("replayable sub");
     let mut wrong_sub = within(
-        pair.subscriber_app
-            .replayable_topic_subscriber::<TopicOwner, OrderEvent, _, _>(
+        pair.subscriber
+            .topics
+            .replayable_subscriber::<TopicOwner, OrderEvent, _>(
+                &pair.subscriber.owner,
                 topic("durable/other"),
                 TopicSubscriberConfig::standard().with_actor_name(actor_name("dur-sub")),
                 Arc::clone(&store),
@@ -1461,18 +1449,18 @@ async fn subscriber_revocation_during_async_checkpoint_load_never_delivers() {
     let t = topic("durable/toctou-revoke");
     let store = Arc::new(FaultInjectingCheckpoints::new());
 
-    let publisher = within(
-        pair.publisher_app
-            .topic_publisher::<TopicOwner, OrderEvent, _>(
-                t.clone(),
-                TopicPublisherConfig::replayable().with_actor_name(actor_name("toctou-pub")),
-            ),
-    )
+    let publisher = within(pair.publisher.topics.publisher::<TopicOwner, OrderEvent>(
+        &pair.publisher.owner,
+        t.clone(),
+        TopicPublisherConfig::replayable().with_actor_name(actor_name("toctou-pub")),
+    ))
     .await
     .expect("pub");
     let mut subscriber = within(
-        pair.subscriber_app
-            .replayable_topic_subscriber::<TopicOwner, OrderEvent, _, _>(
+        pair.subscriber
+            .topics
+            .replayable_subscriber::<TopicOwner, OrderEvent, _>(
+                &pair.subscriber.owner,
                 t.clone(),
                 TopicSubscriberConfig::standard()
                     .with_actor_name(actor_name("toctou-sub"))
@@ -1726,18 +1714,20 @@ struct LaunchedTopicActor {
     recipient: EstablishedRecipient<TopicActorProtocol>,
 }
 
-async fn launch_ephemeral_topic_actor(app: &mut TestApp, name: &str) -> LaunchedTopicActor {
-    let reports = app.external::<TopicReportProtocol>().expect("reports");
-    let cmd = app.external::<TopicActorProtocol>().expect("cmd");
-    let sink = app.external::<TopicActorProtocol>().expect("sink");
-    let service = app
-        .topic_capability_service::<TopicOwner, TopicActorProtocol, _>(
+async fn launch_ephemeral_topic_actor(node: &mut TopicNode, name: &str) -> LaunchedTopicActor {
+    let reports = node.app.external::<TopicReportProtocol>().expect("reports");
+    let cmd = node.app.external::<TopicActorProtocol>().expect("cmd");
+    let sink = node.app.external::<TopicActorProtocol>().expect("sink");
+    let service = node
+        .topics
+        .capability_service::<TopicOwner, TopicActorProtocol>(
+            &node.owner,
             sink.recipient(),
             Some(actor_name(name)),
         )
         .expect("service");
     let launched = within(
-        app.launch(
+        node.app.launch(
             PureTopicActor {
                 reports: reports.recipient(),
             }
@@ -1756,22 +1746,24 @@ async fn launch_ephemeral_topic_actor(app: &mut TestApp, name: &str) -> Launched
 }
 
 async fn launch_replayable_topic_actor(
-    app: &mut TestApp,
+    node: &mut TopicNode,
     name: &str,
     checkpoints: Arc<InMemoryTopicCheckpoints>,
 ) -> LaunchedTopicActor {
-    let reports = app.external::<TopicReportProtocol>().expect("reports");
-    let cmd = app.external::<TopicActorProtocol>().expect("cmd");
-    let sink = app.external::<TopicActorProtocol>().expect("sink");
-    let service = app
-        .replayable_topic_capability_service::<TopicOwner, TopicActorProtocol, _, _>(
+    let reports = node.app.external::<TopicReportProtocol>().expect("reports");
+    let cmd = node.app.external::<TopicActorProtocol>().expect("cmd");
+    let sink = node.app.external::<TopicActorProtocol>().expect("sink");
+    let service = node
+        .topics
+        .replayable_capability_service::<TopicOwner, TopicActorProtocol, _>(
+            &node.owner,
             sink.recipient(),
             Some(actor_name(name)),
             checkpoints,
         )
         .expect("replayable service");
     let launched = within(
-        app.launch(
+        node.app.launch(
             PureTopicActor {
                 reports: reports.recipient(),
             }
@@ -1805,15 +1797,7 @@ async fn start_bounded_mailbox_pair(
     if let Some(auth) = sub_authority {
         sub_id = sub_id.with_topic_authority(auth);
     }
-    let subscriber_app = within(
-        App::new()
-            .mailbox_capacity(sub_mailbox_capacity)
-            .test_identity(sub_id)
-            .actor(TopicOwner::default())
-            .start(),
-    )
-    .await
-    .expect("subscriber app starts");
+    let subscriber_node = start_topic_node(sub_id, sub_mailbox_capacity).await;
 
     let mut pub_id = SimulatedMeshIdentity::new(
         node(PUBLISHER_AID),
@@ -1824,19 +1808,12 @@ async fn start_bounded_mailbox_pair(
     if let Some(auth) = pub_authority {
         pub_id = pub_id.with_topic_authority(auth);
     }
-    let publisher_app = within(
-        App::new()
-            .test_identity(pub_id)
-            .actor(TopicOwner::default())
-            .start(),
-    )
-    .await
-    .expect("publisher app starts");
+    let publisher_node = start_topic_node(pub_id, MailboxCapacity::default()).await;
 
     MeshPair {
         address: tls_addr,
-        publisher_app,
-        subscriber_app,
+        publisher: publisher_node,
+        subscriber: subscriber_node,
     }
 }
 
@@ -2018,8 +1995,8 @@ async fn pure_behavior_ephemeral_capability_service_and_full_mailbox_unsubscribe
     )
     .await;
     let t = topic("effects/orders");
-    let mut sub = launch_ephemeral_topic_actor(&mut pair.subscriber_app, "effect-sub").await;
-    let mut pub_actor = launch_ephemeral_topic_actor(&mut pair.publisher_app, "effect-pub").await;
+    let mut sub = launch_ephemeral_topic_actor(&mut pair.subscriber, "effect-sub").await;
+    let mut pub_actor = launch_ephemeral_topic_actor(&mut pair.publisher, "effect-pub").await;
 
     send_cmd(
         &sub.cmd,
@@ -2049,13 +2026,11 @@ async fn pure_behavior_ephemeral_capability_service_and_full_mailbox_unsubscribe
         TopicActorReport::SubscribeCompleted(r) => r.subscription_id,
         other => panic!("expected SubscribeCompleted, got {other:?}"),
     };
-    let match_probe = within(
-        pair.publisher_app
-            .topic_publisher::<TopicOwner, OrderEvent, _>(
-                t.clone(),
-                TopicPublisherConfig::ephemeral().with_actor_name(actor_name("match-probe")),
-            ),
-    )
+    let match_probe = within(pair.publisher.topics.publisher::<TopicOwner, OrderEvent>(
+        &pair.publisher.owner,
+        t.clone(),
+        TopicPublisherConfig::ephemeral().with_actor_name(actor_name("match-probe")),
+    ))
     .await
     .expect("match probe publisher opens");
     expect_matched(&match_probe).await;
@@ -2106,21 +2081,21 @@ async fn pure_behavior_replayable_capability_service_end_to_end() {
     // on a scratch topic? Even cleaner: seed the checkpoint using a first delivery
     // from `replay_pub`, close a bootstrap subscriber, then open `PureTopicActor`'s
     // replayable subscription seeded from that exact checkpoint!
-    let replay_pub = within(
-        pair.publisher_app
-            .topic_publisher::<TopicOwner, OrderEvent, _>(
-                replay_topic.clone(),
-                TopicPublisherConfig::replayable().with_actor_name(actor_name("replay-effect-pub")),
-            ),
-    )
+    let replay_pub = within(pair.publisher.topics.publisher::<TopicOwner, OrderEvent>(
+        &pair.publisher.owner,
+        replay_topic.clone(),
+        TopicPublisherConfig::replayable().with_actor_name(actor_name("replay-effect-pub")),
+    ))
     .await
     .expect("replay pub");
 
     // Pre-seed `checkpoints` with sequence 0 for `replay-effect-pub` (runtime discovered via
     // an initial delivery on a direct replayable subscriber), then restart via TopicCapabilityService.
     let mut seed_sub = within(
-        pair.subscriber_app
-            .replayable_topic_subscriber::<TopicOwner, OrderEvent, _, _>(
+        pair.subscriber
+            .topics
+            .replayable_subscriber::<TopicOwner, OrderEvent, _>(
+                &pair.subscriber.owner,
                 replay_topic.clone(),
                 TopicSubscriberConfig::standard().with_actor_name(actor_name("replay-effect-sub")),
                 Arc::clone(&checkpoints),
@@ -2140,7 +2115,7 @@ async fn pure_behavior_replayable_capability_service_end_to_end() {
 
     // Now launch PureTopicActor using the pre-seeded `checkpoints` store!
     let mut replay = launch_replayable_topic_actor(
-        &mut pair.subscriber_app,
+        &mut pair.subscriber,
         "replay-effect-sub",
         Arc::clone(&checkpoints),
     )
@@ -2286,59 +2261,64 @@ async fn commit_first(
 /// The service reads its checkpoints and the consumer commits them, so the store's effect
 /// shows in the provenance of the first delivery after a new subscription.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_startup_context_replayable_service_resumes_from_its_checkpoints() {
+async fn a_replayable_service_built_during_startup_resumes_from_its_checkpoints() {
     let [listen_addr] = reserve_localhost_addresses::<1>();
     let tls_addr = format!("tls/{listen_addr}");
     let checkpoints = Arc::new(InMemoryTopicCheckpoints::standard());
-    let subscriber = App::new().test_identity(topic_identity(
-        SUBSCRIBER_AID,
-        &tls_addr,
-        &EndpointRole::Receiver,
-    ));
+    let mut subscriber = within(
+        App::begin()
+            .test_identity(topic_identity(
+                SUBSCRIBER_AID,
+                &tls_addr,
+                &EndpointRole::Receiver,
+            ))
+            .open(),
+    )
+    .await
+    .expect("subscriber app starts");
     let mut reports = subscriber
         .external::<TopicReportProtocol>()
         .expect("reports");
     let cmd = subscriber.external::<TopicActorProtocol>().expect("cmd");
     let mut sink = subscriber.external::<TopicActorProtocol>().expect("sink");
-    let (reports_to, events_to) = (reports.recipient(), sink.recipient());
-    let service_checkpoints = Arc::clone(&checkpoints);
-    let subscriber = within(
-        subscriber
-            .actor(TopicOwner::default())
-            .actor_with(move |ctx| {
-                let service = ctx
-                    .replayable_topic_capability_service::<TopicOwner, TopicActorProtocol, _, _>(
-                        events_to,
-                        Some(actor_name("startup-sub")),
-                        service_checkpoints,
-                    )
-                    .expect("a valid actor name");
-                PureTopicActor {
-                    reports: reports_to,
-                }
-                .stop_on_shutdown()
-                .with_interpreter(move || service.clone())
-            })
-            .start(),
+    let owner = within(subscriber.actor(TopicOwner::default()))
+        .await
+        .expect("subscriber app starts");
+    let service = subscriber
+        .topics()
+        .replayable_capability_service::<TopicOwner, TopicActorProtocol, _>(
+            &owner,
+            sink.recipient(),
+            Some(actor_name("startup-sub")),
+            Arc::clone(&checkpoints),
+        )
+        .expect("a valid actor name");
+    let effect_actor = within(
+        subscriber.actor(
+            PureTopicActor {
+                reports: reports.recipient(),
+            }
+            .stop_on_shutdown()
+            .with_interpreter(move || service.clone()),
+        ),
     )
     .await
     .expect("subscriber app starts");
-    let target = ActorRef::endpoint(&subscriber.actor::<StopOnShutdown<PureTopicActor>, _>())
+    let subscriber = within(subscriber.ready())
+        .await
+        .expect("subscriber app starts");
+    let target = calls::endpoint(&effect_actor)
         .expect("a single actor has an endpoint")
         .into_recipient();
-    let publisher_app = within(
-        App::new()
-            .test_identity(
-                topic_identity(PUBLISHER_AID, &tls_addr, &EndpointRole::Caller)
-                    .with_discovery_epoch(DiscoveryEpoch::Fenced(NonZeroU64::MIN)),
-            )
-            .actor(TopicOwner::default())
-            .start(),
+    let publisher_node = start_topic_node(
+        topic_identity(PUBLISHER_AID, &tls_addr, &EndpointRole::Caller)
+            .with_discovery_epoch(DiscoveryEpoch::Fenced(NonZeroU64::MIN)),
+        MailboxCapacity::default(),
     )
-    .await
-    .expect("publisher app starts");
+    .await;
     let orders = topic("effects/startup");
-    let publisher = within(publisher_app.topic_publisher::<TopicOwner, OrderEvent, _>(
+    let publisher = within(publisher_node.topics.publisher::<TopicOwner, OrderEvent>(
+        &publisher_node.owner,
         orders.clone(),
         TopicPublisherConfig::replayable().with_actor_name(actor_name("startup-pub")),
     ))
@@ -2381,7 +2361,7 @@ async fn a_startup_context_replayable_service_resumes_from_its_checkpoints() {
     assert_eq!(second.provenance, TopicSequenceProvenance::InOrder);
 
     within(publisher.close()).await.expect("publisher closes");
-    within(publisher_app.shutdown())
+    within(publisher_node.app.shutdown())
         .await
         .expect("publisher app retires");
     within(subscriber.shutdown())

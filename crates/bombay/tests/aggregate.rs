@@ -3,6 +3,9 @@
 #![cfg(feature = "durable")]
 
 mod application_support;
+#[macro_use]
+#[path = "durable_whitebox/delegated_backend.rs"]
+mod delegated_backend;
 
 use core::convert::Infallible;
 use core::num::{NonZeroU64, NonZeroUsize};
@@ -10,19 +13,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use application_support::within;
 use bombay::durable::{
-    Accepted, ConfiguredStore, EntityError, Handled, Hosted, InterruptedBy, Namespace, Recorded,
-    StoreConfig, Uncertainty,
+    Accepted, EntityError, Handled, Hosted, InterruptedBy, Namespace, Recorded, StoreConfig,
+    Uncertainty,
 };
 use bombay::entity::EntityCapacity;
 use bombay::ports::identity::{DeploymentId, PrincipalAid, ProtocolName, TenantId};
 use bombay::prelude::*;
-use bombay::{HostedAggregate, StartupError};
 use bombay_durable_drivers::memory::{InMemoryAllPos, InMemoryStore, InMemoryStoreError};
+use delegated_backend::OverMemory;
 use futures_util::StreamExt;
 use mnesis::{AggregateState, DomainEvent, Events, Handle, Version};
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandWrite,
-    GuardedCommit, GuardedWrite, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
+    GuardedCommit, GuardedWrite, InboxError, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
     PolicyValue,
 };
 use mnesis_store::{AppendError, PendingBatch, RawEventStore, Store, StreamKey};
@@ -133,6 +136,14 @@ struct FaultyStore {
     gate: Arc<Gate>,
 }
 
+impl OverMemory for FaultyStore {
+    fn memory(&self) -> &InMemoryStore {
+        self.inner.raw()
+    }
+}
+
+delegate_durable_backend!(FaultyStore);
+
 impl RawEventStore for FaultyStore {
     type Error = InMemoryStoreError;
     type Stream = <InMemoryStore as RawEventStore>::Stream;
@@ -169,7 +180,7 @@ impl CommandInbox for FaultyStore {
         &self,
         stream: &StreamKey,
         expected: Option<NonZeroU64>,
-    ) -> Result<AuthorityChange, InMemoryStoreError> {
+    ) -> Result<AuthorityChange, InboxError<InMemoryStoreError>> {
         self.inner.raw().transfer_authority(stream, expected).await
     }
 
@@ -177,7 +188,7 @@ impl CommandInbox for FaultyStore {
         &self,
         stream: &StreamKey,
         key: CommandKey,
-    ) -> Result<CommandLookup<InMemoryAllPos>, InMemoryStoreError> {
+    ) -> Result<CommandLookup<InMemoryAllPos>, InboxError<InMemoryStoreError>> {
         self.inner.raw().lookup_command(stream, key).await
     }
 
@@ -195,7 +206,7 @@ impl PolicyInbox for FaultyStore {
         &self,
         stream: &StreamKey,
         key: Option<CommandKey>,
-    ) -> Result<PolicyRead<InMemoryAllPos>, InMemoryStoreError> {
+    ) -> Result<PolicyRead<InMemoryAllPos>, InboxError<InMemoryStoreError>> {
         self.inner.raw().read_policy(stream, key).await
     }
 
@@ -204,7 +215,7 @@ impl PolicyInbox for FaultyStore {
         stream: &StreamKey,
         expected: Option<PolicyRevision>,
         value: PolicyValue,
-    ) -> Result<PolicyChange, InMemoryStoreError> {
+    ) -> Result<PolicyChange, InboxError<InMemoryStoreError>> {
         self.inner
             .raw()
             .compare_policy(stream, expected, value)
@@ -261,7 +272,8 @@ impl FaultyStore {
 
 /// A running wallet application and the test's view of its store.
 struct Bank {
-    app: RunningApp<(HostedAggregate<Wallet, FaultyStore>, ()), ConfiguredStore<FaultyStore>>,
+    app: RunningApp,
+    wallets: Entities<Wallet>,
     store: Store<InMemoryStore>,
     fault: Arc<Mutex<Option<Fault>>>,
     gate: Arc<Gate>,
@@ -280,11 +292,18 @@ impl Bank {
             fault: Arc::clone(&fault),
             gate: Arc::clone(&gate),
         };
-        let app = within(App::new().store(faulty).actor(Wallet).start())
+        let mut app = within(App::begin().store(faulty).open())
+            .await
+            .expect("the wallet application starts");
+        let wallets = within(app.entity(Wallet))
+            .await
+            .expect("the wallet application starts");
+        let app = within(app.ready())
             .await
             .expect("the wallet application starts");
         Self {
             app,
+            wallets,
             store,
             fault,
             gate,
@@ -292,7 +311,7 @@ impl Bank {
     }
 
     fn wallet(&self, id: &str) -> EntityRef<Wallet> {
-        self.app.entity::<Wallet, _>(id)
+        self.wallets.get(id)
     }
 
     /// The version of every event the store holds for `id`, in order.
@@ -527,29 +546,31 @@ fn shared_namespace(family: &str) -> Namespace {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_aggregates_sharing_an_id_isolate_by_family_and_respect_custom_capacity() {
-    // Un-isolated multi-aggregate registrations are refused before startup on both
+    // Un-isolated multi-aggregate registrations are refused on both
     // dedicated and shared-namespace stores.
-    let dedicated_collision = within(
-        App::new()
-            .store(InMemoryStore::new())
-            .actor(Wallet)
-            .actor(Points)
-            .start(),
-    )
-    .await;
+    let mut app = within(App::begin().store(InMemoryStore::new()).open())
+        .await
+        .expect("the store opens");
+    within(app.entity(Wallet))
+        .await
+        .expect("the first aggregate starts");
+    let dedicated_collision = within(app.entity(Points)).await;
     assert!(matches!(
         dedicated_collision,
         Err(StartupError::SharedStreamSpace { .. })
     ));
 
-    let namespaced_collision = within(
-        App::new()
+    let mut app = within(
+        App::begin()
             .store(StoreConfig::<InMemoryStore>::default().namespace(shared_namespace("shared")))
-            .actor(Wallet)
-            .actor(Points)
-            .start(),
+            .open(),
     )
-    .await;
+    .await
+    .expect("the store opens");
+    within(app.entity(Wallet))
+        .await
+        .expect("the first aggregate starts");
+    let namespaced_collision = within(app.entity(Points)).await;
     assert!(matches!(
         namespaced_collision,
         Err(StartupError::SharedStreamSpace { .. })
@@ -566,18 +587,21 @@ async fn two_aggregates_sharing_an_id_isolate_by_family_and_respect_custom_capac
     let config = StoreConfig::<InMemoryStore>::default()
         .namespace(shared_namespace("default"))
         .capacity(capacity);
-    let app = within(
-        App::new()
-            .store(config)
-            .actor(Wallet.family(protocol("wallet")))
-            .actor(Points.family(protocol("points")))
-            .start(),
-    )
-    .await
-    .expect("isolated multi-aggregate application starts");
+    let mut app = within(App::begin().store(config).open())
+        .await
+        .expect("isolated multi-aggregate application starts");
+    let wallets = within(app.entity(Wallet.family(protocol("wallet"))))
+        .await
+        .expect("isolated multi-aggregate application starts");
+    let points = within(app.entity(Points.family(protocol("points"))))
+        .await
+        .expect("isolated multi-aggregate application starts");
+    let app = within(app.ready())
+        .await
+        .expect("isolated multi-aggregate application starts");
 
-    let alice_wallet = app.entity::<Wallet, _>("alice");
-    let alice_points = app.entity::<Points, _>("alice");
+    let alice_wallet = wallets.get("alice");
+    let alice_points = points.get("alice");
     assert_eq!(
         within(alice_wallet.handle(Deposit(50)))
             .await
@@ -601,7 +625,7 @@ async fn two_aggregates_sharing_an_id_isolate_by_family_and_respect_custom_capac
 
     for index in 0..40_u64 {
         let holder = format!("resident-{index}");
-        let entity = app.entity::<Points, _>(holder);
+        let entity = points.get(holder);
         assert_eq!(
             within(entity.handle(Award(1)))
                 .await

@@ -62,7 +62,8 @@ impl Document {
 /// Launch a document that opens `paths` on the supplied unit interpreter and
 /// stops; return the failures its joined retirement found.
 async fn opened_by_the_unit_interpreter(paths: Vec<PathBuf>) -> ActorFailureAssessment {
-    let mut app = App::new().start().await.expect("the application starts");
+    let app = App::begin().open().await.expect("the application starts");
+    let mut app = app.ready().await.expect("the application starts");
     let document = Document {
         files: paths
             .into_iter()

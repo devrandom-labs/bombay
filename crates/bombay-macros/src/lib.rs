@@ -1,11 +1,17 @@
 //! The `#[bombay::actor]` projection from an ordinary `impl` to a Bombay actor,
 //! and the `#[bombay::main]` and `#[bombay::test]` entrypoints.
 
+#![cfg_attr(not(test), deny(clippy::unreachable))]
+
+mod attributes;
+mod batch;
 mod client;
 mod entrypoint;
+mod flow;
 mod generics;
 mod method;
 mod remote;
+mod stash;
 
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
@@ -17,11 +23,15 @@ use syn::{
     braced, parse_macro_input, parse_quote,
 };
 
-use client::client;
+use attributes::{CallPriority, extract_method_meta, reject_bombay_attrs};
+use batch::{batch_dispatch, reject_second_batch};
+use client::{ClientNames, client};
 use entrypoint::{Entrypoint, EntrypointRuntime, expand_entrypoint};
+use flow::flow_calls;
 use generics::ActorGenerics;
-use method::{call_method, call_type, extract_method_meta, reject_bombay_attrs};
+use method::{call_method, call_type};
 use remote::{RemoteWireMode, remote_actor};
+use stash::{BehaviorStack, Stash, behavior_stack, extract_stash, validate_stash};
 
 fn crate_path(found: FoundCrate) -> TokenStream2 {
     match found {
@@ -221,6 +231,55 @@ fn typed_argument(argument: &FnArg, message: &str) -> Result<Type> {
 /// synchronous `&self` method is `ReadOnly` unless marked
 /// `#[bombay(mutating)]`.
 ///
+/// # Holding the turn
+///
+/// An `async fn(&self, ...)` method holds the actor until it returns, exactly
+/// as `ReplyHandle::respond_async` and `Answer::then` do: the actor serves no
+/// other call meanwhile, not even a high-priority one, and a pooled actor's
+/// worker stays busy. For work the actor should not wait for, write a
+/// synchronous method that returns `ActorAnswer::pipe(future, on_outcome)`:
+/// the turn ends at once and the outcome comes back as a later message.
+///
+/// # Method attributes
+///
+/// - `#[bombay(priority = "high")]` sends the method's calls through the
+///   mailbox's high lane. Calls of one sender keep their order within one
+///   priority; a high call may overtake an earlier normal one.
+/// - `#[bombay(batch)]` marks the one method that takes
+///   `Batch<Partition, BatchedCall<Request, Output>>`. Its client method takes
+///   one `Request` and returns that request's own `Output`. Unless `Partition`
+///   is `()`, write `batch = Self::partition` to name the
+///   `fn(&Request) -> Partition` that selects it. An `async fn(&self, batch)`
+///   keeps its worker, and its partition's next batch, waiting until it returns.
+/// - `#[bombay(unstash_all)]` marks a synchronous `&mut self` method that makes
+///   the actor ready: its call runs first, then every held call in arrival
+///   order. A call the actor is still not ready for stays held.
+/// - `#[bombay(bypass_stash)]` marks a method that runs at once even while the
+///   stash holds calls, and leaves them held.
+///
+/// # Naming the flow of a call
+///
+/// `#[bombay(flow_key)]` on one parameter names the flow a call belongs to: a
+/// tenant, a session, a user. `#[bombay(flow_key = Self::tenant)]` on a method
+/// reads it with `fn tenant(request: &Request) -> Tenant`, an associated
+/// function of the same `impl`, from the method's one argument. The actor then
+/// implements `bombay::FlowCalls`, which `.fair()` and `.rate_limited(policy)`
+/// use. All keys of one actor have one type, written the same way. When some
+/// methods have no key, the flow is an `Option` and those calls share `None`.
+///
+/// A `remote` actor that marks no other key names the flow of each method
+/// with a `CallContext` after its verified caller, a `PrincipalAid`.
+///
+/// # Holding calls until the actor is ready
+///
+/// `#[bombay(stash_unless = Self::is_open)]` below `#[bombay::actor]` holds
+/// every call that arrives while `fn is_open(&self) -> bool` is false, until an
+/// `unstash_all` method ran. `stash_limit = N` bounds the held calls; it
+/// defaults to 1,024, the default mailbox capacity, and a call beyond it fails with
+/// `LocalCallError::StashFull`.
+///
+/// # Generics
+///
 /// The `impl` may declare type and const parameters, never lifetimes. A
 /// `remote` actor keeps its wire arguments, route keys and outputs concrete
 /// and implements its protocol for every type argument, so a caller-only node
@@ -283,8 +342,14 @@ fn expand_actor(arguments: ActorArgs, mut implementation: ItemImpl) -> Result<To
         .items
         .iter()
         .any(|item| matches!(item, ImplItem::Fn(method) if method.sig.ident == "receive"));
+    let stash = extract_stash(&mut implementation)?;
     if !defines_receive && arguments.is_empty() {
-        return expand_method_calls(&mut implementation, arguments.remote.as_ref(), &bombay);
+        return expand_method_calls(
+            &mut implementation,
+            arguments.remote.as_ref(),
+            stash.as_ref(),
+            &bombay,
+        );
     }
     if let Some(remote) = &arguments.remote {
         return Err(Error::new_spanned(
@@ -292,9 +357,15 @@ fn expand_actor(arguments: ActorArgs, mut implementation: ItemImpl) -> Result<To
             "`remote` applies to a method actor; remove `receive` and the other actor arguments",
         ));
     }
+    if stash.is_some() {
+        return Err(Error::new_spanned(
+            &implementation.self_ty,
+            "`stash_unless` holds the calls of a method actor; compose a raw behavior with `ActorExt::with_stash`",
+        ));
+    }
     reject_bombay_attrs(
         &implementation.items,
-        "`#[bombay(...)]` attributes apply only to `&self` or `&mut self` methods of a `#[bombay::actor(remote)]` impl",
+        "`#[bombay(...)]` attributes apply only to `&self` or `&mut self` methods of a method actor",
     )?;
     let (addr, message) = actor_signature(&arguments, &mut implementation, &bombay)?;
     allow_structural_init_lints(&mut implementation);
@@ -334,46 +405,40 @@ fn actor_signature(
     implementation: &mut ItemImpl,
     bombay: &TokenStream2,
 ) -> Result<(Type, Type)> {
-    let receive_index = implementation
-        .items
-        .iter()
-        .position(|item| matches!(item, ImplItem::Fn(method) if method.sig.ident == "receive"));
+    let receive = implementation.items.iter_mut().find_map(|item| match item {
+        ImplItem::Fn(method) if method.sig.ident == "receive" => Some(method),
+        _ => None,
+    });
 
-    if let Some(index) = receive_index {
+    if let Some(receive) = receive {
         if arguments.message.is_some() {
             return Err(Error::new_spanned(
-                &implementation.items[index],
+                receive,
                 "`message` is inferred from `receive`; remove the actor argument",
             ));
         }
-        let ImplItem::Fn(receive) = &mut implementation.items[index] else {
-            unreachable!("the receive item was selected as a function");
+        let mut inputs = receive.sig.inputs.iter().skip(1);
+        let (sender, message) = match (inputs.next(), inputs.next(), inputs.next()) {
+            (Some(message), None, _) => (None, message),
+            (Some(sender), Some(message), None) => (Some(sender), message),
+            (None, ..) | (Some(_), Some(_), Some(_)) => {
+                return Err(Error::new_spanned(
+                    &receive.sig,
+                    "receive must accept &mut self and message, with an optional sender",
+                ));
+            }
         };
-        let input_count = receive.sig.inputs.len();
-        if input_count != 2 && input_count != 3 {
-            return Err(Error::new_spanned(
-                &receive.sig,
-                "receive must accept &mut self and message, with an optional sender",
-            ));
-        }
-        let message = match receive.sig.inputs.last() {
-            Some(argument) => typed_argument(argument, "message requires an explicit type")?,
-            None => unreachable!("the receive arity was validated"),
-        };
-        let addr = if input_count == 2 {
+        let message = typed_argument(message, "message requires an explicit type")?;
+        let sender = sender
+            .map(|sender| typed_argument(sender, "sender requires an explicit address type"))
+            .transpose()?;
+        let addr = sender.unwrap_or_else(|| {
             receive
                 .sig
                 .inputs
                 .insert(1, parse_quote!(_: #bombay::MailAddr));
             parse_quote!(#bombay::MailAddr)
-        } else {
-            match receive.sig.inputs.iter().nth(1) {
-                Some(argument) => {
-                    typed_argument(argument, "sender requires an explicit address type")?
-                }
-                None => unreachable!("the receive arity was validated"),
-            }
-        };
+        });
         receive.attrs.push(parse_quote! {
             #[allow(
                 clippy::needless_pass_by_value,
@@ -413,6 +478,7 @@ fn actor_signature(
 fn expand_method_calls(
     implementation: &mut ItemImpl,
     remote: Option<&RemoteArg>,
+    stash: Option<&Stash>,
     bombay: &TokenStream2,
 ) -> Result<TokenStream2> {
     let mut generics = ActorGenerics::new(&implementation.generics)?;
@@ -436,14 +502,37 @@ fn expand_method_calls(
             "#[actor] requires a `&self` or `&mut self` method, a `receive` fold, or an explicit uninhabited `message`",
         ));
     }
+    reject_second_batch(&calls)?;
+    validate_stash(stash, &calls)?;
     generics.bind(actor, &calls);
     let (impl_generics, ty_generics, where_clause) = generics.generics.split_for_impl();
     let reply = Ident::new("__bombay_reply_token", Span::mixed_site());
     let call_type = call_type(&calls, actor, bombay, &reply, &generics);
-    let client = client(&calls, actor, bombay, &reply, &generics);
+    let flows = flow_calls(&calls, &implementation.items, actor, bombay, &generics)?;
+    let names = ClientNames::new(implementation);
+    let client = client(&calls, actor, bombay, &names, &generics);
+    let local_client = names.local();
     let remote = remote
-        .map(|remote| remote_actor(&calls, actor, remote, bombay, &generics))
+        .map(|remote| remote_actor(&calls, implementation, remote, bombay, &names, &generics))
         .transpose()?;
+    // A trait default says the same for an actor without a high-priority method.
+    let lanes = calls
+        .iter()
+        .any(|call| call.priority == CallPriority::High)
+        .then(|| {
+            quote! {
+                const MAILBOX_LANES: #bombay::CallLanes =
+                    <Self as #bombay::MethodCalls>::LANES;
+
+                fn message_priority(
+                    message: &#bombay::MessageOf<Self>,
+                ) -> #bombay::UserPriority {
+                    <Self as #bombay::MethodCalls>::priority(message)
+                }
+            }
+        });
+    let dispatch = batch_dispatch(&calls, bombay);
+    let BehaviorStack { ty, value } = behavior_stack(stash, &calls, actor, bombay, &generics);
 
     Ok(quote! {
         #[allow(
@@ -457,13 +546,16 @@ fn expand_method_calls(
             #call_type
             #client
             #remote
+            #flows
 
             impl #impl_generics #bombay::RegisteredActor for #actor #where_clause {
-                type Behavior = #bombay::prelude::StopOnShutdown<#bombay::MethodActor<#actor>>;
-                type Client = __BombayClient #ty_generics;
+                type Behavior = #ty;
+                type Client = #local_client #ty_generics;
+                #lanes
+                #dispatch
 
                 fn into_behavior(self) -> Self::Behavior {
-                    #bombay::prelude::StopOnShutdown::new(#bombay::MethodActor::new(self))
+                    #value
                 }
 
                 fn settle_unread(
@@ -486,8 +578,8 @@ mod tests {
 
     use super::method::without_self;
     use super::{
-        ActorGenerics, FoundCrate, Ident, ItemImpl, RemoteArg, RemoteWireMode, Span, Type,
-        crate_path, expand_method_calls, parse_quote,
+        ActorGenerics, FoundCrate, Ident, ItemImpl, RemoteArg, RemoteWireMode, Result, Span,
+        TokenStream2, Type, crate_path, expand_method_calls, extract_stash, parse_quote,
     };
 
     fn json_remote() -> RemoteArg {
@@ -498,16 +590,20 @@ mod tests {
         }
     }
 
-    fn rejection(mut implementation: ItemImpl, remote: Option<&RemoteArg>) -> String {
+    fn expand(mut implementation: ItemImpl, remote: Option<&RemoteArg>) -> Result<TokenStream2> {
         let bombay = crate_path(FoundCrate::Name("bombay_rs".to_owned()));
-        expand_method_calls(&mut implementation, remote, &bombay)
+        let stash = extract_stash(&mut implementation)?;
+        expand_method_calls(&mut implementation, remote, stash.as_ref(), &bombay)
+    }
+
+    fn rejection(implementation: ItemImpl, remote: Option<&RemoteArg>) -> String {
+        expand(implementation, remote)
             .expect_err("the method actor must be rejected")
             .to_string()
     }
 
-    fn expansion(mut implementation: ItemImpl, remote: Option<&RemoteArg>) -> String {
-        let bombay = crate_path(FoundCrate::Name("bombay_rs".to_owned()));
-        expand_method_calls(&mut implementation, remote, &bombay)
+    fn expansion(implementation: ItemImpl, remote: Option<&RemoteArg>) -> String {
+        expand(implementation, remote)
             .expect("the method actor expands")
             .to_string()
     }
@@ -562,9 +658,9 @@ mod tests {
                 .contains("Lookup < S > : :: core :: clone :: Clone + :: core :: marker :: Sync")
         );
         let try_tell = expanded
-            .split("impl < S : Store > __BombayTryTellClient < S >")
+            .split("impl < S : Store > LookupTryTellClient < S >")
             .nth(1)
-            .expect("__BombayTryTellClient methods emitted");
+            .expect("LookupTryTellClient methods emitted");
         assert!(
             !try_tell
                 .split("TryTellCalls")
@@ -603,7 +699,7 @@ mod tests {
             "impl < S > :: bombay :: remote :: RemoteFanOutProtocol for Directory < S > {"
         ));
         assert!(expanded.contains("impl < S : Store > :: bombay :: remote :: RemoteActor for Directory < S > where S : Clone"));
-        assert!(expanded.contains("< __BombayClient < S > > :: get"));
+        assert!(expanded.contains("< DirectoryClient < S > > :: get"));
     }
 
     #[test]
@@ -821,7 +917,7 @@ mod tests {
             ),
             (
                 parse_quote! { impl L { #[bombay()] pub fn get(&self) {} } },
-                "empty `#[bombay(...)]` attribute; expected `permission = \"send\" | \"stop\" | \"administer\"`, `read_only`, or `mutating`",
+                "empty `#[bombay(...)]` attribute; expected `permission = \"send\" | \"stop\" | \"administer\"`, `read_only`, `mutating`, `priority = \"high\" | \"normal\"`, `batch`, `flow_key = path`, `unstash_all`, or `bypass_stash`",
             ),
         ] {
             assert_eq!(rejection(implementation, Some(&remote)), message);
@@ -870,7 +966,7 @@ mod tests {
             wire: RemoteWireMode::Json,
         };
         let bombay = crate_path(FoundCrate::Name("actor_runtime".to_owned()));
-        let expanded = expand_method_calls(&mut implementation, Some(&remote), &bombay)
+        let expanded = expand_method_calls(&mut implementation, Some(&remote), None, &bombay)
             .expect("renamed remote expansion succeeds")
             .to_string();
 
@@ -888,12 +984,12 @@ mod tests {
         assert!(expanded.contains("call_with_permission"));
         assert!(expanded.contains("read_fan_out"));
         let fan_out_section = expanded
-            .split("pub struct __BombayRemoteFanOutClient")
+            .split("pub struct LedgerRemoteFanOutClient")
             .nth(1)
-            .expect("__BombayRemoteFanOutClient emitted")
+            .expect("LedgerRemoteFanOutClient emitted")
             .split("impl :: actor_runtime :: remote :: RemoteActor")
             .next()
-            .expect("RemoteActor follows __BombayRemoteFanOutClient");
+            .expect("RemoteActor follows LedgerRemoteFanOutClient");
         assert!(fan_out_section.contains("async fn balance"));
         assert!(!fan_out_section.contains("async fn deposit"));
         assert!(!fan_out_section.contains("async fn halt"));
@@ -901,7 +997,7 @@ mod tests {
     }
 
     #[test]
-    fn write_only_remote_actor_projects_dead_code_allowed_fan_out_client() {
+    fn write_only_remote_actor_projects_a_zero_method_fan_out_client() {
         let mut implementation: ItemImpl = parse_quote! {
             impl WriterOnly {
                 pub fn append(&mut self, value: u64) -> u64 {
@@ -915,10 +1011,18 @@ mod tests {
             wire: RemoteWireMode::Json,
         };
         let bombay = crate_path(FoundCrate::Name("actor_runtime".to_owned()));
-        let expanded = expand_method_calls(&mut implementation, Some(&remote), &bombay)
+        let expanded = expand_method_calls(&mut implementation, Some(&remote), None, &bombay)
             .expect("write-only remote expansion succeeds")
             .to_string();
-        assert!(expanded.contains("write-only remote actors project a zero-method fan-out client"));
+        let fan_out = expanded
+            .split("pub struct WriterOnlyRemoteFanOutClient")
+            .nth(1)
+            .expect("the fan-out client is emitted")
+            .split("remote :: RemoteProtocol for WriterOnly")
+            .next()
+            .expect("the protocol follows the fan-out client");
+        assert!(fan_out.contains("fn with_options"));
+        assert!(!fan_out.contains("fn append"));
     }
 
     #[test]
@@ -945,7 +1049,7 @@ mod tests {
                     fn #ident(&self) -> u64 { 0 }
                 }
             };
-            let error = expand_method_calls(&mut implementation, Some(&remote), &bombay)
+            let error = expand_method_calls(&mut implementation, Some(&remote), None, &bombay)
                 .expect_err("reserved RemoteRef method must be rejected");
             assert_eq!(
                 error.to_string(),
@@ -960,7 +1064,7 @@ mod tests {
                 fn with_options(&self) -> u64 { 0 }
             }
         };
-        let error = expand_method_calls(&mut fan_out_shadowed, Some(&remote), &bombay)
+        let error = expand_method_calls(&mut fan_out_shadowed, Some(&remote), None, &bombay)
             .expect_err("reserved RemoteFanOutRef method must be rejected");
         assert_eq!(
             error.to_string(),
@@ -998,7 +1102,7 @@ mod tests {
             wire: RemoteWireMode::Binary,
         };
         let bombay = crate_path(FoundCrate::Name("actor_runtime".to_owned()));
-        let expanded = expand_method_calls(&mut implementation, Some(&remote), &bombay)
+        let expanded = expand_method_calls(&mut implementation, Some(&remote), None, &bombay)
             .expect("B2+B3+B4+B12 expansion succeeds")
             .to_string();
 
@@ -1009,5 +1113,657 @@ mod tests {
         assert!(expanded.contains("call . call_context"));
         assert!(expanded.contains("IntoMethodAnswer :: into_method_answer"));
         assert!(expanded.contains("ForwardCalls for KeyedIngress"));
+    }
+
+    /// The part of `expanded` between `from` and the next `to`.
+    fn between<'a>(expanded: &'a str, from: &str, to: &str) -> &'a str {
+        expanded
+            .split_once(from)
+            .unwrap_or_else(|| panic!("`{from}` is emitted: {expanded}"))
+            .1
+            .split_once(to)
+            .unwrap_or_else(|| panic!("`{to}` follows `{from}`"))
+            .0
+    }
+
+    #[test]
+    fn a_high_priority_method_selects_its_lane_and_no_other_actor_declares_lanes() {
+        let expanded = expansion(
+            parse_quote! {
+                impl Breaker {
+                    #[bombay(priority = "high")]
+                    fn trip(&mut self) {}
+                    #[bombay(priority = "normal")]
+                    fn reset(&mut self) {}
+                    fn record(&mut self, sample: u64) {}
+                }
+            },
+            None,
+        );
+        assert!(expanded.contains(
+            "const LANES : :: bombay :: CallLanes = :: bombay :: CallLanes :: Prioritized ;"
+        ));
+        assert!(expanded.contains(
+            "const MAILBOX_LANES : :: bombay :: CallLanes = < Self as :: bombay :: MethodCalls > :: LANES ;"
+        ));
+        assert!(expanded.contains("< Self as :: bombay :: MethodCalls > :: priority (message)"));
+        let lanes = between(&expanded, "fn priority", "fn answer");
+        for (method, lane) in [("trip", "High"), ("reset", "Normal"), ("record", "Normal")] {
+            assert!(
+                lanes.contains(&format!(
+                    "__BombayCall :: {method} (..) => :: bombay :: UserPriority :: {lane} ,"
+                )),
+                "{lanes}"
+            );
+        }
+
+        let single = expansion(
+            parse_quote! { impl Plain { #[bombay(priority = "normal")] fn record(&mut self) {} } },
+            None,
+        );
+        assert!(!single.contains("CallLanes"));
+        assert!(!single.contains("fn priority"));
+        assert!(!single.contains("fn message_priority"));
+    }
+
+    #[test]
+    fn misplaced_and_unknown_priority_entries_are_rejected() {
+        for (implementation, message) in [
+            (
+                parse_quote! { impl L { #[bombay(priority = "urgent")] fn trip(&mut self) {} } },
+                "unknown call priority; expected `\"high\"` or `\"normal\"`",
+            ),
+            (
+                parse_quote! { impl L { #[bombay(priority = "high", priority = "high")] fn trip(&mut self) {} } },
+                "duplicate `priority` entry in `#[bombay(...)]`",
+            ),
+            (
+                parse_quote! { impl L { #[bombay(priority = "high", permission = "stop")] fn trip(&mut self) {} } },
+                "`#[bombay(permission = ...)]` requires `#[bombay::actor(remote)]`",
+            ),
+        ] {
+            assert_eq!(rejection(implementation, None), message);
+        }
+    }
+
+    #[test]
+    fn a_stash_releases_on_unstash_all_and_holds_every_other_call_until_ready() {
+        let expanded = expansion(
+            parse_quote! {
+                #[bombay(stash_unless = Self::is_open, stash_limit = 256)]
+                impl Session {
+                    fn is_open(&self) -> bool { true }
+                    #[bombay(unstash_all)]
+                    fn open(&mut self) {}
+                    fn send(&mut self, frame: u64) {}
+                }
+            },
+            None,
+        );
+        assert!(!expanded.contains("stash_unless"));
+        assert!(
+            expanded.contains(
+                ":: bombay :: prelude :: StopOnShutdown < :: bombay :: StashingActor < Session >> ;"
+            ),
+            "{expanded}"
+        );
+        let built = between(&expanded, "fn into_behavior", "fn settle_unread");
+        assert!(built.contains(
+            "StashingActor :: new (self , :: core :: option :: Option :: Some (256) , __bombay_route"
+        ));
+        assert!(
+            built.contains("__BombayCall :: open (..) => :: bombay :: StashRoute :: Release ,")
+        );
+        for held in ["is_open", "send"] {
+            assert!(
+                built.contains(&format!(
+                    "__BombayCall :: {held} (..) => if Self :: is_open (__bombay_actor . state ()) {{ :: bombay :: StashRoute :: Deliver }} else {{ :: bombay :: StashRoute :: Stash }} ,"
+                )),
+                "{built}"
+            );
+        }
+
+        for method in ["open", "is_open", "send"] {
+            assert!(
+                expanded.contains(&format!(
+                    "__BombayCall :: {method} (.. , __bombay_reply_token) => __bombay_reply_token . settle_stash_full () ,"
+                )),
+                "{expanded}"
+            );
+        }
+
+        let plain = expansion(
+            parse_quote! { impl Session { fn send(&mut self, frame: u64) {} } },
+            None,
+        );
+        assert!(!plain.contains("settle_stash_full"));
+
+        let unbounded = expansion(
+            parse_quote! {
+                #[bombay(stash_unless = Self::is_open)]
+                impl Session { #[bombay(unstash_all)] fn open(&mut self) {} }
+            },
+            None,
+        );
+        assert!(unbounded.contains(
+            "StashingActor :: new (self , :: core :: option :: Option :: None , __bombay_route"
+        ));
+    }
+
+    #[test]
+    fn a_stash_without_a_release_or_a_release_without_a_stash_is_rejected() {
+        for (implementation, message) in [
+            (
+                parse_quote! { #[bombay(stash_unless = Self::is_open)] impl S { fn send(&mut self) {} } },
+                "nothing releases this stash; mark the method that makes the actor ready with `#[bombay(unstash_all)]`",
+            ),
+            (
+                parse_quote! { impl S { #[bombay(unstash_all)] fn open(&mut self) {} } },
+                "`#[bombay(unstash_all)]` releases a stash; add `#[bombay(stash_unless = ...)]` to the impl",
+            ),
+            (
+                parse_quote! { #[bombay(stash_limit = 4)] impl S { fn send(&mut self) {} } },
+                "`stash_limit` bounds a stash; add `stash_unless = <path to fn(&Self) -> bool>`",
+            ),
+            (
+                parse_quote! { #[bombay(priority = "high")] impl S { fn send(&mut self) {} } },
+                "unknown `#[bombay(...)]` attribute on an actor impl; expected `stash_unless = <path to fn(&Self) -> bool>` or `stash_limit = <count>`",
+            ),
+        ] {
+            assert_eq!(rejection(implementation, None), message);
+        }
+    }
+
+    #[test]
+    fn a_batch_method_takes_one_request_per_caller_and_a_batch_per_turn() {
+        let expanded = expansion(
+            parse_quote! {
+                impl Writer {
+                    #[bombay(batch = Self::shard)]
+                    fn write(&mut self, batch: Batch<u8, BatchedCall<Row, u64>>) {}
+                    fn flush(&mut self) {}
+                }
+            },
+            None,
+        );
+        let calls = between(&expanded, "pub enum __BombayCall", "MethodCalls for Writer");
+        assert!(expanded.contains(
+            "const DISPATCH : :: bombay :: CallDispatch = :: bombay :: CallDispatch :: Batched ;"
+        ), "{expanded}");
+        assert!(calls.contains(
+            "write (BatchedCall < Row , u64 >) , __BombayBatch (Batch < u8 , BatchedCall < Row , u64 > >) ,"
+        ), "{calls}");
+        assert!(expanded.contains(
+            "__BombayCall :: write (< BatchedCall < Row , u64 > > :: new (request , :: bombay :: ReplyHandle :: from (__bombay_reply_token)))"
+        ));
+        assert!(expanded.contains("async fn write (& self , request : Row) -> :: core :: result :: Result < u64 , :: bombay :: LocalCallError >"));
+        assert!(expanded.contains("< Writer > :: write (self , __bombay_batch)"));
+        let batches = between(&expanded, "BatchCalls for Writer", "TryFrom");
+        assert!(batches.contains("type Item = BatchedCall < Row , u64 > ;"));
+        assert!(batches.contains("type Partition = u8 ;"));
+        assert!(batches.contains("Self :: shard (item . request ())"));
+
+        let single_partition = expansion(
+            parse_quote! {
+                impl Writer {
+                    #[bombay(batch)]
+                    fn write(&mut self, batch: Batch<(), BatchedCall<Row, ()>>) {}
+                }
+            },
+            None,
+        );
+        assert!(single_partition.contains("type Partition = () ;"));
+    }
+
+    #[test]
+    fn batch_methods_of_another_shape_are_rejected() {
+        let signature = "`#[bombay(batch)]` applies to a `&self`, `&mut self` or `async` `&self` method whose one parameter is `Batch<Partition, BatchedCall<Request, Output>>`";
+        for implementation in [
+            parse_quote! { impl W { #[bombay(batch)] fn write(&mut self, batch: Vec<u8>) {} } },
+            parse_quote! { impl W { #[bombay(batch)] async fn write(&self, batch: Vec<u8>) {} } },
+            parse_quote! { impl W { #[bombay(batch)] fn write(&self, #[bombay(flow_key)] batch: Batch<(), BatchedCall<u8, u8>>) {} } },
+            parse_quote! { impl W { #[bombay(batch)] fn write(&mut self) {} } },
+            parse_quote! { impl W { #[bombay(batch)] fn write(&mut self, batch: Batch<(), BatchedCall<u8, u8>>, more: u8) {} } },
+        ] {
+            assert_eq!(rejection(implementation, None), signature);
+        }
+        assert_eq!(
+            rejection(
+                parse_quote! { impl W { #[bombay(batch)] fn write(&mut self, batch: Batch<u8, BatchedCall<u8, u8>>) {} } },
+                None
+            ),
+            "name how a request selects its partition: `batch = Self::partition` with `fn partition(request: &Request) -> Partition`"
+        );
+        assert_eq!(
+            rejection(
+                parse_quote! {
+                    impl W {
+                        #[bombay(batch)]
+                        fn write(&mut self, batch: Batch<(), BatchedCall<u8, u8>>) {}
+                        #[bombay(batch)]
+                        fn erase(&mut self, batch: Batch<(), BatchedCall<u8, u8>>) {}
+                    }
+                },
+                None
+            ),
+            "an actor has at most one `#[bombay(batch)]` method"
+        );
+    }
+
+    /// The arm of the call enum that runs a formed batch.
+    fn batch_arm(expanded: &str) -> &str {
+        between(
+            expanded,
+            "__BombayCall :: __BombayBatch (__bombay_batch) =>",
+            "fn settle_unread",
+        )
+    }
+
+    #[test]
+    fn an_async_batch_runs_as_an_effect_on_a_clone_of_the_actor() {
+        let expanded = expansion(
+            parse_quote! {
+                impl<S: Store> Writer<S> {
+                    #[bombay(batch)]
+                    async fn write(&self, batch: Batch<(), BatchedCall<Row, u64>>) {}
+                }
+            },
+            None,
+        );
+        let arm = batch_arm(&expanded);
+        assert!(
+            arm.contains("let __bombay_this = < Writer < S > as :: core :: clone :: Clone > :: clone (self) ;"),
+            "{arm}"
+        );
+        assert!(
+            arm.contains(":: bombay :: ActorAnswer :: effect (async move { < Writer < S > > :: write (& __bombay_this , __bombay_batch) . await ; })"),
+            "{arm}"
+        );
+        assert!(
+            expanded
+                .contains("Writer < S > : :: core :: clone :: Clone + :: core :: marker :: Sync")
+        );
+
+        let shared = expansion(
+            parse_quote! {
+                impl Writer {
+                    #[bombay(batch)]
+                    fn write(&self, batch: Batch<(), BatchedCall<Row, u64>>) {}
+                }
+            },
+            None,
+        );
+        let arm = batch_arm(&shared);
+        assert!(
+            arm.contains("IntoMethodAnswer < () >> :: into_method_answer (< Writer > :: write (self , __bombay_batch))"),
+            "{arm}"
+        );
+    }
+
+    #[test]
+    fn an_async_batch_needs_a_shared_receiver_and_returns_nothing() {
+        for (implementation, message) in [
+            (
+                parse_quote! { impl W { #[bombay(batch)] async fn write(&mut self, batch: Batch<(), BatchedCall<u8, u8>>) {} } },
+                "async actor methods require &self (with Self: Clone + Sync) so the synchronous actor fold never borrows &mut self across .await; take a trailing ReplyHandle<T> and return reply.respond_async(...) to mutate &mut self first",
+            ),
+            (
+                parse_quote! { impl W { #[bombay(batch)] async fn write(&self, batch: Batch<(), BatchedCall<u8, u8>>) -> u8 { 0 } } },
+                "an async `#[bombay(batch)]` method returns `()`; answer each caller with `BatchedCall::reply`",
+            ),
+        ] {
+            assert_eq!(rejection(implementation, None), message);
+        }
+    }
+
+    #[test]
+    fn a_bypassing_method_is_delivered_whatever_the_stash_holds() {
+        let expanded = expansion(
+            parse_quote! {
+                #[bombay(stash_unless = Self::is_open)]
+                impl Session {
+                    #[bombay(unstash_all)]
+                    fn open(&mut self) {}
+                    #[bombay(bypass_stash)]
+                    fn inspect(&self) -> u64 { 0 }
+                }
+            },
+            None,
+        );
+        assert!(
+            expanded.contains(
+                "__BombayCall :: inspect (..) => :: bombay :: StashRoute :: Deliver , } } ;"
+            ),
+            "{expanded}"
+        );
+    }
+
+    #[test]
+    fn stash_entries_that_cannot_hold_are_rejected() {
+        let release = "`#[bombay(unstash_all)]` replays the held calls as its turn ends, so the method must make the actor ready within that turn: write a synchronous `&mut self` method that returns its value, without `ReplyHandle`, `ActorAnswer` or `batch`";
+        for (method, message) in [
+            (
+                quote!(
+                    #[bombay(unstash_all)]
+                    async fn open(&self) {}
+                ),
+                release,
+            ),
+            (
+                quote!(
+                    #[bombay(unstash_all)]
+                    fn open(&self) {}
+                ),
+                release,
+            ),
+            (
+                quote!(
+                    #[bombay(unstash_all)]
+                    fn open(&mut self, reply: ReplyHandle<()>) {}
+                ),
+                release,
+            ),
+            (
+                quote!(
+                    #[bombay(unstash_all)]
+                    fn open(&mut self) -> ActorAnswer<Self> {
+                        todo!()
+                    }
+                ),
+                release,
+            ),
+            (
+                quote!(
+                    #[bombay(unstash_all, bypass_stash)]
+                    fn open(&mut self) {}
+                ),
+                "a method either releases the stash with `unstash_all` or passes it with `bypass_stash`, not both",
+            ),
+            (
+                quote!(
+                    #[bombay(bypass_stash)]
+                    #[bombay(bypass_stash)]
+                    fn open(&mut self) {}
+                ),
+                "duplicate `unstash_all` or `bypass_stash` entry in `#[bombay(...)]`",
+            ),
+        ] {
+            let implementation: ItemImpl = parse_quote! {
+                #[bombay(stash_unless = Self::is_open)]
+                impl Session {
+                    #method
+                    #[bombay(unstash_all)]
+                    fn reopen(&mut self) {}
+                }
+            };
+            assert_eq!(rejection(implementation, None), message);
+        }
+        assert_eq!(
+            rejection(
+                parse_quote! { impl Session { #[bombay(bypass_stash)] fn inspect(&self) {} } },
+                None
+            ),
+            "`#[bombay(bypass_stash)]` runs a call past a stash; add `#[bombay(stash_unless = ...)]` to the impl"
+        );
+    }
+
+    /// The generated `FlowCalls` impl.
+    fn flows(expanded: &str) -> &str {
+        between(expanded, "FlowCalls for", "RegisteredActor for")
+    }
+
+    #[test]
+    fn a_flow_is_the_key_itself_when_every_method_names_one() {
+        let expanded = expansion(
+            parse_quote! {
+                impl<K: Store> Shop<K> {
+                    fn owner(order: &Order) -> K { todo!() }
+                    fn house() -> K { todo!() }
+                    fn sell(&mut self, amount: u64, #[bombay(flow_key)] tenant: K) {}
+                    #[bombay(flow_key = Self::owner)]
+                    fn cancel(&mut self, order: Order) {}
+                    #[bombay(flow_key = Self::house)]
+                    fn close(&mut self) {}
+                }
+            },
+            None,
+        );
+        let flows = flows(&expanded);
+        assert!(flows.contains("K : :: core :: clone :: Clone + :: core :: cmp :: Eq + :: core :: hash :: Hash + :: core :: marker :: Send + 'static"), "{flows}");
+        for part in [
+            "type Flow = K ;",
+            "__BombayCall :: sell (_ , __bombay_keyed , ..) => < K as :: core :: clone :: Clone > :: clone (__bombay_keyed) ,",
+            "__BombayCall :: cancel (__bombay_keyed , ..) => Self :: owner (__bombay_keyed) ,",
+            "__BombayCall :: close (..) => Self :: house () ,",
+        ] {
+            assert!(flows.contains(part), "{part}: {flows}");
+        }
+    }
+
+    #[test]
+    fn a_flow_is_optional_when_some_calls_name_no_key() {
+        let expanded = expansion(
+            parse_quote! {
+                impl Shop {
+                    fn sell(&mut self, #[bombay(flow_key)] tenant: u64) {}
+                    fn total(&self) -> u64 { 0 }
+                }
+            },
+            None,
+        );
+        let flows = flows(&expanded);
+        for part in [
+            "type Flow = :: core :: option :: Option < u64 > ;",
+            "__BombayCall :: sell (__bombay_keyed , ..) => :: core :: option :: Option :: Some (< u64 as :: core :: clone :: Clone > :: clone (__bombay_keyed)) ,",
+            "__BombayCall :: total (..) => :: core :: option :: Option :: None ,",
+        ] {
+            assert!(flows.contains(part), "{part}: {flows}");
+        }
+        let unkeyed = expansion(
+            parse_quote! { impl Shop { fn total(&self) -> u64 { 0 } } },
+            None,
+        );
+        assert!(!unkeyed.contains("FlowCalls"));
+    }
+
+    #[test]
+    fn a_batch_names_its_flow_by_its_partition_or_its_first_request() {
+        let by_partition = expansion(
+            parse_quote! {
+                impl Writer {
+                    #[bombay(batch = Self::shard, flow_key = Self::shard)]
+                    fn write(&mut self, batch: Batch<u8, BatchedCall<Row, ()>>) {}
+                }
+            },
+            None,
+        );
+        for part in [
+            "type Flow = u8 ;",
+            "__BombayCall :: write (__bombay_keyed) => Self :: shard (__bombay_keyed . request ()) ,",
+            "__BombayCall :: __BombayBatch (__bombay_keyed) => :: core :: clone :: Clone :: clone (& __bombay_keyed . partition) ,",
+        ] {
+            assert!(flows(&by_partition).contains(part), "{part}");
+        }
+        let by_request = expansion(
+            parse_quote! {
+                impl Writer {
+                    fn tenant(row: &Row) -> u64 { row.tenant }
+                    #[bombay(batch, flow_key = Self::tenant)]
+                    fn write(&mut self, batch: Batch<(), BatchedCall<Row, ()>>) {}
+                }
+            },
+            None,
+        );
+        for part in [
+            "type Flow = :: core :: option :: Option < u64 > ;",
+            "__BombayCall :: write (__bombay_keyed) => :: core :: option :: Option :: Some (Self :: tenant (__bombay_keyed . request ())) ,",
+            "__BombayCall :: __BombayBatch (__bombay_keyed) => __bombay_keyed . items . first () . map (| item | Self :: tenant (item . request ())) ,",
+        ] {
+            assert!(flows(&by_request).contains(part), "{part}");
+        }
+    }
+
+    #[test]
+    fn a_remote_actor_keys_calls_by_their_verified_caller_unless_it_names_another_key() {
+        let remote = json_remote();
+        let by_caller = expansion(
+            parse_quote! {
+                impl Desk {
+                    pub fn serve(&mut self, question: u64, ctx: CallContext) {}
+                    pub fn total(&self) -> u64 { 0 }
+                }
+            },
+            Some(&remote),
+        );
+        for part in [
+            "type Flow = :: core :: option :: Option < :: bombay :: ports :: identity :: PrincipalAid > ;",
+            "__BombayCall :: serve (_ , __bombay_keyed , ..) => :: core :: option :: Option :: Some (:: core :: clone :: Clone :: clone (__bombay_keyed . caller_id ())) ,",
+        ] {
+            assert!(flows(&by_caller).contains(part), "{part}");
+        }
+
+        let mixed = expansion(
+            parse_quote! {
+                impl Desk {
+                    pub fn serve(&mut self, ctx: CallContext) {}
+                    pub fn act(&mut self, #[bombay(flow_key)] on_behalf_of: PrincipalAid) {}
+                }
+            },
+            Some(&remote),
+        );
+        assert!(flows(&mixed).contains("type Flow = PrincipalAid ;"));
+
+        let by_tenant = expansion(
+            parse_quote! {
+                impl Desk {
+                    pub fn serve(&mut self, #[bombay(route_key)] tenant: String, ctx: CallContext) {}
+                    pub fn act(&mut self, #[bombay(route_key, flow_key)] tenant: String) {}
+                }
+            },
+            Some(&remote),
+        );
+        let flows = flows(&by_tenant);
+        assert!(flows.contains("type Flow = :: core :: option :: Option < String > ;"));
+        assert!(
+            flows.contains("__BombayCall :: serve (..) => :: core :: option :: Option :: None ,")
+        );
+        assert!(by_tenant.contains("KeyedRemoteActor for Desk"));
+    }
+
+    #[test]
+    fn flow_keys_that_name_no_single_key_are_rejected() {
+        let function = "`flow_key = path` names a function of this `#[bombay::actor]` impl that returns the key: `flow_key = Self::tenant` with `fn tenant(request: &Request) -> Tenant`";
+        for (implementation, message) in [
+            (
+                parse_quote! { impl S { fn a(&self, #[bombay(flow_key)] x: u8, #[bombay(flow_key)] y: u8) {} } },
+                "at most one `#[bombay(flow_key)]` parameter may be declared per method",
+            ),
+            (
+                parse_quote! { impl S { fn k(x: &u8) -> u8 { *x } #[bombay(flow_key = Self::k)] fn a(&self, #[bombay(flow_key)] x: u8) {} } },
+                "a method names its flow key once: on one parameter or with `flow_key = path`, not both",
+            ),
+            (
+                parse_quote! { impl S { fn a(&self, #[bombay(flow_key)] x: u8) {} fn b(&self, #[bombay(flow_key)] x: u16) {} } },
+                "every flow key of one actor has the same type; this one is `u16` and an earlier one is `u8`",
+            ),
+            (
+                parse_quote! { impl S { fn k(x: &u8) -> u8 { *x } #[bombay(flow_key = Self::k)] fn a(&self, x: u8, y: u8) {} } },
+                "`flow_key = path` reads the one argument of a call; mark one parameter of this method with `#[bombay(flow_key)]` instead",
+            ),
+            (
+                parse_quote! { impl S { #[bombay(flow_key = Self::k)] fn a(&self, x: u8) {} } },
+                function,
+            ),
+            (
+                parse_quote! { impl S { fn k(&self) -> u8 { 0 } #[bombay(flow_key = Self::k)] fn a(&self, x: u8) {} } },
+                function,
+            ),
+            (
+                parse_quote! { impl S { #[bombay(flow_key)] fn a(&self, x: u8) {} } },
+                "mark the key parameter itself with `#[bombay(flow_key)]`, or name a function of this impl: `flow_key = Self::tenant`",
+            ),
+            (
+                parse_quote! { impl S { fn a(&self, #[bombay(flow_key)] reply: ReplyHandle<u8>) {} } },
+                "`#[bombay(...)]` parameter attributes cannot be applied to `ReplyHandle<T>`",
+            ),
+            (
+                parse_quote! { impl S { fn a(&self, #[bombay(route_key)] x: u8) {} } },
+                "parameter `context` and `route_key` attributes require `#[bombay::actor(remote)]`",
+            ),
+        ] {
+            assert_eq!(rejection(implementation, None), message);
+        }
+        assert_eq!(
+            rejection(
+                parse_quote! { impl S { pub fn a(&self, #[bombay(flow_key)] ctx: CallContext) {} } },
+                Some(&json_remote())
+            ),
+            "a `CallContext` is no flow key; a remote actor keys its calls by their verified caller unless you mark another argument"
+        );
+    }
+
+    #[test]
+    fn generated_clients_are_named_after_the_actor_and_never_hide_a_named_type() {
+        let remote = json_remote();
+        let expanded = expansion(
+            parse_quote! { impl Counter { pub fn value(&self) -> u64 { 0 } } },
+            Some(&remote),
+        );
+        for client in [
+            "CounterClient",
+            "CounterForwardClient",
+            "CounterCastClient",
+            "CounterTryTellClient",
+        ] {
+            assert!(
+                expanded.contains(&format!("pub struct {client} {{")),
+                "{client}"
+            );
+            assert!(expanded.contains(&format!(":: core :: fmt :: Debug for {client} {{")));
+        }
+        assert!(expanded.contains("type Client = CounterClient ;"));
+        assert!(!expanded.contains("Deref"));
+
+        let hidden = expansion(
+            parse_quote! { impl Counter { fn attach(&mut self, client: CounterClient) {} } },
+            None,
+        );
+        assert!(hidden.contains("pub struct __BombayClient {"));
+        assert!(hidden.contains("client : CounterClient"));
+    }
+
+    #[test]
+    fn a_remote_client_offers_every_call_option_without_an_import() {
+        let remote = json_remote();
+        let expanded = expansion(
+            parse_quote! { impl Counter { pub fn value(&self) -> u64 { 0 } } },
+            Some(&remote),
+        );
+        let client = between(
+            &expanded,
+            "pub struct CounterRemoteClient",
+            "pub struct CounterRemoteFanOutClient",
+        );
+        assert!(
+            client
+                .contains("AsRef < :: bombay :: remote :: RemoteCaller > for CounterRemoteClient")
+        );
+        assert!(client.contains(":: core :: fmt :: Debug for CounterRemoteClient"));
+        for option in [
+            "with_timeout",
+            "with_schema_version",
+            "via",
+            "with_expected_epoch",
+            "with_duplicate_responder_policy",
+            "with_milestones",
+            "with_read_consolidation",
+        ] {
+            assert!(
+                client.contains(&format!("pub fn {option} (self , value :")),
+                "{option}"
+            );
+            assert!(client.contains(&format!("RemoteCallOptions > :: {option} (self , value)")));
+        }
+        assert!(client.contains("pub fn remote_caller (& self)"));
     }
 }

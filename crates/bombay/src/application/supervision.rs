@@ -3,6 +3,7 @@
 use core::any::Any;
 use core::convert::Infallible;
 use core::future::{Future, IntoFuture};
+use core::hash::Hash;
 use core::pin::pin;
 use core::time::Duration;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -19,6 +20,7 @@ use behavior_actors::composition::replies::ExactReplies;
 use behavior_actors::diagnostic::{DiagnosticAction, DiagnosticDisposition};
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::proxy::StableProxy;
+use behavior_actors::routing::RatePolicy;
 use behavior_actors::supervisor::roster::{
     self, CapabilityResult, FailureReaction, FixedCommand, FixedLifecycle, FixedSupervisor,
     FixedSupervisorRequests, Recovery, RecoveryPolicy, Strategy, UnavailablePhase,
@@ -28,11 +30,16 @@ use behavior_actors::worker::{
     WorkerSubmission,
 };
 
-use super::actor::{BehaviorOf, LocalClient, ProtocolOf, RegisteredActor};
+use super::actor::{
+    BehaviorOf, FlowCalls, LocalClient, MessageOf, ProtocolOf, RegisteredActor, takes_single_calls,
+};
 use super::custody::NodeVitalSigns;
 use super::inspect::ActorNodeKind;
-use super::registration::{StartRegistration, Started, StartupRefusal};
-use super::root::{LaunchOn, Outermost, RootBehavior, ShutdownLane, StartedRoot, start_root_on};
+use super::rate_limited::{FlowOf, RateLimited};
+use super::registration::{ActorRegistration, StartRegistration, Started, StartupRefusal};
+use super::root::{
+    LaunchOn, Outermost, RootBehavior, ShutdownLane, StartedRoot, start_root_with_host,
+};
 use super::vital_signs::{ObserveLifecycle, RosterVitalSigns};
 use super::{Custody, actor_name};
 use crate::address::MailAddr;
@@ -77,6 +84,34 @@ impl<A> Supervised<A> {
     pub const fn restart_limit(mut self, maximum: u32, window: Duration) -> Self {
         self.budget = RestartBudget { maximum, window };
         self
+    }
+
+    /// Admit at most `policy` calls per partition of `partition` and refuse
+    /// the rest at once; see [`RateLimited`].
+    ///
+    /// A restart of the actor leaves the rates untouched.
+    #[must_use]
+    pub const fn rate_limited_by<Part, Select>(
+        self,
+        policy: RatePolicy,
+        partition: Select,
+    ) -> RateLimited<Self, Select>
+    where
+        A: RegisteredActor,
+        Part: Clone + Eq + Hash + Send + 'static,
+        Select: Fn(&MessageOf<A>) -> Part + Send + Sync + 'static,
+    {
+        RateLimited::new(self, policy, partition)
+    }
+
+    /// Admit at most `policy` calls per flow of the actor and refuse the rest
+    /// at once; see [`FlowCalls`] and [`RateLimited`].
+    #[must_use]
+    pub const fn rate_limited(self, policy: RatePolicy) -> RateLimited<Self, FlowOf<A>>
+    where
+        A: FlowCalls,
+    {
+        self.rate_limited_by(policy, A::flow)
     }
 }
 
@@ -130,10 +165,12 @@ type Submission<Source> = WorkerSubmission<<Source as MemberSource>::Member, Imm
 /// Rebuilds the supervised member from its registered initial state.
 pub(crate) struct Restart<Source> {
     source: Source,
+    signs: Arc<RosterVitalSigns>,
 }
 
 impl<Source: MemberSource> Restart<Source> {
-    fn member(&self) -> Submission<Source> {
+    fn member(&self, role: usize) -> Submission<Source> {
+        self.signs.recovering(role);
         WorkerSubmission::immediate(self.source.member())
     }
 }
@@ -154,17 +191,17 @@ impl<Source: MemberSource> WorkerPreparationSource<usize, Source::Member, Immedi
     )]
     async fn prepare_first(
         &mut self,
-        _role: &usize,
+        role: &usize,
     ) -> WorkerPreparationStart<Source::Member, ImmediateStartup, Never, Never> {
-        WorkerPreparationStart::Submitted(self.member())
+        WorkerPreparationStart::Submitted(self.member(*role))
     }
 
     #[expect(
         clippy::unused_async_trait_impl,
         reason = "Clone the registered state only when the preparation future is polled."
     )]
-    async fn prepare_next(&mut self, _role: &usize) -> Result<Submission<Source>, Never> {
-        Ok(self.member())
+    async fn prepare_next(&mut self, role: &usize) -> Result<Submission<Source>, Never> {
+        Ok(self.member(*role))
     }
 }
 
@@ -472,7 +509,7 @@ pub(crate) type SupervisorCommand<A> = RosterCommand<ProtocolOf<A>>;
 
 const MEMBER: usize = 0;
 
-impl<A> StartRegistration for Supervised<A>
+impl<A> ActorRegistration for Supervised<A>
 where
     A: RegisteredActor + Clone,
     StableProxy<BehaviorOf<A>, ImmediateStartup>: Behavior<
@@ -488,11 +525,28 @@ where
         Protocol<Addr = MailAddr, Msg = SupervisorCommand<A>>,
 {
     type Actor = A;
+}
 
+impl<A> StartRegistration for Supervised<A>
+where
+    A: RegisteredActor + Clone,
+    StableProxy<BehaviorOf<A>, ImmediateStartup>: Behavior<
+            Protocol = ProtocolOf<A>,
+            Event: Send,
+            Sends: Send,
+            Error: Send,
+            Ph: Send,
+            Birth: BirthMode<Child: Send>,
+        >,
+    SupervisorOf<BehaviorOf<A>, Fresh<A>>: LaunchOn<AppSpaces> + ShutdownLane<Outermost>,
+    <SupervisorOf<BehaviorOf<A>, Fresh<A>> as Behavior>::Protocol:
+        Protocol<Addr = MailAddr, Msg = SupervisorCommand<A>>,
+{
     fn start(
         self,
         custody: &mut Custody,
     ) -> impl Future<Output = Result<Started<A>, StartupRefusal>> + Send + '_ {
+        const { takes_single_calls::<A>() };
         let Self { state, budget } = self;
         let host = Arc::clone(&custody.host().spaces);
         let restarts = Restarts {
@@ -552,7 +606,10 @@ where
                 startup: StartupLimit::new(1)
                     .map_err(|_zero| StartupRefusal::NoWorkers { actor })?,
                 recovery: Recovery::permanent(
-                    Restart { source },
+                    Restart {
+                        source,
+                        signs: Arc::clone(&signs),
+                    },
                     RecoveryPolicy {
                         strategy: Strategy::OneForOne,
                         limit: budget.limit(),
@@ -577,12 +634,12 @@ where
         };
         // The supervisor launches from the heap: inline, every layer of the
         // launch would hold it once more in the application's start future.
-        let root = Box::pin(start_root_on::<_, _, Outermost>(
+        let root = Box::pin(start_root_with_host::<_, _, Outermost>(
             actor,
             supervisor,
             host,
-            Box::new(keep_unread),
-            custody,
+            keep_unread,
+            &custody.host().with_lanes(A::MAILBOX_LANES),
         ))
         .await
         .map_err(|refusal| refusal.of(actor))?;

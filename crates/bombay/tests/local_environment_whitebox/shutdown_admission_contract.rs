@@ -13,7 +13,7 @@ use behavior::{
 };
 use behavior_actors::{Exit, ShutdownRejection, ShutdownRequested, StopOnShutdown};
 use bombay_engine::Completion;
-use communication::{Config, Received, mailbox_channel};
+use communication::{Config, Mailbox, Received, mailbox_channel};
 use core::future::Future;
 use core::pin::pin;
 use core::task::{Context, Poll, Waker};
@@ -38,10 +38,14 @@ impl DeliveryLedger {
 #[tokio::test]
 async fn installed_shutdown_preserves_preclose_permit_and_rejects_later_original() {
     type Target = StopOnShutdown<DeliveryLedger>;
-    let (control, owner, mailbox, mut receiver) = mailbox_channel::<
-        <Target as Behavior>::Event,
-        User<MailAddr, LedgerSubmission>,
-    >(Config::new(1));
+    let Mailbox {
+        control,
+        owner,
+        actor_ref: mailbox,
+        consumer: mut receiver,
+    } = mailbox_channel::<<Target as Behavior>::Event, User<MailAddr, LedgerSubmission>>(
+        Config::new(1),
+    );
     let admission = Arc::new(Admission::new(owner));
     let (publication, observation) = observe::pair();
     let endpoint = ActorRef::<DeliveryLedger>::external(
@@ -96,14 +100,14 @@ async fn installed_shutdown_preserves_preclose_permit_and_rejects_later_original
         .expect("one original shutdown input");
     assert!(matches!(requested, EventLayer::Owned(ShutdownRequested)));
     let first = receiver.recv().await;
-    let Some(Received::User(first)) = first else {
+    let Some(Received::User { item: first, .. }) = first else {
         panic!("first admitted original")
     };
     assert_eq!(first.from, MailAddr(73));
     assert_eq!(first.message.entries, [67, 71]);
     assert_eq!(first.message.entries.as_ptr(), prefix_allocation);
     let second = receiver.recv().await;
-    let Some(Received::User(second)) = second else {
+    let Some(Received::User { item: second, .. }) = second else {
         panic!("second admitted original")
     };
     assert_eq!(second.from, MailAddr(89));
@@ -112,7 +116,7 @@ async fn installed_shutdown_preserves_preclose_permit_and_rejects_later_original
     let admitted = acquired.await;
     assert!(admitted.is_ok());
     let third = receiver.recv().await;
-    let Some(Received::User(third)) = third else {
+    let Some(Received::User { item: third, .. }) = third else {
         panic!("preclose permit must finish before terminal marker")
     };
     assert_eq!(third.from, MailAddr(103));
@@ -196,6 +200,7 @@ async fn installed_shutdown_cannot_retarget_actual_distinct_event_replacement() 
             },
         completion,
         additional_failures,
+        retirement_panics,
     }) = retired
     else {
         panic!("whole old owned result")
@@ -212,10 +217,12 @@ async fn installed_shutdown_cannot_retarget_actual_distinct_event_replacement() 
     assert!(capability_failures.is_empty());
     assert!(unread_owner_cancellation.is_none());
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     assert!(matches!(completion, Completion::Stopped));
     assert_eq!(behavior.base().received.len(), 0);
     assert_eq!(ingress.control.len(), 0);
-    assert_eq!(ingress.user.len(), 0);
+    assert_eq!(ingress.high.len(), 0);
+    assert_eq!(ingress.normal.len(), 0);
     assert_eq!(descendants, ());
     assert_eq!(settlements.len(), 1);
     assert!(settlements[0].creations.is_empty());
@@ -301,6 +308,7 @@ async fn installed_shutdown_cannot_retarget_actual_distinct_event_replacement() 
             },
         completion,
         additional_failures,
+        retirement_panics,
     }) = retired
     else {
         panic!("whole replacement owned result")
@@ -317,9 +325,11 @@ async fn installed_shutdown_cannot_retarget_actual_distinct_event_replacement() 
     assert!(capability_failures.is_empty());
     assert!(unread_owner_cancellation.is_none());
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     assert!(matches!(completion, Completion::Stopped));
     assert_eq!(ingress.control.len(), 0);
-    assert_eq!(ingress.user.len(), 0);
+    assert_eq!(ingress.high.len(), 0);
+    assert_eq!(ingress.normal.len(), 0);
     assert_eq!(descendants, ());
     assert_eq!(
         *fresh_actions.lock().expect("fresh full actions"),

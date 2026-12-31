@@ -119,22 +119,23 @@ impl StreamSource for DropSignallingSource {
 #[tokio::test(flavor = "current_thread")]
 async fn stream_subscription_enforces_credit_pacing_live_tail_reuse_and_retirement_drop() {
     let (obs_tx, mut obs_rx) = mpsc::channel(32);
-    let app = within(
-        App::new()
-            .actor(
-                StreamConsumer::<DropSignallingSource> {
-                    observed: obs_tx,
-                    _source: PhantomData,
-                }
-                .stop_on_shutdown()
-                .with_interpreter(StreamSubscription::<u64, DropSignallingSource>::factory()),
-            )
-            .start(),
+    let mut app = within(App::begin().open())
+        .await
+        .expect("stream app starts");
+    let sender = within(
+        app.actor(
+            StreamConsumer::<DropSignallingSource> {
+                observed: obs_tx,
+                _source: PhantomData,
+            }
+            .stop_on_shutdown()
+            .with_interpreter(StreamSubscription::<u64, DropSignallingSource>::factory()),
+        ),
     )
     .await
     .expect("stream app starts");
-    let sender = app.actor::<StopOnShutdown<StreamConsumer<DropSignallingSource>>, _>();
-    let local = ActorRef::local(&sender);
+    let app = within(app.ready()).await.expect("stream app starts");
+    let local = calls::local(&sender);
 
     let (src_tx, src_rx) = mpsc::channel(8);
     let dropped = Arc::new(AtomicBool::new(false));
@@ -336,7 +337,7 @@ mod topic_subscriber_acl {
     };
     use bombay::prelude::*;
     use bombay::remote::{
-        ConfiguredIdentity, Exposed, RemoteCallError, TopicPublisher, TopicRecv,
+        MeshControl, MeshTopics, RemoteCallError, TopicPublisher, TopicRecv,
         TopicReplayCompleteness, TopicSubscribeError, TopicSubscriber,
         TopicSubscriberEvictionReport, TopicSubscriberMatch,
     };
@@ -371,6 +372,10 @@ mod topic_subscriber_acl {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "keep the complete test scenario and its assertions together"
+    )]
     async fn topic_subscriber_gate_enforces_publisher_boundary_acl_and_replay() {
         timeout(BOUND, async {
             let deployment = DeploymentId::try_from(Box::<str>::from("b6-acl-test")).unwrap();
@@ -394,16 +399,23 @@ mod topic_subscriber_acl {
                 SECRET,
             )
             .with_topic_authority(authority.clone());
-            let sub_app = App::new()
+            let mut sub_app = App::begin()
                 .test_identity(sub_identity)
-                .actor(GateOwner)
-                .start()
+                .open()
                 .await
                 .expect("subscriber app starts");
+            let sub_owner = sub_app
+                .actor(GateOwner)
+                .await
+                .expect("subscriber app starts");
+            let sub_mesh = sub_app.mesh_control();
+            let sub_topics = sub_app.topics();
+            let sub_app = sub_app.ready().await.expect("subscriber app starts");
 
             // M1 defect inversion: `TopicSubscriber` open must evaluate `authorize_topic_subscribe` locally too!
-            let open_denied = sub_app
-                .topic_subscriber::<GateOwner, LedgerNotice, _>(
+            let open_denied = sub_topics
+                .subscriber::<GateOwner, LedgerNotice>(
+                    &sub_owner,
                     topic.clone(),
                     TopicSubscriberConfig::standard(),
                 )
@@ -420,15 +432,21 @@ mod topic_subscriber_acl {
                 SECRET,
             )
             .with_topic_authority(authority.clone());
-            let pub_app = App::new()
+            let mut pub_app = App::begin()
                 .test_identity(pub_identity)
-                .actor(GateOwner)
-                .start()
+                .open()
                 .await
                 .expect("publisher app starts");
+            let pub_owner = pub_app
+                .actor(GateOwner)
+                .await
+                .expect("publisher app starts");
+            let pub_topics = pub_app.topics();
+            let pub_app = pub_app.ready().await.expect("publisher app starts");
 
-            let publisher = pub_app
-                .topic_publisher::<GateOwner, LedgerNotice, _>(
+            let publisher = pub_topics
+                .publisher::<GateOwner, LedgerNotice>(
+                    &pub_owner,
                     topic.clone(),
                     TopicPublisherConfig::standard()
                         .with_contract(TopicContract::ReplayableHistory)
@@ -440,19 +458,20 @@ mod topic_subscriber_acl {
                 .expect("publisher opens with subscriber gate");
 
             let (first_seq, expected_seqs) = seed_large_replay_batch(&publisher).await;
-            assert_unauthorized_admission_denied(&sub_app, &publisher_aid, &topic).await;
+            assert_unauthorized_admission_denied(&sub_mesh, &publisher_aid, &topic).await;
 
             // Grant subscriber ACL -> subscriber open succeeds, and > 13 KiB replay buffer paginates cleanly (`M2`)!
             authority.allow_subscriber(&topic, &PrincipalAid::from(subscriber_aid.clone()));
-            let mut live_sub = sub_app
-                .topic_subscriber::<GateOwner, LedgerNotice, _>(
+            let mut live_sub = sub_topics
+                .subscriber::<GateOwner, LedgerNotice>(
+                    &sub_owner,
                     topic.clone(),
                     TopicSubscriberConfig::standard(),
                 )
                 .await
                 .expect("authorized subscriber opens");
 
-            assert_paginated_replay(&sub_app, &publisher_aid, &topic, first_seq, &expected_seqs)
+            assert_paginated_replay(&sub_mesh, &publisher_aid, &topic, first_seq, &expected_seqs)
                 .await;
 
             // M1 defect inversion: revoking subscriber ACL causes `recheck_authority` to latch `Revoked`.
@@ -475,15 +494,11 @@ mod topic_subscriber_acl {
     }
 
     async fn assert_unauthorized_admission_denied(
-        sub_app: &RunningApp<
-            (GateOwner, ()),
-            (),
-            bombay::remote::ConfiguredIdentity<SimulatedMeshIdentity>,
-        >,
+        mesh: &MeshControl<SimulatedMeshIdentity>,
         publisher_aid: &NodeAid,
         topic: &TopicName,
     ) {
-        let denied = sub_app
+        let denied = mesh
             .request_topic_subscription_admission(
                 publisher_aid,
                 topic,
@@ -525,11 +540,7 @@ mod topic_subscriber_acl {
     }
 
     async fn assert_paginated_replay(
-        sub_app: &RunningApp<
-            (GateOwner, ()),
-            (),
-            bombay::remote::ConfiguredIdentity<SimulatedMeshIdentity>,
-        >,
+        mesh: &MeshControl<SimulatedMeshIdentity>,
         publisher_aid: &NodeAid,
         topic: &TopicName,
         after_first: u64,
@@ -539,7 +550,7 @@ mod topic_subscriber_acl {
         let mut collected_seqs = Vec::new();
         let mut saw_page = false;
         loop {
-            let page = sub_app
+            let page = mesh
                 .request_topic_subscription_admission(
                     publisher_aid,
                     topic,
@@ -565,6 +576,9 @@ mod topic_subscriber_acl {
                 TopicReplayCompleteness::OversizedFrame { sequence } => {
                     panic!("frame {sequence} fits into one reply")
                 }
+                TopicReplayCompleteness::Truncated { floor } => {
+                    panic!("every frame is still buffered, yet the floor is {floor}")
+                }
             }
         }
         assert!(
@@ -587,15 +601,20 @@ mod topic_subscriber_acl {
         }
     }
 
-    type EvictionApp =
-        RunningApp<(Exposed<EvictionCounter>, ()), (), ConfiguredIdentity<SimulatedMeshIdentity>>;
+    /// A running node, the counter it exposes and its mesh handles.
+    struct EvictionNode {
+        app: RunningApp,
+        counter: ActorRef<EvictionCounter>,
+        mesh: MeshControl<SimulatedMeshIdentity>,
+        topics: MeshTopics<SimulatedMeshIdentity>,
+    }
 
     async fn start_eviction_node(
         aid: &str,
         address: &str,
         role: &EndpointRole,
         authority: &SimulatedTopicAuthority,
-    ) -> EvictionApp {
+    ) -> EvictionNode {
         let identity = SimulatedMeshIdentity::new(
             aid.parse().expect("valid node AID"),
             DeploymentId::try_from(Box::<str>::from("b18-eviction")).expect("valid deployment"),
@@ -603,12 +622,22 @@ mod topic_subscriber_acl {
             SECRET,
         )
         .with_topic_authority(authority.clone());
-        App::new()
+        let mut app = App::begin()
             .test_identity(identity)
-            .actor(EvictionCounter::default().expose())
-            .start()
+            .open()
             .await
-            .expect("node starts")
+            .expect("node starts");
+        let counter = app
+            .actor(EvictionCounter::default().expose())
+            .await
+            .expect("node starts");
+        let (mesh, topics) = (app.mesh_control(), app.topics());
+        EvictionNode {
+            app: app.ready().await.expect("node starts"),
+            counter,
+            mesh,
+            topics,
+        }
     }
 
     fn principal(aid: &str) -> PrincipalAid {
@@ -616,25 +645,28 @@ mod topic_subscriber_acl {
     }
 
     async fn subscribe(
-        app: &EvictionApp,
+        node: &EvictionNode,
         topic: &TopicName,
     ) -> Result<
         TopicSubscriber<String, SimulatedMeshIdentity>,
         TopicSubscribeError<<SimulatedMeshIdentity as MeshIdentity>::Error>,
     > {
-        app.topic_subscriber::<EvictionCounter, String, _>(
-            topic.clone(),
-            TopicSubscriberConfig::standard(),
-        )
-        .await
+        node.topics
+            .subscriber::<EvictionCounter, String>(
+                &node.counter,
+                topic.clone(),
+                TopicSubscriberConfig::standard(),
+            )
+            .await
     }
 
     async fn open_publisher(
-        app: &EvictionApp,
+        node: &EvictionNode,
         topic: &TopicName,
         config: TopicPublisherConfig,
     ) -> TopicPublisher<String, SimulatedMeshIdentity> {
-        app.topic_publisher::<EvictionCounter, String, _>(topic.clone(), config)
+        node.topics
+            .publisher::<EvictionCounter, String>(&node.counter, topic.clone(), config)
             .await
             .expect("publisher opens")
     }
@@ -720,6 +752,7 @@ mod topic_subscriber_acl {
             let peer_pub_b =
                 open_publisher(&peer, &topic_b, TopicPublisherConfig::standard()).await;
             let host_counter = peer
+                .app
                 .remote::<EvictionCounter>(PUBLISHER_AID.parse().unwrap())
                 .with_timeout(Duration::from_secs(5));
             wait_until_connected(&peer_pub_b, &mut host_b).await;
@@ -727,7 +760,7 @@ mod topic_subscriber_acl {
             wait_until_connected(&host_pub_a, &mut peer_a).await;
             let before = host_counter.bump().await.expect("peer calls host");
 
-            let control = host.mesh_control();
+            let control = &host.mesh;
             let (report, ()) = tokio::join!(
                 control.evict_topic_subscriber(
                     topic_a.clone(),
@@ -768,8 +801,8 @@ mod topic_subscriber_acl {
             for publisher in [host_pub_a, peer_pub_a, peer_pub_b] {
                 publisher.close().await.expect("publisher closes");
             }
-            peer.shutdown().await.expect("peer shuts down");
-            host.shutdown().await.expect("host shuts down");
+            peer.app.shutdown().await.expect("peer shuts down");
+            host.app.shutdown().await.expect("host shuts down");
         })
         .await
         .expect("test completes within bound");
@@ -805,7 +838,7 @@ mod topic_subscriber_acl {
 
     impl LiveTopic {
         /// Open both ends and wait until the peer has received everything sent so far.
-        async fn open(host: &EvictionApp, peer: &EvictionApp, name: &str) -> Self {
+        async fn open(host: &EvictionNode, peer: &EvictionNode, name: &str) -> Self {
             let name = TopicName::try_from(name).expect("valid topic");
             let gate = TopicPublisherConfig::standard()
                 .with_subscriber_gate(TopicSubscriberGate::verified_no_replay());
@@ -835,8 +868,9 @@ mod topic_subscriber_acl {
             assert!(next.is_err(), "{next:?}");
         }
 
-        async fn admission(&self, peer: &EvictionApp) -> Result<(), AuthorizationDenial> {
+        async fn admission(&self, peer: &EvictionNode) -> Result<(), AuthorizationDenial> {
             let answer = peer
+                .mesh
                 .request_topic_subscription_admission(
                     &PUBLISHER_AID.parse().expect("valid publisher AID"),
                     &self.name,
@@ -878,11 +912,12 @@ mod topic_subscriber_acl {
             let mut topic_b = LiveTopic::open(&host, &peer, "b18/live/b").await;
             let revoked = topic_a.name.clone();
             let host_counter = peer
+                .app
                 .remote::<EvictionCounter>(PUBLISHER_AID.parse().unwrap())
                 .with_timeout(Duration::from_secs(5));
             let before = host_counter.bump().await.expect("peer calls host");
 
-            let control = host.mesh_control();
+            let control = &host.mesh;
             let evict = async |floor: u64| {
                 control
                     .evict_topic_subscriber(
@@ -917,8 +952,8 @@ mod topic_subscriber_acl {
             assert_eq!(evict(2).await, evicted(0, 0));
             topic_a.assert_delivers("still admitted").await;
 
-            peer.shutdown().await.expect("peer shuts down");
-            host.shutdown().await.expect("host shuts down");
+            peer.app.shutdown().await.expect("peer shuts down");
+            host.app.shutdown().await.expect("host shuts down");
         })
         .await
         .expect("test completes within bound");
@@ -952,7 +987,7 @@ mod topic_subscriber_acl {
             assert_eq!(admitted.admission(&peer).await, Ok(()));
 
             let report = host
-                .mesh_control()
+                .mesh
                 .evict_principal(peer_principal.clone(), AuthorityRevision::new(2))
                 .await;
             assert_eq!(report.evicted_replay_sessions, 1);
@@ -967,8 +1002,8 @@ mod topic_subscriber_acl {
             assert_eq!(admitted.admission(&peer).await, Ok(()));
             admitted.assert_delivers("restored").await;
 
-            peer.shutdown().await.expect("peer shuts down");
-            host.shutdown().await.expect("host shuts down");
+            peer.app.shutdown().await.expect("peer shuts down");
+            host.app.shutdown().await.expect("host shuts down");
         })
         .await
         .expect("test completes within bound");
@@ -1025,7 +1060,7 @@ mod topic_subscriber_acl {
                 held.wait();
             });
             worker_occupied.await.expect("the worker is occupied");
-            let control = host.mesh_control();
+            let control = &host.mesh;
             let mut eviction = pin!(control.evict_topic_subscriber(
                 topic,
                 principal(PUBLISHER_AID),
@@ -1042,7 +1077,7 @@ mod topic_subscriber_acl {
             assert_revoked(&mut subscriber).await;
 
             publisher.close().await.expect("publisher closes");
-            host.shutdown().await.expect("host shuts down");
+            host.app.shutdown().await.expect("host shuts down");
         })
         .await
         .expect("test completes within bound");
@@ -1050,11 +1085,12 @@ mod topic_subscriber_acl {
 
     /// Ask the publisher boundary for admission and assert its signed answer.
     async fn assert_admission(
-        subscriber: &EvictionApp,
+        subscriber: &EvictionNode,
         topic: &TopicName,
         expected: Result<&str, AuthorizationDenial>,
     ) {
         let answer = subscriber
+            .mesh
             .request_topic_subscription_admission(
                 &PUBLISHER_AID.parse().expect("valid publisher AID"),
                 topic,
@@ -1114,7 +1150,7 @@ mod topic_subscriber_acl {
             publish(&quiet_pub, "quiet").await;
             assert_admission(&subscriber, &busy, Ok("busy")).await;
 
-            let control = host.mesh_control();
+            let control = &host.mesh;
             let floor = AuthorityRevision::new(2);
             let evict = async |topic: &TopicName, revoked: PrincipalAid| {
                 control
@@ -1152,8 +1188,12 @@ mod topic_subscriber_acl {
 
             busy_pub.close().await.expect("publisher closes");
             quiet_pub.close().await.expect("publisher closes");
-            subscriber.shutdown().await.expect("subscriber shuts down");
-            host.shutdown().await.expect("host shuts down");
+            subscriber
+                .app
+                .shutdown()
+                .await
+                .expect("subscriber shuts down");
+            host.app.shutdown().await.expect("host shuts down");
         })
         .await
         .expect("test completes within bound");
@@ -1196,7 +1236,7 @@ mod topic_subscriber_acl {
             assert_admission(&subscriber, &direct, Ok("direct")).await;
             assert_admission(&subscriber, &delegated, Ok("delegated")).await;
 
-            let control = host.mesh_control();
+            let control = &host.mesh;
             let evict = async |topic: &TopicName, revoked: &PrincipalAid, floor: u64| {
                 control
                     .evict_topic_subscriber(
@@ -1235,8 +1275,12 @@ mod topic_subscriber_acl {
 
             direct_pub.close().await.expect("publisher closes");
             delegated_pub.close().await.expect("publisher closes");
-            subscriber.shutdown().await.expect("subscriber shuts down");
-            host.shutdown().await.expect("host shuts down");
+            subscriber
+                .app
+                .shutdown()
+                .await
+                .expect("subscriber shuts down");
+            host.app.shutdown().await.expect("host shuts down");
         })
         .await
         .expect("test completes within bound");

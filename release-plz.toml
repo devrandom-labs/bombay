@@ -1,6 +1,6 @@
 [workspace]
 release = false
-release_always = false
+release_always = true
 pr_draft = true
 publish_timeout = "10m"
 

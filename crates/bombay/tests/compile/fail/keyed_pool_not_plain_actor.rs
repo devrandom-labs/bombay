@@ -1,5 +1,5 @@
-use bombay::KeyedPooled;
-use bombay::prelude::RunningApp;
+use bombay::MethodCalls;
+use bombay::prelude::{ActorRef, App, StartupError};
 
 #[derive(Clone, Default)]
 struct Counter {
@@ -13,8 +13,10 @@ impl Counter {
     }
 }
 
-fn keyed_pool_is_not_a_plain_actor(app: &RunningApp<(KeyedPooled<Counter, String>, ())>) {
-    let _wrong = app.actor::<Counter, _>();
+async fn keyed_pool_is_not_a_plain_actor() -> Result<ActorRef<Counter>, StartupError> {
+    let mut app = App::begin().open().await?;
+    app.actor(Counter::default().keyed_workers::<String>(2))
+        .await
 }
 
 fn main() {}

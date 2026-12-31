@@ -1,13 +1,11 @@
 //! Driver-free hosting of `#[mnesis::aggregate]` types over any Mnesis store.
 //!
 //! [`App::store`](crate::App::store) attaches one event store and
-//! [`App::actor`](crate::App::actor) hosts each aggregate as one serialized
+//! [`OpenApp::entity`](crate::OpenApp::entity) hosts each aggregate as one serialized
 //! actor per ID. [`EntityRef`] runs typed commands through the epoch-fenced
 //! guarded inbox and keeps uncertain commits explicit.
 
 use core::borrow::Borrow;
-use core::convert::Infallible;
-use std::sync::Arc;
 
 use mnesis::{Aggregate, AggregateState, EventOf, Version};
 use mnesis_store::bytes::Bytes;
@@ -15,64 +13,72 @@ use mnesis_store::{Decode, Encode};
 
 use command::DecidedEvents;
 use family_port::ErasedCommand;
+use job::receipt::JobReceiptKey;
 use saga::reaction::ReactionOrigin;
 
 pub use crate::application::{
-    AggregateHosting, ConfiguredOutboxDriver, ConfiguredReminderDriver, NoOutboxDriver,
-    NoReminderDriver,
+    AggregateHosting, IntoAggregateHosting, QueuedSagaHosting, SagaWithQueue,
 };
+#[cfg(feature = "remote")]
+pub use crate::application::{TopicEvent, TopicProducer, TopicProducerHosting};
 pub use crate::domain::durable::{
     CommandGeneration, CommandId, DeduplicationRefusal, DeduplicationStop, HorizonError,
-    HostingEpoch, OrdinaryCommandId, RecordedEvidence, ReservedReminderCommand,
+    HostingEpoch, OrdinaryCommandId, RecordedEvidence, ReservedJobCommand, RetryPolicy,
+    RetryPolicyError,
 };
-pub use crate::entity::durable::{BarrierPending, DurablePanic, InterruptedBy};
+pub use crate::domain::placement::{LeaseTermError, MemberId, ShardCount, ShardId};
+pub use crate::entity::durable::{DurablePanic, InterruptedBy};
 pub use crate::ports::identity::ProtocolName;
-use crate::ports::outbox::{OutboxDraft, OwnedDeliveryToken};
-pub use crate::ports::reminder::ReminderRefusal;
-use crate::ports::reminder::{OwnedReminderToken, ReminderDispatch, ReminderDraft};
+use crate::ports::job::{JobDelivery, JobQueueName};
 pub use aggregate::{
-    EntityError, EntityRef, Handled, OutboxDelivery, ReadOnly, ReadOnlyEntityRef, ReadWrite,
-    Recorded, Uncertainty,
+    EntityError, EntityRef, Handled, ReadOnly, ReadOnlyEntityRef, ReadWrite, Recorded,
+    RoutedAggregate, RoutedCommand, Uncertainty,
 };
+pub(crate) use aggregate::{list_aggregate_command, wire_family};
 pub use command::record::{EncodeFailure, MalformedRecord, MatchingRecord, UnreadableRecord};
 pub use command::{PrepareError, ReceiptMismatch};
+pub use durable_state::{
+    DurableState, DurableStateError, DurableStateHosting, RoutedStateCommand, StateCallRefusal,
+    StateCommand, StateEffect, StateEntities, StateEntityRef,
+};
 pub use entities::{Entities, ReadOnlyEntities};
 pub use error_cause::{RecordedPosition, SharedError};
 pub use event_store::{
     ConfiguredStore, FromBackend, FromConfig, FromStore, IntoEventStore, StoreConfig, StoreOf,
 };
-pub use fault_escalation::StoreFaultEscalation;
+pub use fault_escalation::{FaultReaction, StoreFaultEscalation};
+pub use job::{
+    Cancelled, Enqueued, FedBy, IntakeStart, InvalidJobQueue, JobChange, JobDraft, JobQueue,
+    JobQueueError, JobQueueHosting, JobRefusal, JobSource, JobStatus, OlderPayloadDecoder,
+    decode_job_payload,
+};
 pub use ledger::{
     AdvanceError, InboxViolation, IssueError, PolicyError, PolicyValueEvidence, TransferError,
 };
-pub use migration::{NoMigration, QuiesceError, WithMigration};
-pub use mnesis_port::{
-    AssignedKeys, AuthorityError, Evidence, Namespace, RecordError, Resolution, ScopeError,
-};
+pub use mnesis_port::{AuthorityError, Evidence, Namespace, RecordError, Resolution};
 pub use mnesis_store::table::{
-    CommittedBatch, ExpectedEntry, ExpiredCursor, ExpiredPage, ExpiryTick, KeyCondition,
-    MAX_TABLE_BATCH_CONDITIONS, MAX_TABLE_BATCH_MUTATIONS, MAX_TABLE_ID_LEN, MAX_TABLE_KEY_LEN,
-    MAX_TABLE_SCAN_BYTES, MAX_TABLE_SCAN_LIMIT, ScanLimit, ScanLimitError, TableBatch,
-    TableBatchBuildError, TableBatchBuilder, TableEntry, TableIdError, TableKey, TableKeyError,
-    TableMutation, TablePage, TableRange, TableRangeError, TableRejection,
+    CommittedBatch, EntryExpiry, EntryHead, ExpectedEntry, ExpiredCursor, ExpiredPage, ExpiryTick,
+    KeyCondition, KeyConflict, MAX_TABLE_BATCH_CONDITIONS, MAX_TABLE_BATCH_MUTATIONS,
+    MAX_TABLE_ID_LEN, MAX_TABLE_KEY_LEN, MAX_TABLE_SCAN_BYTES, MAX_TABLE_SCAN_LIMIT, ScanLimit,
+    ScanLimitError, TableBatch, TableBatchBuildError, TableBatchBuilder, TableEntry, TableIdError,
+    TableKey, TableKeyError, TableMutation, TablePage, TableRange, TableRangeError, TableRejection,
 };
-pub use outbox::{MnesisOutbox, MnesisOutboxError, OutboxMetadataError, OutboxStreamAddressing};
+pub use mnesis_store::{ErrorProvenance, StoreError};
 pub use projection::{
     ProjectionBackend, ProjectionCodec, ProjectionHosting, ProjectionOwner, ProjectionRef,
     ProjectionSchemaPolicy, ProjectionStatus, ProjectionStreamFilter, ProjectionView,
 };
 pub use projection_sink::{
     ProjectedEvent, ProjectionProgress, ProjectionSink, ProjectionSinkBackend, ProjectionSinkCodec,
-    ProjectionSinkHosting, SinkCatchUpError, SinkRef,
-};
-pub use reminder::{
-    MnesisReminders, MnesisRemindersError, ReminderMetadataError, ReminderStreamAddressing,
+    ProjectionSinkHosting, SinkCatchUp, SinkCatchUpError, SinkRef,
 };
 pub use replay::{BackendSnapshots, CustomSnapshots, IncompatibleEvent, NoSnapshots, Quarantine};
 pub use saga::{
-    DurableStoreBackend, FamilySagaRouter, IdentityCorrelator, SagaCorrelator, SagaCursorStatus,
-    SagaCursorView, SagaHosting, SagaReactionArm, SagaRef, SagaRefusalSummary, SagaRouter,
+    DurableStoreBackend, IdentityCorrelator, NoQueue, PayloadRouter, SagaCorrelator,
+    SagaCursorStatus, SagaCursorView, SagaHosting, SagaJobs, SagaReactionArm, SagaRef,
+    SagaRefusalSummary, SagaRouter,
 };
+pub use sharding::{ShardLeaseConfig, ShardMetaError, ShardOwner, ShardRefusal};
 pub use state_table::{
     ReadOnlyStateTable, StateTable, StateTableError, StateTableHosting, StateTableReadError,
     StateTableSchema,
@@ -81,33 +87,39 @@ pub use stream_source::MnesisStreamSource;
 pub use table_projection::{
     DeclaredProjectionTables, HasDeclaredTable, ProjectionTables, SingleTable, TableChangeset,
     TableProjectionBackend, TableProjectionCodec, TableProjectionHosting, TableProjectionOwner,
-    TableProjector, TableSlot0, TableSlot1, TableSlot2, TableSlot3,
+    TableProjectionRef, TableProjector, TableSlot0, TableSlot1, TableSlot2, TableSlot3,
+};
+pub use transaction::{
+    TableRow, TableTransaction, TableWorkspace, Transaction, TransactionError, Transactions,
+    TxWorkspace, WorkspaceError,
 };
 
 mod aggregate;
 pub(crate) mod command;
+pub(crate) mod durable_state;
 mod entities;
 mod error_cause;
 mod event_store;
 pub(crate) mod family_port;
 pub(crate) mod fault_escalation;
+pub(crate) mod follow;
+pub(crate) mod job;
 pub(crate) mod ledger;
-pub(crate) mod migration;
 mod mnesis_claim;
 pub(crate) mod mnesis_port;
 pub(crate) mod mnesis_types;
 pub(crate) mod namespace;
-pub(crate) mod outbox;
 pub(crate) mod projection;
 pub(crate) mod projection_sink;
-pub(crate) mod reminder;
 pub(crate) mod replay;
+pub(crate) mod retry;
 pub(crate) mod saga;
+pub(crate) mod sharding;
 pub(crate) mod state_table;
 mod stream_source;
+pub(crate) mod table_follower;
 pub(crate) mod table_projection;
-
-pub mod placement;
+pub(crate) mod transaction;
 
 #[cfg(test)]
 #[path = "../tests/durable_whitebox/mod.rs"]
@@ -172,7 +184,7 @@ pub(crate) struct ConfirmedAnswer<Value, Position> {
 /// An aggregate Bombay can host: each answer carries a clone of its state.
 pub trait Hosted: Aggregate<State: Clone> + Send + Sync + 'static {
     /// Customize this aggregate's family name, namespace, directory or
-    /// resident capacity before passing it to [`App::actor`](crate::App::actor).
+    /// resident capacity before passing it to [`OpenApp::entity`](crate::OpenApp::entity).
     #[must_use]
     fn hosting(self) -> AggregateHosting<Self> {
         AggregateHosting::new(self)
@@ -228,31 +240,7 @@ pub(crate) trait Decide<A: Aggregate>: Send {
     fn decide(
         self: Box<Self>,
         state: &A::State,
-    ) -> Result<Option<DecidedTurn<EventOf<A>>>, DecideError<A::Error>>;
-}
-
-/// What one decided command commits: its events and the outbox intents derived from them.
-pub(crate) struct DecidedTurn<Event> {
-    pub(crate) events: DecidedEvents<Event>,
-    pub(crate) derived_outbox: Vec<OutboxDraft>,
-}
-
-impl<Event> DecidedTurn<Event> {
-    /// Events that derive no outbox intent.
-    pub(crate) const fn without_outbox(events: DecidedEvents<Event>) -> Self {
-        Self {
-            events,
-            derived_outbox: Vec::new(),
-        }
-    }
-}
-
-/// Why a command decided nothing.
-pub(crate) enum DecideError<Rejection> {
-    /// The aggregate refused the command.
-    Domain(Rejection),
-    /// An outbox intent derived from the decided events could not be encoded.
-    IntentEncode(SharedError),
+    ) -> Result<Option<DecidedEvents<EventOf<A>>>, A::Error>;
 }
 
 /// The typed command of one `Handle<Cmd, N>` implementation.
@@ -266,14 +254,8 @@ where
     fn decide(
         self: Box<Self>,
         state: &A::State,
-    ) -> Result<Option<DecidedTurn<EventOf<A>>>, DecideError<A::Error>> {
-        A::handle(state, self.0)
-            .map(|events| {
-                events
-                    .and_then(DecidedEvents::from_events)
-                    .map(DecidedTurn::without_outbox)
-            })
-            .map_err(DecideError::Domain)
+    ) -> Result<Option<DecidedEvents<EventOf<A>>>, A::Error> {
+        A::handle(state, self.0).map(|events| events.and_then(DecidedEvents::from_events))
     }
 }
 
@@ -290,24 +272,11 @@ where
     })
 }
 
-/// Atomic event-metadata attachment carried by an ordinary durable command.
-#[derive(Clone, Debug)]
-pub(crate) enum CommandAttachment {
-    None,
-    Outbox(Arc<[OutboxDraft]>),
-    Reminders(Arc<[ReminderDraft]>),
-}
-
-/// Identity of one durable command, inbound outbox delivery, claimed reminder delivery, or
-/// saga reaction to one upstream event.
+/// Identity of one durable command, one run of a delivered job, or one saga reaction.
 #[derive(Clone, Debug)]
 pub(crate) enum CommandIdentity {
-    Ordinary {
-        id: OrdinaryCommandId,
-        attachment: CommandAttachment,
-    },
-    OutboxDelivery(Box<OwnedDeliveryToken>),
-    ReminderDelivery(Box<OwnedReminderToken>),
+    Ordinary(OrdinaryCommandId),
+    JobDelivery(JobReceiptKey),
     SagaReaction(Box<ReactionOrigin>),
 }
 
@@ -321,64 +290,16 @@ pub(crate) struct CommandOffer {
 impl CommandOffer {
     pub(crate) const fn new(id: OrdinaryCommandId, original: Bytes) -> Self {
         Self {
-            identity: CommandIdentity::Ordinary {
-                id,
-                attachment: CommandAttachment::None,
-            },
+            identity: CommandIdentity::Ordinary(id),
             original,
         }
     }
 
-    pub(crate) fn with_outbox(
-        id: OrdinaryCommandId,
-        payload: &[u8],
-        drafts: &[OutboxDraft],
-    ) -> Self {
-        if drafts.is_empty() {
-            return Self::new(id, Bytes::copy_from_slice(payload));
-        }
-        let original = Bytes::from(outbox::canonical_command_with_outbox_bytes(payload, drafts));
+    /// One run of a job, offered with its payload exactly as stored.
+    pub(crate) fn job_delivery(delivery: &JobDelivery) -> Self {
         Self {
-            identity: CommandIdentity::Ordinary {
-                id,
-                attachment: CommandAttachment::Outbox(Arc::from(drafts)),
-            },
-            original,
-        }
-    }
-
-    pub(crate) fn with_reminders(
-        id: OrdinaryCommandId,
-        payload: &[u8],
-        drafts: &[ReminderDraft],
-    ) -> Self {
-        if drafts.is_empty() {
-            return Self::new(id, Bytes::copy_from_slice(payload));
-        }
-        let original = Bytes::from(reminder::canonical_command_with_reminders_bytes(
-            payload, drafts,
-        ));
-        Self {
-            identity: CommandIdentity::Ordinary {
-                id,
-                attachment: CommandAttachment::Reminders(Arc::from(drafts)),
-            },
-            original,
-        }
-    }
-
-    pub(crate) fn outbox_delivery(token: OwnedDeliveryToken, payload: &[u8]) -> Self {
-        let original = Bytes::from(outbox::canonical_outbox_delivery_bytes(&token, payload));
-        Self {
-            identity: CommandIdentity::OutboxDelivery(Box::new(token)),
-            original,
-        }
-    }
-
-    pub(crate) fn reminder_delivery(token: OwnedReminderToken, original: &[u8]) -> Self {
-        Self {
-            identity: CommandIdentity::ReminderDelivery(Box::new(token)),
-            original: Bytes::copy_from_slice(original),
+            identity: CommandIdentity::JobDelivery(JobReceiptKey::of(delivery)),
+            original: Bytes::copy_from_slice(delivery.payload()),
         }
     }
 
@@ -395,10 +316,8 @@ impl CommandOffer {
     #[cfg(test)]
     pub(crate) fn id(&self) -> OrdinaryCommandId {
         match &self.identity {
-            CommandIdentity::Ordinary { id, .. } => *id,
-            CommandIdentity::OutboxDelivery(_)
-            | CommandIdentity::ReminderDelivery(_)
-            | CommandIdentity::SagaReaction(_) => {
+            CommandIdentity::Ordinary(id) => *id,
+            CommandIdentity::JobDelivery(_) | CommandIdentity::SagaReaction(_) => {
                 panic!("CommandOffer::id() called on a delivery offer")
             }
         }
@@ -408,12 +327,11 @@ impl CommandOffer {
         &self.identity
     }
 
-    pub(crate) const fn is_outbox_delivery(&self) -> bool {
-        matches!(self.identity, CommandIdentity::OutboxDelivery(_))
-    }
-
-    pub(crate) const fn is_reminder_delivery(&self) -> bool {
-        matches!(self.identity, CommandIdentity::ReminderDelivery(_))
+    pub(crate) const fn job_run(&self) -> Option<&JobReceiptKey> {
+        match &self.identity {
+            CommandIdentity::JobDelivery(run) => Some(run),
+            CommandIdentity::Ordinary(_) | CommandIdentity::SagaReaction(_) => None,
+        }
     }
 
     pub(crate) const fn is_saga_reaction(&self) -> bool {
@@ -422,73 +340,21 @@ impl CommandOffer {
 
     /// The command generation whose window retains this offer's receipt, or `None` for an
     /// offer whose receipt never expires and whose pristine stream opens its own first window.
-    pub(crate) fn retention_generation(&self) -> Option<CommandGeneration> {
+    pub(crate) const fn retention_generation(&self) -> Option<CommandGeneration> {
         match &self.identity {
-            CommandIdentity::Ordinary { id, .. } => Some(id.get().generation()),
-            CommandIdentity::ReminderDelivery(token) => Some(token.command_generation()),
-            CommandIdentity::OutboxDelivery(_) | CommandIdentity::SagaReaction(_) => None,
+            CommandIdentity::Ordinary(id) => Some(id.get().generation()),
+            CommandIdentity::JobDelivery(_) | CommandIdentity::SagaReaction(_) => None,
         }
-    }
-
-    pub(crate) const fn has_outbox_drafts(&self) -> bool {
-        matches!(
-            self.identity,
-            CommandIdentity::Ordinary {
-                attachment: CommandAttachment::Outbox(_),
-                ..
-            }
-        )
-    }
-
-    pub(crate) const fn has_reminder_drafts(&self) -> bool {
-        matches!(
-            self.identity,
-            CommandIdentity::Ordinary {
-                attachment: CommandAttachment::Reminders(_),
-                ..
-            }
-        )
-    }
-
-    pub(crate) const fn has_event_metadata(&self) -> bool {
-        self.has_outbox_drafts() || self.has_reminder_drafts() || self.is_saga_reaction()
     }
 
     pub(crate) fn original(&self) -> &[u8] {
         &self.original
     }
 
-    pub(crate) fn delivery_payload(&self) -> &[u8] {
-        debug_assert!(self.is_outbox_delivery());
-        let prefix = self
-            .original
-            .get(..8)
-            .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
-            .map(u64::from_be_bytes)
-            .and_then(|len| usize::try_from(len).ok())
-            .and_then(|len| 8usize.checked_add(len));
-        match prefix {
-            Some(offset) if offset <= self.original.len() => &self.original[offset..],
-            _ => &[],
-        }
-    }
-
     pub(crate) const fn record_tag(&self) -> &'static str {
         match &self.identity {
-            CommandIdentity::Ordinary {
-                attachment: CommandAttachment::None,
-                ..
-            } => "bombay.durable.command-result",
-            CommandIdentity::Ordinary {
-                attachment: CommandAttachment::Outbox(_),
-                ..
-            } => "bombay.durable.command-with-outbox-result",
-            CommandIdentity::Ordinary {
-                attachment: CommandAttachment::Reminders(_),
-                ..
-            } => "bombay.durable.command-with-reminders-result",
-            CommandIdentity::OutboxDelivery(_) => "bombay.durable.outbox-delivery-result",
-            CommandIdentity::ReminderDelivery(_) => reminder::REMINDER_DELIVERY_RECORD_TAG,
+            CommandIdentity::Ordinary(_) => "bombay.durable.command-result",
+            CommandIdentity::JobDelivery(_) => "bombay.durable.job-delivery-result",
             CommandIdentity::SagaReaction(_) => "bombay.durable.saga-reaction-result",
         }
     }
@@ -501,14 +367,15 @@ pub(crate) enum DurableRequest<A: Aggregate> {
         offer: CommandOffer,
         command: ErasedCommand<A>,
     },
-    /// Verify an active claimed reminder and commit its correlated delivery command (`REM-05`, `REM-06`).
-    DeliverReminder {
-        dispatch: Box<ReminderDispatch>,
+    /// Commit one run of a job this Entity set for itself, if `queue` still runs it.
+    ExecuteOwnJob {
+        queue: JobQueueName,
+        offer: CommandOffer,
         command: ErasedCommand<A>,
     },
     /// Read the recorded outcome of an earlier command.
     Recover(CommandOffer),
-    /// Ensure this activation holds an active writer claim and hydrated root (`REM-03`, `REM-06`).
+    /// Ensure this activation holds an active writer claim and hydrated root.
     Activate,
     /// Read the current state and its version without writing.
     Read,
@@ -527,10 +394,4 @@ pub(crate) enum Receipts {
         expect(dead_code, reason = "exercised by the omission suites")
     )]
     Omit,
-}
-
-/// Where writer assignment is decided.
-pub(crate) enum DurabilityMode<Authority = Infallible> {
-    Local,
-    Assigned(Authority),
 }

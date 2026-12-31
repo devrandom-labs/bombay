@@ -1,4 +1,4 @@
-//! C-05 on SIM: the origin crashes between its durable commit and the relay of the outbox intent.
+//! C-05 on SIM: the origin crashes between its durable commit and the relay of its job.
 
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -10,7 +10,7 @@ use crate::ports::transport::Endpoint;
 use crate::sim::{PacketId, ScenarioEvent};
 
 use super::super::sim_runner::CALL_DEADLINE;
-use super::durable_evidence::{Credit, DrainedOutbox, RelayBacklog};
+use super::durable_evidence::{Credit, DrainedJobs, RelayBacklog};
 use super::durable_ledger::CodecRelease;
 use super::durable_sim::{
     DurableSimConfig, DurableSimHost, DurableSimInput, DurableSimObservation, DurableSimRole,
@@ -28,7 +28,8 @@ use super::{CampaignSeed, PeerGeneration, Substrate};
 
 /// Relay cycles after the heal; each one starts one second after the previous one.
 const BACKLOG_CYCLES: u32 = 32;
-/// Deadlines that one relay cycle can need: a cycle sends the next page only after a settled one.
+/// Deadlines that one relay cycle can need: it sends every due job at once, so one is enough and
+/// the others only bound a cycle that does not end.
 const CYCLE_DEADLINES: u32 = 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,7 +61,7 @@ struct CrashedCommit {
 struct RelayEvidence {
     dispatched: BTreeMap<CallId, u32>,
     deduplicated: BTreeMap<CallId, u32>,
-    drains: Vec<DrainedOutbox>,
+    drains: Vec<DrainedJobs>,
     /// Calls that no relay cycle and no read after the heal could settle.
     open_after_heal: Vec<CallId>,
     crashed_commits: Vec<CrashedCommit>,
@@ -187,13 +188,13 @@ impl DurableSimCluster {
             }
             DurableSimObservation::ReceiptLost => count(&mut self.evidence.receipt_losses),
             DurableSimObservation::ReplayRejected => count(&mut self.evidence.replay_rejections),
-            DurableSimObservation::OutboxDrained(drained) => self.evidence.drains.push(*drained),
+            DurableSimObservation::JobsDrained(drained) => self.evidence.drains.push(*drained),
             DurableSimObservation::Quarantined { .. }
             | DurableSimObservation::CreditStopped(_)
             | DurableSimObservation::Answered { .. }
             | DurableSimObservation::Woke { .. }
-            | DurableSimObservation::RemindersDrained(_) => {
-                panic!("C-05 sends no direct call and has no reminder, got {observation:?}")
+            | DurableSimObservation::WakesDrained(_) => {
+                panic!("C-05 sends no direct call and has no wake, got {observation:?}")
             }
         }
     }
@@ -220,7 +221,7 @@ impl DurableSimCluster {
         let recipient = self.recipient();
         let events = self
             .topology
-            .local(Peer::Caller, DurableSimInput::DrainOutbox { recipient });
+            .local(Peer::Caller, DurableSimInput::DrainJobs { recipient });
         self.record(&events);
         events
             .into_iter()
@@ -248,7 +249,7 @@ impl DurableSimCluster {
         self.advance_clock_by(CALL_DEADLINE + Duration::from_secs(1));
     }
 
-    /// Deliver until the started cycle, the `cycle`th of the run, has settled each publication.
+    /// Deliver until the started cycle, the `cycle`th of the run, has settled each delivery.
     fn finish_drain(&mut self, cycle: usize) -> Vec<PacketId> {
         let mut delivered = self.deliver_all_due();
         for _ in 0..CYCLE_DEADLINES {
@@ -295,7 +296,7 @@ impl DurableSimCluster {
         self.read_confirmed();
     }
 
-    /// Outbox deduplication needs a relay retry with a new attempt and a new sequence, which a
+    /// Job deduplication needs a relay retry with a new attempt and a new sequence, which a
     /// copied datagram does not have. Apply the first call, lose its acknowledgement, and retry.
     fn retry_first_call_after_lost_acknowledgement(&mut self, by: u64) -> CallId {
         let call = self.commit(by);
@@ -610,7 +611,7 @@ mod tests {
 
     fn healthy_report(seed: CampaignSeed) -> C05SimReport {
         let plan = plan_for(seed);
-        let report = run_c05_sim(seed, &plan, RecipientDedup::Token);
+        let report = run_c05_sim(seed, &plan, RecipientDedup::Job);
         judge(&plan, ExpectedSubstrate::Sim, &report.transcript)
             .and_then(|()| report.verify(seed))
             .unwrap_or_else(|violation| panic!("healthy C-05 must pass for {seed:?}: {violation}"));
@@ -704,15 +705,15 @@ mod tests {
             CampaignLaw::UncertainIsHonest
         );
         assert_eq!(
-            rejected(|report| report.evidence.drains[0].quarantined = 1),
+            rejected(|report| report.evidence.drains[0].exhausted = 1),
             CampaignLaw::AcknowledgedSurvivesRestart
         );
         assert_eq!(
-            rejected(|report| report.evidence.drains[0].dead_lettered = 1),
+            rejected(|report| report.evidence.drains[0].discarded = 1),
             CampaignLaw::AcknowledgedSurvivesRestart
         );
         assert_eq!(
-            rejected(|report| report.evidence.drains[0].fenced = 1),
+            rejected(|report| report.evidence.drains[0].unsettled = 1),
             CampaignLaw::AcknowledgedSurvivesRestart
         );
         assert_eq!(

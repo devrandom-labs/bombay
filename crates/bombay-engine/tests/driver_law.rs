@@ -1031,12 +1031,14 @@ async fn pure_initialization_panic_returns_surviving_behavior_and_retires_once()
         residual: (),
         disposition: Err(DriverError::InitializationPanicked(cause)),
         additional_failures,
+        retirement_panics,
     } = retirement
     else {
         panic!("initialization panic returns the complete surviving Behavior and native cause");
     };
     assert_eq!(initialized, 1);
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     assert_eq!(retirements.load(Ordering::SeqCst), 1);
     println!(
         "native fold cleanup: {:?}",
@@ -1636,6 +1638,7 @@ fn pure_initialization_panic_retires_before_acquiring_input() {
         residual: (),
         disposition: Err(DriverError::InitializationPanicked(_)),
         additional_failures,
+        retirement_panics,
     } = retirement
     else {
         panic!("initialization panic returns its surviving definition after retirement");
@@ -1643,6 +1646,7 @@ fn pure_initialization_panic_retires_before_acquiring_input() {
     assert_eq!(initialized, 1);
     assert_eq!(received_inputs, Vec::<u64>::new());
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     assert_eq!((next, custody), (0, ExecutionCustody::Released));
     assert_eq!(
         *execution_trace.lock().unwrap(),
@@ -1672,6 +1676,7 @@ fn pure_turn_panic_returns_native_cause_after_retirement() {
         residual: (),
         disposition: Err(DriverError::TransitionPanicked(cause)),
         additional_failures,
+        retirement_panics,
     } = retirement
     else {
         panic!("turn panic returns its surviving actor and original cause after retirement");
@@ -1679,6 +1684,7 @@ fn pure_turn_panic_returns_native_cause_after_retirement() {
     assert_eq!(initialized, 1);
     assert_eq!(received_inputs, [1]);
     assert!(additional_failures.is_empty());
+    assert!(retirement_panics.is_empty());
     assert_eq!((next, custody), (1, ExecutionCustody::Released));
     println!(
         "native fold cleanup: {:?}",

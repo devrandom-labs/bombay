@@ -6,34 +6,23 @@ mod application_support;
 
 use core::convert::Infallible;
 use core::fmt;
-use core::future::pending;
-use core::num::{NonZeroU32, NonZeroU64};
+use core::future::{Future, pending, ready};
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use application_support::{retired, retired_clean, within};
-#[cfg(feature = "axum")]
-use bombay::NoExposedActors;
 use bombay::durable::{
-    AssignedKeys, ConfiguredStore, Decision, Entities, EntityError, EntityRef, OutboxDelivery,
-    OutboxStreamAddressing, PrepareError, StoreConfig, StoreFaultEscalation,
+    CustomSnapshots, Decision, Entities, EntityError, EntityRef, PayloadRouter, PrepareError,
+    SagaJobs, StoreConfig, StoreFaultEscalation,
 };
 use bombay::entity::{DirectoryConfig, EntityCapacity};
 use bombay::ports::identity::{DeploymentId, PrincipalAid, ProtocolName, TenantId};
-use bombay::ports::outbox::{
-    ExternalEffectContract, FixedOutboxClock, OutboxDispatch, OutboxRelayConfig, OutboxTime,
-    OutboxTransportPort, OwnedOutboxRoute, OwnedStreamScope, PublicationAck,
-    PublicationConfirmation, PublicationOutcome, SystemOutboxClock,
-};
-use bombay::ports::placement::{InMemoryPlacementAuthority, StaticMembership};
+use bombay::ports::job::ManualPersistentClock;
 use bombay::prelude::*;
-use bombay::{
-    ActorFailureAssessment, ActorRegistration, AppSubsystem, ApplicationIdentity, DeferredApp,
-    DeferredSagaApp, HasAggregate, HostedSaga, Registrations, RetirementAssessment, StartupBuilder,
-    StartupContext,
-};
+use bombay::{ActorFailureAssessment, JobQueueRefusal, RetirementAssessment};
 use bombay_durable_drivers::fjall::FjallStore;
 use bombay_durable_drivers::memory::{
     InMemoryAllPos, InMemorySnapshotStore, InMemoryStore, InMemoryStoreError,
@@ -47,16 +36,17 @@ use mnesis_store::checkpoint::{
 };
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandWrite,
-    GuardedCommit, GuardedWrite, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
+    GuardedCommit, GuardedWrite, InboxError, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
     PolicyValue,
 };
 use mnesis_store::state::{Hydrated, SnapshotStore};
 use mnesis_store::table::{
-    AtomicCheckpointError, AtomicProjectionStore, ScopedTableBatch, StateTableStore, TableError,
+    AtomicCheckpointError, AtomicProjectionStore, ScopedTableBatch, StateTableStore,
+    TableBatchesError, TableError,
 };
 use mnesis_store::{
-    AllWatermarkStore, AppendError, JsonCodec, PendingBatch, PersistedEnvelope, RawEventStore,
-    SchemaVersion, Store, StreamKey, WakeSource, pending_envelope,
+    AllWatermarkStore, AppendError, PendingBatch, PersistedEnvelope, RawEventStore, SchemaVersion,
+    Store, StreamKey, WakeSource, pending_envelope,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -72,6 +62,14 @@ const FAULT_PAUSE_READ_ALL: u8 = 4;
 const FAULT_TRANSFER_AUTHORITY: u8 = 5;
 const FAULT_UNCERTAIN_REACTION_ONCE: u8 = 6;
 const FAULT_PREDECESSOR_FLUSH_ONCE: u8 = 7;
+/// The next authority transfer, which is a saga cursor's claim, arms [`FAULT_READ_ALL`].
+const FAULT_READ_ALL_AFTER_CLAIM: u8 = 8;
+/// The next authority transfer, which is a saga cursor's claim, arms [`FAULT_PAUSE_READ_ALL`].
+const FAULT_PAUSE_READ_ALL_AFTER_CLAIM: u8 = 9;
+/// What the key of every job queue's intake checkpoint starts with.
+const INTAKE_CHECKPOINT_PREFIX: &[u8] = b"bombay/durable/job-intake/v1\0";
+/// What the stream key of every named family on a dedicated store starts with.
+const FAMILY_STREAM_PREFIX: &[u8] = b"bombay/durable/family/v1\0";
 
 static REACTION_COUNTS: OnceLock<Mutex<BTreeMap<String, usize>>> = OnceLock::new();
 
@@ -112,12 +110,22 @@ macro_rules! await_ready {
 
 const fn assert_clone_and_debug<Val: Clone + fmt::Debug + Send + Sync + 'static>() {}
 const fn assert_durable_backend<Backend: DurableStoreBackend>() {}
-const fn assert_has_saga<Actors: HasSaga<FulfillmentSaga, Idx>, Idx>() {}
-#[cfg(feature = "axum")]
-const fn assert_no_exposed<Actors: NoExposedActors, Store, Id>(_: &App<Actors, Store, Id>) {}
 
 fn pname(raw: &str) -> ProtocolName {
     ProtocolName::try_from(Box::<str>::from(raw)).expect("protocol name")
+}
+
+/// The durable key format of entity `id` of `family` on a dedicated store.
+fn family_stream(family: &str, id: &str) -> StreamKey {
+    let family_len = u64::try_from(family.len()).expect("family len");
+    let key = [
+        FAMILY_STREAM_PREFIX,
+        &family_len.to_be_bytes(),
+        family.as_bytes(),
+        id.as_bytes(),
+    ]
+    .concat();
+    StreamKey::from_bytes(key)
 }
 
 fn count_of(counter: &AtomicUsize) -> usize {
@@ -131,13 +139,7 @@ fn make_ns(dep: &str, tenant: &str, family: &str, ctrl: &str) -> Namespace {
     Namespace::new(d, t, pname(family), c)
 }
 
-async fn start_ok<Actors: Registrations, Store: Send>(
-    app: App<Actors, Store>,
-) -> RunningApp<Actors, Store> {
-    within(app.start()).await.expect("app starts")
-}
-
-async fn retire_ok<Actors: Registrations, Store>(app: RunningApp<Actors, Store>) {
+async fn retire_ok(app: RunningApp) {
     let report = retired_clean(app).await;
     assert_eq!(
         report.internal_failures(),
@@ -145,9 +147,7 @@ async fn retire_ok<Actors: Registrations, Store>(app: RunningApp<Actors, Store>)
     );
 }
 
-fn startup_err<Actors: Registrations, Store>(
-    res: Result<RunningApp<Actors, Store>, StartupError>,
-) -> StartupError {
+fn startup_err<Started>(res: Result<Started, StartupError>) -> StartupError {
     let Err(err) = res else {
         panic!("expected StartupError");
     };
@@ -638,46 +638,79 @@ impl SagaCorrelator<InvoiceFollowUpSaga> for DirectoryCorrelator {
 }
 
 // =============================================================================
-// Outbox Transports, Custom Router, Probe Actor, Subsystem & StartupBuilder
+// Job Queues & Workers, Custom Router, Probe Actor, Subsystem & StartupBuilder
 // =============================================================================
 
-#[derive(Debug, thiserror::Error)]
-#[error("loopback transport error")]
-struct LoopbackTransportError;
+struct FulfillmentJobs;
+
+impl JobQueueSchema for FulfillmentJobs {
+    const NAME: &'static str = "fulfillment-jobs";
+    type Payload = FulfillmentIntent;
+}
+
+struct AuditJobs;
+
+impl JobQueueSchema for AuditJobs {
+    const NAME: &'static str = "audit-jobs";
+    type Payload = FulfillmentIntent;
+}
+
+struct InvoiceJobs;
+
+impl JobQueueSchema for InvoiceJobs {
+    const NAME: &'static str = "invoice-jobs";
+    type Payload = SendFollowUpNotice;
+}
+
+/// The queue of one saga with no other source.
+type SagaQueue<S, Q, Worker> =
+    JobQueueHosting<Q, Worker, (FedBy<S, SagaJobs<S, PayloadRouter>>, ())>;
+
+/// A queue that also takes up the commands of events already in the store.
+fn queue_of<Q: JobQueueSchema, Worker: JobWorker<Q>>(worker: Worker) -> JobQueueHosting<Q, Worker> {
+    let timings = JobTimings::standard(Duration::from_secs(30)).expect("a whole attempt timeout");
+    JobQueueHosting::new(worker, timings).intake_start(IntakeStart::Beginning)
+}
+
+fn fulfillment_queue<Worker: JobWorker<FulfillmentJobs>>(
+    worker: Worker,
+) -> JobQueueHosting<FulfillmentJobs, Worker> {
+    queue_of(worker)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TransportGate {
+enum WorkerGate {
     Blocked,
     Open,
 }
 
 #[derive(Clone)]
-struct LoopbackPaymentTransport {
+struct LoopbackPaymentWorker {
     payments: Arc<OnceLock<Entities<PaymentLedger>>>,
     dispatched: Arc<Mutex<Vec<FulfillmentIntent>>>,
     arrived: Arc<Notify>,
-    gate_rx: watch::Receiver<TransportGate>,
+    gate_rx: watch::Receiver<WorkerGate>,
 }
 
-impl LoopbackPaymentTransport {
-    fn open() -> (Self, watch::Sender<TransportGate>, Arc<Notify>) {
-        Self::with_gate(TransportGate::Open)
+impl LoopbackPaymentWorker {
+    fn open() -> (Self, watch::Sender<WorkerGate>, Arc<Notify>) {
+        Self::with_gate(WorkerGate::Open)
     }
 
-    fn blocked() -> (Self, watch::Sender<TransportGate>, Arc<Notify>) {
-        Self::with_gate(TransportGate::Blocked)
+    fn blocked() -> (Self, watch::Sender<WorkerGate>, Arc<Notify>) {
+        Self::with_gate(WorkerGate::Blocked)
     }
 
-    fn with_gate(initial: TransportGate) -> (Self, watch::Sender<TransportGate>, Arc<Notify>) {
+    fn with_gate(initial: WorkerGate) -> (Self, watch::Sender<WorkerGate>, Arc<Notify>) {
         let (gate_tx, gate_rx) = watch::channel(initial);
         let arrived = Arc::new(Notify::new());
-        let transport = Self {
+        let worker = Self {
             payments: Arc::default(),
             dispatched: Arc::default(),
             arrived: Arc::clone(&arrived),
             gate_rx,
         };
-        (transport, gate_tx, arrived)
+        (worker, gate_tx, arrived)
     }
 
     fn attach_payments(&self, entities: Entities<PaymentLedger>) {
@@ -688,86 +721,67 @@ impl LoopbackPaymentTransport {
         let guard = self.dispatched.lock();
         guard.len()
     }
+
+    /// The orders whose charge this worker ran, in the order it ran them.
+    fn dispatched_orders(&self) -> Vec<String> {
+        let guard = self.dispatched.lock();
+        guard
+            .iter()
+            .map(|FulfillmentIntent::ChargeOrder { order_id, .. }| order_id.clone())
+            .collect()
+    }
 }
 
-impl OutboxTransportPort for LoopbackPaymentTransport {
-    type Error = LoopbackTransportError;
+impl JobWorker<FulfillmentJobs> for LoopbackPaymentWorker {
+    type Error = EntityError<PaymentLedger>;
 
-    async fn publish(&self, dispatch: &OutboxDispatch) -> Result<PublicationOutcome, Self::Error> {
+    async fn run(&self, attempt: JobAttempt<FulfillmentIntent>) -> Result<JobOutcome, Self::Error> {
         self.arrived.notify_one();
         let mut gate = self.gate_rx.clone();
-        while *gate.borrow_and_update() == TransportGate::Blocked {
+        while *gate.borrow_and_update() == WorkerGate::Blocked {
             if gate.changed().await.is_err() {
                 break;
             }
         }
-        let decoded: FulfillmentIntent =
-            serde_json::from_slice(dispatch.intent().payload()).expect("valid intent json");
+        let intent = attempt.payload().clone();
         {
             let mut guard = self.dispatched.lock();
-            guard.push(decoded.clone());
+            guard.push(intent.clone());
         }
         if let Some(payments) = self.payments.get() {
-            let FulfillmentIntent::ChargeOrder { order_id, cents } = decoded;
-            let delivery = OutboxDelivery {
-                token: dispatch.intent().token(),
-                payload: dispatch.intent().payload(),
-            };
+            let FulfillmentIntent::ChargeOrder { order_id, cents } = intent;
             let target = payments.get(order_id.clone());
             let _delivered = target
-                .deliver_outbox(delivery, CapturePayment { order_id, cents })
-                .await
-                .expect("recipient payment delivery");
+                .handle_job(attempt.delivery(), CapturePayment { order_id, cents })
+                .await?;
         }
-        let confirmation = match dispatch.intent().route() {
-            OwnedOutboxRoute::Durable { .. } => PublicationConfirmation::RecipientCommitted,
-            OwnedOutboxRoute::External { .. } => PublicationConfirmation::ExternalEffectConfirmed,
-        };
-        Ok(PublicationOutcome::Confirmed(confirmation))
+        Ok(JobOutcome::Done)
     }
 }
 
 #[derive(Clone, Copy, Default)]
-struct NoopTransport;
+struct NoopWorker;
 
-impl OutboxTransportPort for NoopTransport {
-    type Error = LoopbackTransportError;
+impl<Q: JobQueueSchema> JobWorker<Q> for NoopWorker {
+    type Error = Infallible;
 
-    fn publish(
+    fn run(
         &self,
-        _dispatch: &OutboxDispatch,
-    ) -> impl core::future::Future<Output = Result<PublicationOutcome, Self::Error>> + Send {
-        core::future::ready(Ok(PublicationOutcome::Confirmed(
-            PublicationConfirmation::ExternalEffectConfirmed,
-        )))
+        _attempt: JobAttempt<Q::Payload>,
+    ) -> impl Future<Output = Result<JobOutcome, Infallible>> + Send {
+        ready(Ok(JobOutcome::Done))
     }
 }
 
-#[derive(Clone, Debug)]
-struct DurablePaymentRouter {
-    deployment: Arc<str>,
-}
+/// Keeps one live charge per order.
+#[derive(Clone, Copy, Debug)]
+struct ChargePerOrderRouter;
 
-impl DurablePaymentRouter {
-    fn new(deployment: &str) -> Self {
-        Self {
-            deployment: Arc::from(deployment),
-        }
-    }
-}
-
-impl SagaRouter<FulfillmentSaga> for DurablePaymentRouter {
-    fn route(&self, command: &FulfillmentIntent) -> OwnedOutboxRoute {
-        let FulfillmentIntent::ChargeOrder { order_id, .. } = command;
-        let recipient = OwnedStreamScope::new(
-            Arc::clone(&self.deployment),
-            "payments",
-            order_id.as_bytes(),
-        );
-        OwnedOutboxRoute::Durable {
-            recipient,
-            acknowledgement: PublicationAck::RecipientCommitted,
-        }
+impl SagaRouter<FulfillmentSaga, FulfillmentJobs> for ChargePerOrderRouter {
+    fn route(&self, command: FulfillmentIntent) -> JobDraft<FulfillmentJobs> {
+        let FulfillmentIntent::ChargeOrder { order_id, .. } = &command;
+        let key = UniqueKey::new(order_id.as_bytes()).expect("a valid unique key");
+        JobDraft::new(command).unique(key)
     }
 }
 
@@ -781,46 +795,12 @@ impl ProbeActor {
     }
 }
 
-struct SagaProbeSubsystem;
-
-impl<Actors, Store, Identity, Idx> AppSubsystem<Actors, Store, Identity, Idx> for SagaProbeSubsystem
-where
-    Actors: Registrations<Identity>,
-    Actors::Entries: HasSaga<FulfillmentSaga, Idx>,
-    Store: Clone + Send + 'static,
-    Identity: ApplicationIdentity,
-{
-    type Installed = DeferredApp<ProbeActor, ActorRegistration, Actors, Store, Identity>;
-
-    fn install(self, app: App<Actors, Store, Identity>) -> Self::Installed {
-        app.actor_with(|ctx| ProbeActor(Some(ctx.saga::<FulfillmentSaga, Idx>())))
-    }
-}
-
-type BuiltFulfillmentHosting =
-    SagaHosting<FulfillmentSaga, NoopTransport, (SagaReactionArm<OrderEvent>, ())>;
-
-struct FulfillmentSagaBuilder;
-
-impl<Actors, Store, Identity, Idx> StartupBuilder<Actors, Store, Identity, Idx>
-    for FulfillmentSagaBuilder
-where
-    Actors: Registrations<Identity> + HasAggregate<OrderLedger, Idx>,
-    Identity: ApplicationIdentity,
-{
-    type Registration = BuiltFulfillmentHosting;
-
-    fn build(self, ctx: &StartupContext<'_, Actors, Store, Identity>) -> Self::Registration {
-        let _orders: Entities<OrderLedger> = ctx.entities::<OrderLedger, Idx>();
-        SagaHosting::new(FulfillmentSaga, pname("built-fulfillment"), NoopTransport)
-            .react_from_family::<OrderEvent, 0>(pname("orders"))
-    }
-}
-
 // =============================================================================
 // Fault-Injecting DurableStoreBackend Wrapper
 // =============================================================================
 
+/// A store that injects one fault. Checkpoint faults hit the saga cursor alone and leave the
+/// checkpoint of the queue's intake untouched.
 struct FaultyStore {
     inner: InMemoryStore,
     mode: Arc<AtomicU8>,
@@ -843,15 +823,20 @@ impl FaultyStore {
     }
 }
 
+fn is_intake_checkpoint(id: &impl Id) -> bool {
+    id.as_ref().starts_with(INTAKE_CHECKPOINT_PREFIX)
+}
+
 type MemPos = InMemoryAllPos;
 type Batch<'a> = PendingBatch<'a>;
 type MemRes<Val> = Result<Val, InMemoryStoreError>;
 type MemApp<Val> = Result<Val, AppendError<InMemoryStoreError>>;
-type AuthRes = MemRes<AuthorityChange>;
+type MemInbox<Val> = Result<Val, InboxError<InMemoryStoreError>>;
+type AuthRes = MemInbox<AuthorityChange>;
 type CmdRes = MemApp<CommandCommit<MemPos>>;
-type PolRes = MemRes<PolicyRead<MemPos>>;
+type PolRes = MemInbox<PolicyRead<MemPos>>;
 type OptRev = Option<PolicyRevision>;
-type PolChg = MemRes<PolicyChange>;
+type PolChg = MemInbox<PolicyChange>;
 type GrdRes = MemApp<GuardedCommit<MemPos>>;
 type HydRes = MemRes<CheckpointHydrated<Vec<u8>, MemPos>>;
 type CkptW<'a> = CheckpointWrite<'a, Vec<u8>, MemPos>;
@@ -899,13 +884,28 @@ impl WakeSource for FaultyStore {
 
 impl CommandInbox for FaultyStore {
     async fn transfer_authority(&self, s: &StreamKey, e: Option<NonZeroU64>) -> AuthRes {
-        if self.mode.load(Ordering::Acquire) == FAULT_TRANSFER_AUTHORITY {
-            return Err(InMemoryStoreError::GlobalSeqOverflow);
+        let armed = match self.mode.load(Ordering::Acquire) {
+            FAULT_TRANSFER_AUTHORITY => {
+                return Err(InboxError::from_store(
+                    InMemoryStoreError::GlobalSeqOverflow,
+                ));
+            }
+            FAULT_READ_ALL_AFTER_CLAIM => Some(FAULT_READ_ALL),
+            FAULT_PAUSE_READ_ALL_AFTER_CLAIM => Some(FAULT_PAUSE_READ_ALL),
+            _ => None,
+        };
+        let changed = self.inner.transfer_authority(s, e).await;
+        if let Some(fault) = armed {
+            self.mode.store(fault, Ordering::Release);
         }
-        self.inner.transfer_authority(s, e).await
+        changed
     }
 
-    async fn lookup_command(&self, s: &StreamKey, k: CommandKey) -> MemRes<CommandLookup<MemPos>> {
+    async fn lookup_command(
+        &self,
+        s: &StreamKey,
+        k: CommandKey,
+    ) -> MemInbox<CommandLookup<MemPos>> {
         self.inner.lookup_command(s, k).await
     }
 
@@ -969,7 +969,7 @@ impl CheckpointStore<Vec<u8>, MemPos> for FaultyStore {
     type Error = InMemoryStoreError;
 
     async fn hydrate_checkpoint(&self, id: &impl Id, v: NonZeroU32) -> HydRes {
-        if self.mode.load(Ordering::Acquire) == FAULT_PAUSE_HYDRATE {
+        if self.mode.load(Ordering::Acquire) == FAULT_PAUSE_HYDRATE && !is_intake_checkpoint(id) {
             self.paused.notify_one();
             pending::<()>().await;
         }
@@ -977,6 +977,9 @@ impl CheckpointStore<Vec<u8>, MemPos> for FaultyStore {
     }
 
     async fn commit_checkpoint(&self, id: &impl Id, w: CkptW<'_>) -> CkptRes {
+        if is_intake_checkpoint(id) {
+            return self.inner.commit_checkpoint(id, w).await;
+        }
         if self.mode.load(Ordering::Acquire) == FAULT_COMMIT_CKPT {
             return Err(CheckpointError::Store(InMemoryStoreError::CorruptVersion));
         }
@@ -1049,6 +1052,17 @@ impl StateTableStore for FaultyStore {
     ) -> Result<CommittedBatch, TableError<Self::Error>> {
         self.inner.commit_table_batch(table, batch).await
     }
+
+    async fn commit_table_batches(
+        &self,
+        tables: &[ScopedTableBatch<'_>],
+    ) -> Result<Vec<CommittedBatch>, TableBatchesError<Self::Error>> {
+        self.inner.commit_table_batches(tables).await
+    }
+
+    fn point_lock_keys(&self) -> Option<NonZeroUsize> {
+        self.inner.point_lock_keys()
+    }
 }
 
 impl AtomicProjectionStore<MemPos> for FaultyStore {
@@ -1110,7 +1124,7 @@ fn fail_closed_cfg<Backend>(store: Store<Backend>) -> StoreConfig<Backend> {
 }
 
 fn assert_error_shapes(prep: Option<&PrepareError>, ent: Option<&EntityError<FulfillmentSaga>>) {
-    if let Some(PrepareError::IntentEncode(cause)) = prep {
+    if let Some(PrepareError::Event(cause)) = prep {
         assert_ne!(cause.to_string(), "");
     }
     if let Some(EntityError::UncertainReaction {
@@ -1127,23 +1141,18 @@ fn assert_error_shapes(prep: Option<&PrepareError>, ent: Option<&EntityError<Ful
 
 #[test]
 fn public_saga_exports_variants_router_correlator_and_error_shapes() {
-    type Reactions = (SagaReactionArm<OrderEvent>, ());
-    type Hosting = SagaHosting<FulfillmentSaga, NoopTransport, Reactions>;
-    type Slot = HostedSaga<Hosting, InMemoryStore, JsonCodec>;
-
     assert_durable_backend::<InMemoryStore>();
     assert_durable_backend::<FjallStore>();
     assert_durable_backend::<FaultyStore>();
-    assert_has_saga::<(Slot, ()), bombay::behavior::Here>();
     assert_clone_and_debug::<SagaRef<FulfillmentSaga>>();
     assert_clone_and_debug::<SagaCursorView>();
     assert_clone_and_debug::<SagaRefusalSummary>();
     assert_clone_and_debug::<SagaCursorStatus>();
     assert_clone_and_debug::<IdentityCorrelator>();
-    assert_clone_and_debug::<FamilySagaRouter>();
+    assert_clone_and_debug::<PayloadRouter>();
     assert_error_shapes(None, None);
 
-    let cad = SagaHosting::<FulfillmentSaga, NoopTransport>::DEFAULT_CHECKPOINT_CADENCE;
+    let cad = SagaHosting::<FulfillmentSaga>::DEFAULT_CHECKPOINT_CADENCE;
     assert_eq!(cad.get(), 64);
     let id_corr = IdentityCorrelator;
     assert_eq!(
@@ -1152,18 +1161,23 @@ fn public_saga_exports_variants_router_correlator_and_error_shapes() {
     );
 
     let fam = pname("fulfillment");
-    let router = FamilySagaRouter::new(&fam);
     let cmd = FulfillmentIntent::ChargeOrder {
         order_id: "ord-9".to_owned(),
         cents: 50,
     };
-    let route = SagaRouter::<FulfillmentSaga>::route(&router, &cmd);
+    let routed: JobDraft<FulfillmentJobs> =
+        SagaRouter::<FulfillmentSaga, _>::route(&PayloadRouter, cmd.clone());
     assert_eq!(
-        route,
-        OwnedOutboxRoute::External {
-            destination: Arc::from(b"fulfillment".as_slice()),
-            contract: ExternalEffectContract::Idempotent,
-        }
+        format!("{routed:?}"),
+        format!("{:?}", JobDraft::<FulfillmentJobs>::new(cmd.clone()))
+    );
+    let order_key = UniqueKey::new(b"ord-9".as_slice()).expect("unique key");
+    assert_eq!(
+        format!("{:?}", ChargePerOrderRouter.route(cmd.clone())),
+        format!(
+            "{:?}",
+            JobDraft::<FulfillmentJobs>::new(cmd).unique(order_key)
+        )
     );
 
     assert_ne!(SagaCursorStatus::CatchingUp, SagaCursorStatus::Active);
@@ -1182,10 +1196,12 @@ fn public_saga_exports_variants_router_correlator_and_error_shapes() {
     };
     assert_eq!(view.clone().last_refusal, Some(summary));
 
-    let clock = FixedOutboxClock::new(OutboxTime::from_unix_millis(1_000));
-    let configured = SagaHosting::new(FulfillmentSaga, fam.clone(), NoopTransport)
-        .with_router(DurablePaymentRouter::new("local"))
-        .with_outbox_driver(clock, OutboxRelayConfig::standard())
+    let clock = ManualPersistentClock::starting_at(PersistentTimestamp::from_unix_millis(1_000));
+    let configured = SagaHosting::new(FulfillmentSaga, fam.clone())
+        .on_queue_with(
+            fulfillment_queue(NoopWorker).clock(clock.clock()),
+            ChargePerOrderRouter,
+        )
         .checkpoint_every(NonZeroU64::MIN)
         .capacity(EntityCapacity::standard())
         .directory(DirectoryConfig::default())
@@ -1200,13 +1216,14 @@ fn public_saga_exports_variants_router_correlator_and_error_shapes() {
 // =============================================================================
 
 async fn seed_initial_order<B: DurableStoreBackend>(store: Store<B>, order_id: &str) {
-    let app = start_ok(
-        App::new()
-            .store(store)
-            .actor(OrderLedger.family(pname("orders"))),
-    )
-    .await;
-    place_order(app.entity(order_id), order_id, 450).await;
+    let mut app = within(App::begin().store(store).open())
+        .await
+        .expect("app starts");
+    let handles = within(app.entity(OrderLedger.family(pname("orders"))))
+        .await
+        .expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
+    place_order(handles.get(order_id), order_id, 450).await;
     retire_ok(app).await;
 }
 
@@ -1239,53 +1256,63 @@ async fn assert_barrier_caught_up(saga: &SagaRef<FulfillmentSaga>, first_id: &st
     );
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn verify_choreography_on_backend<B: DurableStoreBackend>(store: Store<B>, prefix: &str) {
     let first_id = format!("{prefix}-1");
     let second_id = format!("{prefix}-2");
     seed_initial_order(store.clone(), &first_id).await;
-    let (transport, gate_tx, arrived) = LoopbackPaymentTransport::blocked();
-    let saga_transport = transport.clone();
+    let (worker, gate_tx, arrived) = LoopbackPaymentWorker::blocked();
 
-    let builder = App::new()
-        .store(store.clone())
-        .actor(OrderLedger.family(pname("orders")))
-        .actor(PaymentLedger.family(pname("payments")))
-        .saga_with(move |ctx| {
-            saga_transport.attach_payments(ctx.entities::<PaymentLedger, _>());
-            SagaHosting::new(FulfillmentSaga, pname("fulfillment"), saga_transport)
-                .with_router(DurablePaymentRouter::new("local"))
-                .with_outbox_driver(SystemOutboxClock, OutboxRelayConfig::standard())
+    let mut app = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("app starts");
+    let orders = within(app.entity(OrderLedger.family(pname("orders"))))
+        .await
+        .expect("app starts");
+    let payments = within(app.entity(PaymentLedger.family(pname("payments"))))
+        .await
+        .expect("app starts");
+    worker.attach_payments(payments.clone());
+    let saga: SagaRef<FulfillmentSaga> = within(
+        app.saga(
+            SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+                .on_queue_with(fulfillment_queue(worker.clone()), ChargePerOrderRouter)
                 .idle_passivate_after(Duration::from_secs(30))
                 .snapshot_every(NonZeroU64::MIN)
                 .react_from_family::<OrderEvent, 0>(pname("orders"))
-                .react_from_family_events::<PaymentEvent, 0>(pname("payments"), &["PaymentSettled"])
-        })
-        .install(SagaProbeSubsystem);
-    #[cfg(feature = "axum")]
-    assert_no_exposed(&builder);
-
-    let app = start_ok(builder).await;
-    let saga: SagaRef<FulfillmentSaga> = app.saga();
+                .react_from_family_events::<PaymentEvent, 0>(
+                    pname("payments"),
+                    &["PaymentSettled"],
+                ),
+        ),
+    )
+    .await
+    .expect("app starts");
+    let probe: ActorRef<ProbeActor> = within(app.actor(ProbeActor(Some(saga.clone()))))
+        .await
+        .expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
     assert_barrier_caught_up(&saga, &first_id).await;
-    let probe: ActorRef<ProbeActor> = app.actor();
     assert_eq!(within(probe.observed_processed()).await.expect("probe"), 1);
 
     within(arrived.notified()).await;
-    let _opened = gate_tx.send_replace(TransportGate::Open);
+    let _opened = gate_tx.send_replace(WorkerGate::Open);
     await_ready!(saga.processed_count() == 2);
-    assert_completed_order_and_payment(&app, &saga, &transport, &first_id).await;
-    verify_filtered_noise_and_second_order(&store, app, &saga, &transport, &first_id, &second_id)
+    assert_completed_order_and_payment(&payments, &saga, &worker, &first_id).await;
+    verify_filtered_noise_and_second_order(&store, &orders, &saga, &worker, &first_id, &second_id)
         .await;
+    retire_ok(app).await;
 }
 
-async fn assert_completed_order_and_payment<Actors, Store, PayIdx>(
-    app: &RunningApp<Actors, Store>,
+async fn assert_completed_order_and_payment(
+    payments: &Entities<PaymentLedger>,
     saga: &SagaRef<FulfillmentSaga>,
-    transport: &LoopbackPaymentTransport,
+    worker: &LoopbackPaymentWorker,
     first_id: &str,
-) where
-    Actors: Registrations + HasAggregate<PaymentLedger, PayIdx>,
-{
+) {
     let completed = within(saga.entity(first_id).state()).await.expect("ord-1");
     assert_eq!(
         completed,
@@ -1295,7 +1322,7 @@ async fn assert_completed_order_and_payment<Actors, Store, PayIdx>(
             transitions: 2,
         }
     );
-    let paid = within(app.entity::<PaymentLedger, _>(first_id).state())
+    let paid = within(payments.get(first_id).state())
         .await
         .expect("payment ord-1");
     assert_eq!(
@@ -1305,30 +1332,26 @@ async fn assert_completed_order_and_payment<Actors, Store, PayIdx>(
             settlements: 1,
         }
     );
-    assert_eq!(transport.dispatched_count(), 1);
+    assert_eq!(worker.dispatched_count(), 1);
 }
 
-async fn verify_filtered_noise_and_second_order<B, Actors, OrdIdx>(
+async fn verify_filtered_noise_and_second_order<B: DurableStoreBackend>(
     store: &Store<B>,
-    app: RunningApp<Actors, ConfiguredStore<B>>,
+    orders: &Entities<OrderLedger>,
     saga: &SagaRef<FulfillmentSaga>,
-    transport: &LoopbackPaymentTransport,
+    worker: &LoopbackPaymentWorker,
     first_id: &str,
     second_id: &str,
-) where
-    B: DurableStoreBackend,
-    Actors: Registrations + HasAggregate<OrderLedger, OrdIdx>,
-{
-    let audit_stream = OutboxStreamAddressing::DedicatedFamily(pname("payments"))
-        .stream_key_for_entity_id(b"audit-noise");
+) {
+    let audit_stream = family_stream("payments", "audit-noise");
     append_raw(store, &audit_stream, "PaymentAuditLogged", b"corrupt-json").await;
-    let note_res = within(app.entity::<OrderLedger, _>(first_id).handle(AddOrderNote {
+    let note_res = within(orders.get(first_id).handle(AddOrderNote {
         note: "gift-wrap".to_owned(),
     }))
     .await;
     assert!(matches!(note_res, Ok(Decision::Changed(_))));
 
-    place_order(app.entity(second_id), second_id, 300).await;
+    place_order(orders.get(second_id), second_id, 300).await;
     await_ready!(
         within(saga.entity(second_id).state())
             .await
@@ -1338,62 +1361,59 @@ async fn verify_filtered_noise_and_second_order<B, Actors, OrdIdx>(
     );
     assert_eq!(saga.unmapped_correlation_count(), 0);
     assert_eq!(saga.rejected_count(), 0);
-    assert_eq!(transport.dispatched_count(), 2);
-    retire_ok(app).await;
+    assert_eq!(worker.dispatched_count(), 2);
 }
 
-async fn verify_deferred_built_and_prepared(store: Store<InMemoryStore>, first_id: &str) {
+async fn verify_custom_snapshots_and_the_open_phase(store: Store<InMemoryStore>, first_id: &str) {
     type AuditReactions = (SagaReactionArm<OrderEvent>, ());
     type CustomSnap = InMemorySnapshotStore<FulfillmentState, Version>;
     type AuditHosting = SagaHosting<
         AuditSaga,
-        NoopTransport,
+        SagaQueue<AuditSaga, AuditJobs, NoopWorker>,
         AuditReactions,
         IdentityCorrelator,
-        FamilySagaRouter,
-        bombay::durable::CustomSnapshots<CustomSnap>,
+        CustomSnapshots<CustomSnap>,
     >;
-    type DefAuditApp<Actors, Store, Id> =
-        DeferredSagaApp<AuditHosting, InMemoryStore, JsonCodec, Actors, Store, Id>;
 
     let snap_store = InMemorySnapshotStore::<FulfillmentState, Version>::new();
-    let base = App::new()
-        .store(store)
-        .actor(OrderLedger.family(pname("orders")))
-        .saga_built(FulfillmentSagaBuilder);
-    let deferred: DefAuditApp<_, _, _> = base.saga_with(move |ctx| {
-        let _orders: Entities<OrderLedger> = ctx.entities::<OrderLedger, _>();
-        let _earlier: SagaRef<FulfillmentSaga> = ctx.saga();
-        SagaHosting::new(AuditSaga, pname("audit-saga"), NoopTransport)
-            .snapshot_every_with(NonZeroU64::MIN, snap_store)
-            .react_from_family::<OrderEvent, 0>(pname("orders"))
-    });
-    #[cfg(feature = "axum")]
-    assert_no_exposed(&deferred);
-
-    let prepared: PreparedApp<_, _, _> = within(deferred.start_unexposed())
+    let mut app = within(App::begin().store(store).open())
         .await
-        .expect("prepared app");
-    let prep_fulfill: SagaRef<FulfillmentSaga> = prepared.saga();
-    let prep_audit: SagaRef<AuditSaga> = prepared.saga();
-    assert_eq!(prep_fulfill.status(), SagaCursorStatus::Active);
-    assert_eq!(prep_audit.status(), SagaCursorStatus::Active);
-    let exposed = within(prepared.expose_mesh()).await.expect("expose");
+        .expect("open app");
+    within(app.entity(OrderLedger.family(pname("orders"))))
+        .await
+        .expect("open app");
+    let fulfilment: SagaRef<FulfillmentSaga> = within(
+        app.saga(
+            SagaHosting::new(FulfillmentSaga, pname("built-fulfillment"))
+                .on_queue(fulfillment_queue(NoopWorker))
+                .react_from_family::<OrderEvent, 0>(pname("orders")),
+        ),
+    )
+    .await
+    .expect("open app");
+    let hosting: AuditHosting = SagaHosting::new(AuditSaga, pname("audit-saga"))
+        .on_queue(queue_of::<AuditJobs, _>(NoopWorker))
+        .snapshot_every_with(NonZeroU64::MIN, snap_store)
+        .react_from_family::<OrderEvent, 0>(pname("orders"));
+    let audit: SagaRef<AuditSaga> = within(app.saga(hosting)).await.expect("open app");
+    assert_eq!(fulfilment.status(), SagaCursorStatus::Active);
+    assert_eq!(audit.status(), SagaCursorStatus::Active);
+    let app = within(app.ready()).await.expect("ready app");
     assert_eq!(
-        within(exposed.saga::<AuditSaga, _>().entity(first_id).state())
+        within(audit.entity(first_id).state())
             .await
             .expect("audit ord-1")
             .stage,
         FulfillmentStage::OrderCompleted
     );
-    retire_ok(exposed).await;
+    retire_ok(app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn multi_family_choreography_catch_up_outbox_delivery_and_deferred_wiring_across_backends() {
+async fn multi_family_choreography_catch_up_job_delivery_and_deferred_wiring_across_backends() {
     let mem = Store::new(InMemoryStore::new());
     verify_choreography_on_backend(mem.clone(), "choreo-mem").await;
-    verify_deferred_built_and_prepared(mem, "choreo-mem-1").await;
+    verify_custom_snapshots_and_the_open_phase(mem, "choreo-mem-1").await;
 
     let dir = tempdir().expect("tempdir");
     let fj_one = FjallStore::builder(dir.path()).open().expect("open fjall");
@@ -1405,33 +1425,35 @@ async fn multi_family_choreography_catch_up_outbox_delivery_and_deferred_wiring_
     let fj_two = FjallStore::builder(dir.path())
         .open()
         .expect("reopen fjall");
-    let (reopen_tx, _gate, _arrived) = LoopbackPaymentTransport::open();
-    let reopened = start_ok(
-        App::new()
-            .store(Store::new(fj_two.clone()))
-            .actor(OrderLedger.family(pname("orders")))
-            .saga(
-                SagaHosting::new(FulfillmentSaga, pname("fulfillment"), reopen_tx.clone())
-                    .snapshot_every(NonZeroU64::MIN)
-                    .react_from_family::<OrderEvent, 0>(pname("orders"))
-                    .react_from_family_events::<PaymentEvent, 0>(
-                        pname("payments"),
-                        &["PaymentSettled"],
-                    ),
-            ),
-    )
-    .await;
-    assert_eq!(reactions_for_prefix("choreo-fjall-"), 0);
-    assert_eq!(reopen_tx.dispatched_count(), 0);
-    let persisted = within(
-        reopened
-            .saga::<FulfillmentSaga, _>()
-            .entity("choreo-fjall-2")
-            .state(),
+    let (reopen_tx, _gate, _arrived) = LoopbackPaymentWorker::open();
+    let mut reopened = within(App::begin().store(Store::new(fj_two.clone())).open())
+        .await
+        .expect("app starts");
+    within(reopened.entity(OrderLedger.family(pname("orders"))))
+        .await
+        .expect("app starts");
+    let fulfillment_saga = within(
+        reopened.saga(
+            SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+                .on_queue(fulfillment_queue(reopen_tx.clone()))
+                .snapshot_every(NonZeroU64::MIN)
+                .react_from_family::<OrderEvent, 0>(pname("orders"))
+                .react_from_family_events::<PaymentEvent, 0>(
+                    pname("payments"),
+                    &["PaymentSettled"],
+                ),
+        ),
     )
     .await
-    .expect("rehydrated choreo-fjall-2");
+    .expect("app starts");
+    let reopened = within(reopened.ready()).await.expect("app starts");
+    assert_eq!(reactions_for_prefix("choreo-fjall-"), 0);
+    assert_eq!(reopen_tx.dispatched_count(), 0);
+    let persisted = within(fulfillment_saga.entity("choreo-fjall-2").state())
+        .await
+        .expect("rehydrated choreo-fjall-2");
     assert_eq!(persisted.stage, FulfillmentStage::OrderCompleted);
+    drop(fulfillment_saga);
     retire_ok(reopened).await;
     fj_two.close().await.expect("close reopened fjall");
 }
@@ -1440,30 +1462,37 @@ async fn multi_family_choreography_catch_up_outbox_delivery_and_deferred_wiring_
 // Scenario 2: Crash-Safe 0x05 PolicyInbox Deduplication & UncertainReaction Retry
 // =============================================================================
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn verify_crash_replay_0x05_deduplication() {
     let store = Store::new(InMemoryStore::new());
     let cad = NonZeroU64::new(64).expect("64");
-    let (tx_one, _gate_one, _arr_one) = LoopbackPaymentTransport::open();
-    let app_one = start_ok(
-        App::new()
-            .store(store.clone())
-            .actor(OrderLedger.family(pname("orders")))
-            .saga(
-                SagaHosting::new(FulfillmentSaga, pname("fulfillment"), tx_one.clone())
-                    .checkpoint_every(cad)
-                    .react_from_family::<OrderEvent, 0>(pname("orders")),
-            ),
+    let (tx_one, _gate_one, _arr_one) = LoopbackPaymentWorker::open();
+    let mut app_one = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("app starts");
+    let handles = within(app_one.entity(OrderLedger.family(pname("orders"))))
+        .await
+        .expect("app starts");
+    let saga_one = within(
+        app_one.saga(
+            SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+                .on_queue(fulfillment_queue(tx_one.clone()))
+                .checkpoint_every(cad)
+                .react_from_family::<OrderEvent, 0>(pname("orders")),
+        ),
     )
-    .await;
-    let saga_one: SagaRef<FulfillmentSaga> = app_one.saga();
-    place_order(app_one.entity("crash05-ord"), "crash05-ord", 700).await;
+    .await
+    .expect("app starts");
+    let app_one = within(app_one.ready()).await.expect("app starts");
+    place_order(handles.get("crash05-ord"), "crash05-ord", 700).await;
     await_ready!(saga_one.processed_count() == 1);
     await_ready!(tx_one.dispatched_count() == 1);
 
-    let origin_stream = OutboxStreamAddressing::DedicatedFamily(pname("orders"))
-        .stream_key_for_entity_id(b"crash05-ord");
-    let saga_stream = OutboxStreamAddressing::DedicatedFamily(pname("fulfillment"))
-        .stream_key_for_entity_id(b"crash05-ord");
+    let origin_stream = family_stream("orders", "crash05-ord");
+    let saga_stream = family_stream("fulfillment", "crash05-ord");
     let persisted = read_first_envelope(&store, &origin_stream).await;
     let exact_key = expected_reaction_command_key(&origin_stream, &persisted);
     assert_eq!(exact_key.id[0], 0x05);
@@ -1489,22 +1518,32 @@ async fn verify_crash_replay_0x05_deduplication() {
     drop(app_one);
     reset_reactions_for_prefix("crash05-");
     verify_successor_replays_from_receipt(store, cad).await;
+    assert_eq!(tx_one.dispatched_orders(), ["crash05-ord"]);
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn verify_successor_replays_from_receipt(store: Store<InMemoryStore>, cad: NonZeroU64) {
-    let (tx_two, _gate_two, _arr_two) = LoopbackPaymentTransport::open();
-    let app_two = start_ok(
-        App::new()
-            .store(store)
-            .actor(OrderLedger.family(pname("orders")))
-            .saga(
-                SagaHosting::new(FulfillmentSaga, pname("fulfillment"), tx_two.clone())
-                    .checkpoint_every(cad)
-                    .react_from_family::<OrderEvent, 0>(pname("orders")),
-            ),
+    let (tx_two, _gate_two, _arr_two) = LoopbackPaymentWorker::open();
+    let mut app_two = within(App::begin().store(store).open())
+        .await
+        .expect("app starts");
+    let handles = within(app_two.entity(OrderLedger.family(pname("orders"))))
+        .await
+        .expect("app starts");
+    let saga_two = within(
+        app_two.saga(
+            SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+                .on_queue(fulfillment_queue(tx_two.clone()))
+                .checkpoint_every(cad)
+                .react_from_family::<OrderEvent, 0>(pname("orders")),
+        ),
     )
-    .await;
-    let saga_two: SagaRef<FulfillmentSaga> = app_two.saga();
+    .await
+    .expect("app starts");
+    let app_two = within(app_two.ready()).await.expect("app starts");
     assert_eq!(saga_two.status(), SagaCursorStatus::Active);
     assert_eq!(saga_two.processed_count(), 1);
     assert_eq!(reactions_for_prefix("crash05-"), 0);
@@ -1515,7 +1554,7 @@ async fn verify_successor_replays_from_receipt(store: Store<InMemoryStore>, cad:
             .expect("version"),
         Some(Version::INITIAL)
     );
-    place_order(app_two.entity("crash05-fresh"), "crash05-fresh", 150).await;
+    place_order(handles.get("crash05-fresh"), "crash05-fresh", 150).await;
     await_ready!(saga_two.processed_count() == 2);
     await_ready!(tx_two.dispatched_count() == 1);
     assert_eq!(reactions_for_prefix("crash05-"), 1);
@@ -1525,20 +1564,25 @@ async fn verify_successor_replays_from_receipt(store: Store<InMemoryStore>, cad:
 async fn verify_uncertain_reaction_retry_recovery() {
     let mode = Arc::new(AtomicU8::new(FAULT_NONE));
     let faulty = Store::new(FaultyStore::new(Arc::clone(&mode)));
-    let (tx_unc, _gate_unc, _arr_unc) = LoopbackPaymentTransport::open();
-    let unc_app = start_ok(
-        App::new()
-            .store(fail_closed_cfg(faulty))
-            .actor(OrderLedger.family(pname("orders")))
-            .saga(
-                SagaHosting::new(FulfillmentSaga, pname("fulfillment"), tx_unc.clone())
-                    .react_from_family::<OrderEvent, 0>(pname("orders")),
-            ),
+    let (tx_unc, _gate_unc, _arr_unc) = LoopbackPaymentWorker::open();
+    let mut unc_app = within(App::begin().store(fail_closed_cfg(faulty)).open())
+        .await
+        .expect("app starts");
+    let handles = within(unc_app.entity(OrderLedger.family(pname("orders"))))
+        .await
+        .expect("app starts");
+    let unc_saga = within(
+        unc_app.saga(
+            SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+                .on_queue(fulfillment_queue(tx_unc.clone()))
+                .react_from_family::<OrderEvent, 0>(pname("orders")),
+        ),
     )
-    .await;
-    let unc_saga: SagaRef<FulfillmentSaga> = unc_app.saga();
+    .await
+    .expect("app starts");
+    let unc_app = within(unc_app.ready()).await.expect("app starts");
     mode.store(FAULT_UNCERTAIN_REACTION_ONCE, Ordering::Release);
-    place_order(unc_app.entity("unc05-ord"), "unc05-ord", 500).await;
+    place_order(handles.get("unc05-ord"), "unc05-ord", 500).await;
     await_ready!(unc_saga.processed_count() == 1);
     await_ready!(tx_unc.dispatched_count() == 1);
     assert_eq!(unc_saga.status(), SagaCursorStatus::Active);
@@ -1562,57 +1606,80 @@ async fn crash_without_shutdown_deduplicates_via_0x05_receipt_and_recovers_uncer
 // Scenario 3: Fenced Single-Owner Cursor Takeover vs Same-Epoch Predecessor Flush
 // =============================================================================
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn verify_true_cursor_takeover() {
     let store = Store::new(InMemoryStore::new());
     let cad_two = NonZeroU64::new(2).expect("2");
-    let (tx_one, _gate_one, _arr_one) = LoopbackPaymentTransport::open();
-    let (tx_two, _gate_two, _arr_two) = LoopbackPaymentTransport::open();
+    let (tx_one, _gate_one, _arr_one) = LoopbackPaymentWorker::open();
+    let (tx_two, _gate_two, _arr_two) = LoopbackPaymentWorker::open();
 
-    let owner_one = start_ok(
-        App::new()
-            .store(fail_closed_cfg(store.clone()))
-            .actor(OrderLedger.family(pname("orders")))
-            .saga(
-                SagaHosting::new(FulfillmentSaga, pname("fulfillment"), tx_one.clone())
-                    .checkpoint_every(cad_two)
-                    .react_from_family::<OrderEvent, 0>(pname("orders")),
-            ),
+    let mut owner_one = within(App::begin().store(fail_closed_cfg(store.clone())).open())
+        .await
+        .expect("app starts");
+    let handles = within(owner_one.entity(OrderLedger.family(pname("orders"))))
+        .await
+        .expect("app starts");
+    let saga_one = within(
+        owner_one.saga(
+            SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+                .on_queue(fulfillment_queue(tx_one.clone()))
+                .checkpoint_every(cad_two)
+                .react_from_family::<OrderEvent, 0>(pname("orders")),
+        ),
     )
-    .await;
-    let saga_one: SagaRef<FulfillmentSaga> = owner_one.saga();
+    .await
+    .expect("app starts");
+    let owner_one = within(owner_one.ready()).await.expect("app starts");
     assert_eq!(saga_one.status(), SagaCursorStatus::Active);
 
-    let owner_two = start_ok(
-        App::new().store(fail_closed_cfg(store.clone())).saga(
-            SagaHosting::new(FulfillmentSaga, pname("fulfillment"), tx_two.clone())
+    let mut owner_two = within(App::begin().store(fail_closed_cfg(store.clone())).open())
+        .await
+        .expect("app starts");
+    let saga_two = within(
+        owner_two.saga(
+            SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+                .on_queue(fulfillment_queue(tx_two.clone()))
                 .checkpoint_every(NonZeroU64::MIN)
                 .react_from_family::<OrderEvent, 0>(pname("orders")),
         ),
     )
-    .await;
-    let saga_two: SagaRef<FulfillmentSaga> = owner_two.saga();
+    .await
+    .expect("app starts");
+    let owner_two = within(owner_two.ready()).await.expect("app starts");
     assert_eq!(saga_two.status(), SagaCursorStatus::Active);
 
-    place_order(owner_one.entity("fence-post-1"), "fence-post-1", 100).await;
-    place_order(owner_one.entity("fence-post-2"), "fence-post-2", 200).await;
+    place_order(handles.get("fence-post-1"), "fence-post-1", 100).await;
+    place_order(handles.get("fence-post-2"), "fence-post-2", 200).await;
     assert_takeover_fenced(&saga_one, &saga_two, &tx_one, &tx_two).await;
     assert!(!owner_one.shutdown_signal().is_triggered());
     retire_ok(owner_one).await;
 
+    let charged_before = tx_two.dispatched_count();
     verify_successor_processes_later_order(store, &saga_two, &tx_two).await;
+    assert_eq!(
+        tx_two.dispatched_orders().split_off(charged_before),
+        ["takeover-3"]
+    );
+    assert_eq!(tx_one.dispatched_count() + tx_two.dispatched_count(), 3);
     retire_ok(owner_two).await;
 }
 
 async fn assert_takeover_fenced(
     saga_one: &SagaRef<FulfillmentSaga>,
     saga_two: &SagaRef<FulfillmentSaga>,
-    tx_one: &LoopbackPaymentTransport,
-    tx_two: &LoopbackPaymentTransport,
+    tx_one: &LoopbackPaymentWorker,
+    tx_two: &LoopbackPaymentWorker,
 ) {
     await_ready!(saga_one.status() == SagaCursorStatus::Superseded);
     await_ready!(saga_two.processed_count() == 2);
-    await_ready!(tx_two.dispatched_count() == 2);
-    assert_eq!(tx_one.dispatched_count(), 0);
+    // Every host runs jobs of the queue, so either owner may charge an order, and only one does.
+    await_ready!(tx_one.dispatched_count() + tx_two.dispatched_count() == 2);
+    let mut charged = [tx_one.dispatched_orders(), tx_two.dispatched_orders()].concat();
+    charged.sort_unstable();
+    assert_eq!(charged, ["fence-post-1", "fence-post-2"]);
     assert!(saga_one.failure().is_none());
     assert_eq!(saga_two.status(), SagaCursorStatus::Active);
 }
@@ -1620,19 +1687,20 @@ async fn assert_takeover_fenced(
 async fn verify_successor_processes_later_order(
     store: Store<InMemoryStore>,
     saga_two: &SagaRef<FulfillmentSaga>,
-    tx_two: &LoopbackPaymentTransport,
+    tx_two: &LoopbackPaymentWorker,
 ) {
-    let writer = start_ok(
-        App::new()
-            .store(store)
-            .actor(OrderLedger.family(pname("orders"))),
-    )
-    .await;
-    place_order(writer.entity("takeover-3"), "takeover-3", 300).await;
+    let mut writer = within(App::begin().store(store).open())
+        .await
+        .expect("app starts");
+    let handles = within(writer.entity(OrderLedger.family(pname("orders"))))
+        .await
+        .expect("app starts");
+    let writer = within(writer.ready()).await.expect("app starts");
+    place_order(handles.get("takeover-3"), "takeover-3", 300).await;
     retire_ok(writer).await;
 
     await_ready!(saga_two.processed_count() == 3);
-    await_ready!(tx_two.dispatched_count() == 3);
+    await_ready!(tx_two.dispatched_orders().last().map(String::as_str) == Some("takeover-3"));
     assert_eq!(saga_two.status(), SagaCursorStatus::Active);
     assert_eq!(
         within(saga_two.entity("takeover-3").state())
@@ -1643,6 +1711,10 @@ async fn verify_successor_processes_later_order(
     );
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn verify_same_epoch_predecessor_flush_reload() {
     let mode = Arc::new(AtomicU8::new(FAULT_NONE));
     let faulty = FaultyStore::new(Arc::clone(&mode));
@@ -1651,29 +1723,35 @@ async fn verify_same_epoch_predecessor_flush_reload() {
     seed_initial_order(store.clone(), "reload-1").await;
 
     let cad_two = NonZeroU64::new(2).expect("2");
-    let app = start_ok(
-        App::new()
-            .store(fail_closed_cfg(store.clone()))
-            .actor(OrderLedger.family(pname("orders")))
-            .actor(PaymentLedger.family(pname("payments")))
-            .saga(
-                SagaHosting::new(FulfillmentSaga, pname("fulfillment"), NoopTransport)
-                    .checkpoint_every(cad_two)
-                    .react_from_family::<OrderEvent, 0>(pname("orders"))
-                    .react_from_family_events::<PaymentEvent, 0>(
-                        pname("payments"),
-                        &["PaymentSettled"],
-                    ),
-            ),
+    let mut app = within(App::begin().store(fail_closed_cfg(store.clone())).open())
+        .await
+        .expect("app starts");
+    let orders = within(app.entity(OrderLedger.family(pname("orders"))))
+        .await
+        .expect("app starts");
+    let payment_ledgers = within(app.entity(PaymentLedger.family(pname("payments"))))
+        .await
+        .expect("app starts");
+    let saga = within(
+        app.saga(
+            SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+                .on_queue(fulfillment_queue(NoopWorker))
+                .checkpoint_every(cad_two)
+                .react_from_family::<OrderEvent, 0>(pname("orders"))
+                .react_from_family_events::<PaymentEvent, 0>(
+                    pname("payments"),
+                    &["PaymentSettled"],
+                ),
+        ),
     )
-    .await;
-    let saga: SagaRef<FulfillmentSaga> = app.saga();
+    .await
+    .expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
     assert_eq!(saga.status(), SagaCursorStatus::Active);
 
     // Bump ONLY the entity stream epoch on reload-1 (cursor lock stream stays at claimed_epoch == 1)
     // AND arm a predecessor checkpoint revision bump without advancing the cursor lock epoch.
-    let ord_one_saga_stream = OutboxStreamAddressing::DedicatedFamily(pname("fulfillment"))
-        .stream_key_for_entity_id(b"reload-1");
+    let ord_one_saga_stream = family_stream("fulfillment", "reload-1");
     let _entity_epoch_bump = store
         .raw()
         .transfer_authority(&ord_one_saga_stream, Some(NonZeroU64::MIN))
@@ -1681,20 +1759,17 @@ async fn verify_same_epoch_predecessor_flush_reload() {
         .expect("bump single entity epoch");
     mode.store(FAULT_PREDECESSOR_FLUSH_ONCE, Ordering::Release);
 
-    let pay_res = within(
-        app.entity::<PaymentLedger, _>("reload-1")
-            .handle(CapturePayment {
-                order_id: "reload-1".to_owned(),
-                cents: 450,
-            }),
-    )
+    let pay_res = within(payment_ledgers.get("reload-1").handle(CapturePayment {
+        order_id: "reload-1".to_owned(),
+        cents: 450,
+    }))
     .await;
     assert!(matches!(pay_res, Ok(Decision::Changed(_))));
-    place_order(app.entity("reload-2"), "reload-2", 210).await;
+    place_order(orders.get("reload-2"), "reload-2", 210).await;
 
     await_ready!(count_of(&conflicts) == 1);
-    place_order(app.entity("reload-3"), "reload-3", 310).await;
-    place_order(app.entity("reload-4"), "reload-4", 410).await;
+    place_order(orders.get("reload-3"), "reload-3", 310).await;
+    place_order(orders.get("reload-4"), "reload-4", 410).await;
     verify_reloaded_cursor_caught_up(&saga).await;
     retire_ok(app).await;
 }
@@ -1733,44 +1808,45 @@ async fn emit_billing(entity: EntityRef<BillingLedger>, event: BillingEvent) {
     assert!(matches!(res, Ok(Decision::Changed(_))));
 }
 
-fn invoice_hosting(
-    entries: &[(u64, &str)],
-    resolves: &Arc<AtomicUsize>,
-) -> SagaHosting<
+type InvoiceHosting = SagaHosting<
     InvoiceFollowUpSaga,
-    NoopTransport,
+    SagaQueue<InvoiceFollowUpSaga, InvoiceJobs, NoopWorker>,
     (SagaReactionArm<BillingEvent>, ()),
     DirectoryCorrelator,
-> {
+>;
+
+fn invoice_hosting(entries: &[(u64, &str)], resolves: &Arc<AtomicUsize>) -> InvoiceHosting {
     let corr = DirectoryCorrelator::new(entries, resolves);
-    SagaHosting::correlated(
-        InvoiceFollowUpSaga,
-        pname("invoice-followup"),
-        NoopTransport,
-        corr,
-    )
-    .checkpoint_every(NonZeroU64::new(64).expect("64"))
-    .react_from_family::<BillingEvent, 0>(pname("billing"))
+    SagaHosting::correlated(InvoiceFollowUpSaga, pname("invoice-followup"), corr)
+        .on_queue(queue_of::<InvoiceJobs, _>(NoopWorker))
+        .checkpoint_every(NonZeroU64::new(64).expect("64"))
+        .react_from_family::<BillingEvent, 0>(pname("billing"))
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn verify_skip_and_unmapped_immediate_flush(store: Store<InMemoryStore>) {
     let resolves_one = Arc::default();
-    let app_one = start_ok(
-        App::new()
-            .store(store)
-            .actor(BillingLedger.family(pname("billing")))
-            .saga(invoice_hosting(&[(1001, "acct-alpha")], &resolves_one)),
-    )
-    .await;
-    let saga_one: SagaRef<InvoiceFollowUpSaga> = app_one.saga();
+    let mut app_one = within(App::begin().store(store).open())
+        .await
+        .expect("app starts");
+    let handles = within(app_one.entity(BillingLedger.family(pname("billing"))))
+        .await
+        .expect("app starts");
+    let saga_one = within(app_one.saga(invoice_hosting(&[(1001, "acct-alpha")], &resolves_one)))
+        .await
+        .expect("app starts");
+    let app_one = within(app_one.ready()).await.expect("app starts");
 
     emit_billing(
-        app_one.entity("hb-1"),
+        handles.get("hb-1"),
         BillingEvent::SystemHeartbeat { tick: 1 },
     )
     .await;
     emit_billing(
-        app_one.entity("inv-1001"),
+        handles.get("inv-1001"),
         BillingEvent::InvoiceIssued {
             invoice_no: 1001,
             cents: 250,
@@ -1782,10 +1858,9 @@ async fn verify_skip_and_unmapped_immediate_flush(store: Store<InMemoryStore>) {
     assert_eq!(saga_one.rejected_count(), 0);
     assert_eq!(saga_one.last_refusal(), None);
 
-    let unmapped_stream = OutboxStreamAddressing::DedicatedFamily(pname("billing"))
-        .stream_key_for_entity_id(b"inv-9999");
+    let unmapped_stream = family_stream("billing", "inv-9999");
     emit_billing(
-        app_one.entity("inv-9999"),
+        handles.get("inv-9999"),
         BillingEvent::InvoiceIssued {
             invoice_no: 9999,
             cents: 500,
@@ -1804,19 +1879,25 @@ async fn verify_skip_and_unmapped_immediate_flush(store: Store<InMemoryStore>) {
     drop(app_one);
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn verify_domain_rejection_immediate_flush(store: Store<InMemoryStore>) {
     let resolves_two = Arc::default();
-    let app_two = start_ok(
-        App::new()
-            .store(store.clone())
-            .actor(BillingLedger.family(pname("billing")))
-            .saga(invoice_hosting(
-                &[(1001, "acct-alpha"), (9999, "acct-late")],
-                &resolves_two,
-            )),
-    )
-    .await;
-    let saga_two: SagaRef<InvoiceFollowUpSaga> = app_two.saga();
+    let mut app_two = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("app starts");
+    let handles = within(app_two.entity(BillingLedger.family(pname("billing"))))
+        .await
+        .expect("app starts");
+    let saga_two = within(app_two.saga(invoice_hosting(
+        &[(1001, "acct-alpha"), (9999, "acct-late")],
+        &resolves_two,
+    )))
+    .await
+    .expect("app starts");
+    let app_two = within(app_two.ready()).await.expect("app starts");
     assert_eq!(count_of(&resolves_two), 0);
     assert_eq!(
         within(saga_two.entity("acct-late").version())
@@ -1825,11 +1906,10 @@ async fn verify_domain_rejection_immediate_flush(store: Store<InMemoryStore>) {
         None
     );
 
-    let zero_stream = OutboxStreamAddressing::DedicatedFamily(pname("billing"))
-        .stream_key_for_entity_id(b"inv-zero");
+    let zero_stream = family_stream("billing", "inv-zero");
     let baseline_rej = saga_two.rejected_count();
     emit_billing(
-        app_two.entity("inv-zero"),
+        handles.get("inv-zero"),
         BillingEvent::InvoiceIssued {
             invoice_no: 1001,
             cents: 0,
@@ -1857,17 +1937,20 @@ async fn verify_domain_rejection_immediate_flush(store: Store<InMemoryStore>) {
 
 async fn verify_reopen_after_rejection_skips_refused(store: Store<InMemoryStore>) {
     let resolves_three = Arc::default();
-    let app_three = start_ok(
-        App::new()
-            .store(store)
-            .actor(BillingLedger.family(pname("billing")))
-            .saga(invoice_hosting(&[(1001, "acct-alpha")], &resolves_three)),
-    )
-    .await;
-    let saga_three: SagaRef<InvoiceFollowUpSaga> = app_three.saga();
+    let mut app_three = within(App::begin().store(store).open())
+        .await
+        .expect("app starts");
+    let handles = within(app_three.entity(BillingLedger.family(pname("billing"))))
+        .await
+        .expect("app starts");
+    let saga_three =
+        within(app_three.saga(invoice_hosting(&[(1001, "acct-alpha")], &resolves_three)))
+            .await
+            .expect("app starts");
+    let app_three = within(app_three.ready()).await.expect("app starts");
     assert_eq!(reactions_for_prefix("inv-"), 0);
     emit_billing(
-        app_three.entity("inv-next"),
+        handles.get("inv-next"),
         BillingEvent::InvoiceIssued {
             invoice_no: 1001,
             cents: 75,
@@ -1898,16 +1981,15 @@ async fn correlated_saga_skips_none_records_unmapped_and_domain_rejections_and_f
 // =============================================================================
 
 async fn verify_without_reactions_guard(s: &Store<InMemoryStore>) {
+    let mut app = within(App::begin().store(s.clone()).open())
+        .await
+        .expect("the application opens");
     let no_react_err = startup_err(
         within(
-            App::new()
-                .store(s.clone())
-                .saga(SagaHosting::new(
-                    FulfillmentSaga,
-                    pname("no-react"),
-                    NoopTransport,
-                ))
-                .start(),
+            app.saga(
+                SagaHosting::new(FulfillmentSaga, pname("no-react"))
+                    .on_queue(fulfillment_queue(NoopWorker)),
+            ),
         )
         .await,
     );
@@ -1922,16 +2004,17 @@ async fn verify_without_reactions_guard(s: &Store<InMemoryStore>) {
     assert!(saga.contains("FulfillmentSaga") && family == pname("no-react"));
     assert!(started.actors().is_empty());
 
+    let mut app = within(App::begin().store(s.clone()).open())
+        .await
+        .expect("the application opens");
+    within(app.actor(ProbeActor::default()))
+        .await
+        .expect("the earlier registrations start");
     let def_no_react = startup_err(
-        within(
-            App::new()
-                .store(s.clone())
-                .actor(ProbeActor::default())
-                .saga_with(|_| {
-                    SagaHosting::new(FulfillmentSaga, pname("no-react-def"), NoopTransport)
-                })
-                .start(),
-        )
+        within(app.saga({
+            SagaHosting::new(FulfillmentSaga, pname("no-react-def"))
+                .on_queue(fulfillment_queue(NoopWorker))
+        }))
         .await,
     );
     let StartupError::SagaWithoutReactions {
@@ -1945,10 +2028,14 @@ async fn verify_without_reactions_guard(s: &Store<InMemoryStore>) {
 }
 
 async fn verify_duplicate_reaction_guards(s: &Store<InMemoryStore>) {
-    let dup_fam = SagaHosting::new(FulfillmentSaga, pname("dup-a"), NoopTransport)
+    let dup_fam = SagaHosting::new(FulfillmentSaga, pname("dup-a"))
+        .on_queue(fulfillment_queue(NoopWorker))
         .react_from_family::<OrderEvent, 0>(pname("orders"))
         .react_from_family::<OrderEvent, 0>(pname("orders"));
-    let dup_err = startup_err(within(App::new().store(s.clone()).saga(dup_fam).start()).await);
+    let mut app = within(App::begin().store(s.clone()).open())
+        .await
+        .expect("the application opens");
+    let dup_err = startup_err(within(app.saga(dup_fam)).await);
     let StartupError::DuplicateSagaReaction {
         saga: dup_s,
         family: dup_f,
@@ -1961,25 +2048,30 @@ async fn verify_duplicate_reaction_guards(s: &Store<InMemoryStore>) {
     assert!(dup_s.contains("FulfillmentSaga"));
     assert_eq!((dup_f, source_family), (pname("dup-a"), pname("orders")));
 
-    let overlap = SagaHosting::new(FulfillmentSaga, pname("dup-b"), NoopTransport)
+    let overlap = SagaHosting::new(FulfillmentSaga, pname("dup-b"))
+        .on_queue(fulfillment_queue(NoopWorker))
         .react_from_family::<OrderEvent, 0>(pname("orders"))
         .react_from_family_events::<OrderEvent, 0>(pname("orders"), &["OrderPlaced"]);
+    let mut app = within(App::begin().store(s.clone()).open())
+        .await
+        .expect("the application opens");
     assert!(matches!(
-        startup_err(within(App::new().store(s.clone()).saga(overlap).start()).await),
+        startup_err(within(app.saga(overlap)).await),
         StartupError::DuplicateSagaReaction { .. }
     ));
 
+    let mut app = within(App::begin().store(s.clone()).open())
+        .await
+        .expect("the application opens");
+    within(app.actor(ProbeActor::default()))
+        .await
+        .expect("the earlier registrations start");
     let empty_ev = startup_err(
-        within(
-            App::new()
-                .store(s.clone())
-                .actor(ProbeActor::default())
-                .saga_with(|_| {
-                    SagaHosting::new(FulfillmentSaga, pname("empty-ev"), NoopTransport)
-                        .react_from_family_events::<OrderEvent, 0>(pname("orders"), &[])
-                })
-                .start(),
-        )
+        within(app.saga({
+            SagaHosting::new(FulfillmentSaga, pname("empty-ev"))
+                .on_queue(fulfillment_queue(NoopWorker))
+                .react_from_family_events::<OrderEvent, 0>(pname("orders"), &[])
+        }))
         .await,
     );
     let StartupError::DuplicateSagaReaction {
@@ -1994,50 +2086,22 @@ async fn verify_duplicate_reaction_guards(s: &Store<InMemoryStore>) {
     assert_probe_retired(&empty_started);
 }
 
-async fn verify_assigned_placement_guard(s: &Store<InMemoryStore>) {
-    let ns = make_ns("prod", "tenant-a", "orders", CTRL_A);
-    let auth = InMemoryPlacementAuthority::standard(StaticMembership::standard());
-    for keys in [AssignedKeys::Shared, AssignedKeys::Existing] {
-        let cfg = StoreConfig::new(s.clone()).assigned(ns.clone(), auth.clone(), keys);
-        let err = startup_err(
-            within(
-                App::new()
-                    .store(cfg)
-                    .actor(ProbeActor::default())
-                    .saga_with(|_| {
-                        SagaHosting::new(FulfillmentSaga, pname("placed"), NoopTransport)
-                            .react_from_family::<OrderEvent, 0>(pname("orders"))
-                    })
-                    .start(),
-            )
-            .await,
-        );
-        let StartupError::SagaAssignedPlacementUnsupported {
-            saga,
-            family,
-            started,
-        } = err
-        else {
-            panic!("expected SagaAssignedPlacementUnsupported, got {err:?}");
-        };
-        assert!(saga.contains("FulfillmentSaga") && family == pname("placed"));
-        assert_probe_retired(&started);
-    }
-}
-
 async fn verify_stream_collision_and_duplicate_actor_guards(s: &Store<InMemoryStore>) {
+    let mut app = within(App::begin().store(s.clone()).open())
+        .await
+        .expect("the application opens");
+    within(app.actor(ProbeActor::default()))
+        .await
+        .expect("the earlier registrations start");
+    within(app.entity(OrderLedger.family(pname("orders"))))
+        .await
+        .expect("the earlier registrations start");
     let collide_agg = startup_err(
-        within(
-            App::new()
-                .store(s.clone())
-                .actor(ProbeActor::default())
-                .actor(OrderLedger.family(pname("orders")))
-                .saga_with(|_| {
-                    SagaHosting::new(FulfillmentSaga, pname("orders"), NoopTransport)
-                        .react_from_family::<PaymentEvent, 0>(pname("payments"))
-                })
-                .start(),
-        )
+        within(app.saga({
+            SagaHosting::new(FulfillmentSaga, pname("orders"))
+                .on_queue(fulfillment_queue(NoopWorker))
+                .react_from_family::<PaymentEvent, 0>(pname("payments"))
+        }))
         .await,
     );
     let StartupError::SharedStreamSpace {
@@ -2051,19 +2115,25 @@ async fn verify_stream_collision_and_duplicate_actor_guards(s: &Store<InMemorySt
     assert!(first.contains("OrderLedger") && second.contains("FulfillmentSaga"));
     assert_probe_retired(&started);
 
+    let mut app = within(App::begin().store(s.clone()).open())
+        .await
+        .expect("the application opens");
+    within(
+        app.saga(
+            SagaHosting::new(FulfillmentSaga, pname("shared-fam"))
+                .on_queue(fulfillment_queue(NoopWorker))
+                .react_from_family::<OrderEvent, 0>(pname("orders")),
+        ),
+    )
+    .await
+    .expect("the earlier registrations start");
     let collide_saga = startup_err(
         within(
-            App::new()
-                .store(s.clone())
-                .saga(
-                    SagaHosting::new(FulfillmentSaga, pname("shared-fam"), NoopTransport)
-                        .react_from_family::<OrderEvent, 0>(pname("orders")),
-                )
-                .saga(
-                    SagaHosting::new(AuditSaga, pname("shared-fam"), NoopTransport)
-                        .react_from_family::<OrderEvent, 0>(pname("orders")),
-                )
-                .start(),
+            app.saga(
+                SagaHosting::new(AuditSaga, pname("shared-fam"))
+                    .on_queue(queue_of::<AuditJobs, _>(NoopWorker))
+                    .react_from_family::<OrderEvent, 0>(pname("orders")),
+            ),
         )
         .await,
     );
@@ -2072,19 +2142,25 @@ async fn verify_stream_collision_and_duplicate_actor_guards(s: &Store<InMemorySt
         StartupError::SharedStreamSpace { .. }
     ));
 
+    let mut app = within(App::begin().store(s.clone()).open())
+        .await
+        .expect("the application opens");
+    within(
+        app.saga(
+            SagaHosting::new(FulfillmentSaga, pname("fam-one"))
+                .on_queue(fulfillment_queue(NoopWorker))
+                .react_from_family::<OrderEvent, 0>(pname("orders")),
+        ),
+    )
+    .await
+    .expect("the earlier registrations start");
     let dup_actor = startup_err(
         within(
-            App::new()
-                .store(s.clone())
-                .saga(
-                    SagaHosting::new(FulfillmentSaga, pname("fam-one"), NoopTransport)
-                        .react_from_family::<OrderEvent, 0>(pname("orders")),
-                )
-                .saga(
-                    SagaHosting::new(FulfillmentSaga, pname("fam-two"), NoopTransport)
-                        .react_from_family::<OrderEvent, 0>(pname("orders")),
-                )
-                .start(),
+            app.saga(
+                SagaHosting::new(FulfillmentSaga, pname("fam-two"))
+                    .on_queue(queue_of::<AuditJobs, _>(NoopWorker))
+                    .react_from_family::<OrderEvent, 0>(pname("orders")),
+            ),
         )
         .await,
     );
@@ -2094,22 +2170,32 @@ async fn verify_stream_collision_and_duplicate_actor_guards(s: &Store<InMemorySt
     assert!(actor.contains("FulfillmentSaga"));
 }
 
+async fn catchup_io_refusal(fault: u8) -> StartupError {
+    let mode = Arc::new(AtomicU8::new(FAULT_NONE));
+    let f_store = Store::new(FaultyStore::new(Arc::clone(&mode)));
+    let mut app = within(App::begin().store(f_store).open())
+        .await
+        .expect("the application opens");
+    // The store fails once it is open: opening reads it to check its format.
+    mode.store(fault, Ordering::Release);
+    within(app.actor(ProbeActor::default()))
+        .await
+        .expect("the probe starts");
+    startup_err(
+        within(
+            app.saga(
+                SagaHosting::new(FulfillmentSaga, pname("catchup-io"))
+                    .on_queue(fulfillment_queue(NoopWorker))
+                    .react_from_family::<OrderEvent, 0>(pname("orders")),
+            ),
+        )
+        .await,
+    )
+}
+
 async fn verify_startup_catchup_io_errors() {
-    for fault in [FAULT_TRANSFER_AUTHORITY, FAULT_READ_ALL] {
-        let f_store = Store::new(FaultyStore::new(Arc::new(AtomicU8::new(fault))));
-        let err = startup_err(
-            within(
-                App::new()
-                    .store(f_store)
-                    .actor(ProbeActor::default())
-                    .saga(
-                        SagaHosting::new(FulfillmentSaga, pname("catchup-io"), NoopTransport)
-                            .react_from_family::<OrderEvent, 0>(pname("orders")),
-                    )
-                    .start(),
-            )
-            .await,
-        );
+    for fault in [FAULT_TRANSFER_AUTHORITY, FAULT_READ_ALL_AFTER_CLAIM] {
+        let err = catchup_io_refusal(fault).await;
         let StartupError::Saga {
             saga,
             family,
@@ -2123,41 +2209,76 @@ async fn verify_startup_catchup_io_errors() {
         assert!(error.is::<InMemoryStoreError>());
         assert_probe_retired(&started);
     }
+
+    // The queue of the saga catches up before the cursor is claimed, and names itself.
+    let queue_err = catchup_io_refusal(FAULT_READ_ALL).await;
+    let StartupError::JobQueue {
+        queue,
+        refusal: JobQueueRefusal::CatchUp(cause),
+        started: queue_started,
+    } = queue_err
+    else {
+        panic!("expected StartupError::JobQueue, got {queue_err:?}");
+    };
+    assert!(queue.contains("FulfillmentJobs"));
+    assert!(cause.is::<InMemoryStoreError>());
+    assert_probe_retired(&queue_started);
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn verify_multi_tenant_namespace_isolation() {
     let store = Store::new(InMemoryStore::new());
     let ns_a = make_ns("prod", "tenant-a", "default", CTRL_A);
     let ns_b = make_ns("prod", "tenant-b", "default", CTRL_A);
 
-    let seed_b = start_ok(
-        App::new()
+    let mut seed_b = within(
+        App::begin()
             .store(StoreConfig::new(store.clone()).namespace(ns_b))
-            .actor(OrderLedger.family(pname("orders"))),
+            .open(),
     )
-    .await;
-    place_order(seed_b.entity("ord-b"), "ord-b", 999).await;
+    .await
+    .expect("app starts");
+    let handles = within(seed_b.entity(OrderLedger.family(pname("orders"))))
+        .await
+        .expect("app starts");
+    let seed_b = within(seed_b.ready()).await.expect("app starts");
+    place_order(handles.get("ord-b"), "ord-b", 999).await;
     retire_ok(seed_b).await;
 
-    let seed_a = start_ok(
-        App::new()
+    let mut seed_a = within(
+        App::begin()
             .store(StoreConfig::new(store.clone()).namespace(ns_a.clone()))
-            .actor(OrderLedger.family(pname("orders"))),
+            .open(),
     )
-    .await;
-    place_order(seed_a.entity("ord-a"), "ord-a", 125).await;
+    .await
+    .expect("app starts");
+    let handles = within(seed_a.entity(OrderLedger.family(pname("orders"))))
+        .await
+        .expect("app starts");
+    let seed_a = within(seed_a.ready()).await.expect("app starts");
+    place_order(handles.get("ord-a"), "ord-a", 125).await;
     retire_ok(seed_a).await;
 
-    let app_a = start_ok(
-        App::new()
+    let mut app_a = within(
+        App::begin()
             .store(StoreConfig::new(store).namespace(ns_a))
-            .saga(
-                SagaHosting::new(FulfillmentSaga, pname("fulfillment"), NoopTransport)
-                    .react_from_family::<OrderEvent, 0>(pname("orders")),
-            ),
+            .open(),
     )
-    .await;
-    let saga_a: SagaRef<FulfillmentSaga> = app_a.saga();
+    .await
+    .expect("app starts");
+    let saga_a = within(
+        app_a.saga(
+            SagaHosting::new(FulfillmentSaga, pname("fulfillment"))
+                .on_queue(fulfillment_queue(NoopWorker))
+                .react_from_family::<OrderEvent, 0>(pname("orders")),
+        ),
+    )
+    .await
+    .expect("app starts");
+    let app_a = within(app_a.ready()).await.expect("app starts");
     assert_eq!(saga_a.processed_count(), 1);
     assert_eq!(
         within(saga_a.entity("ord-a").state())
@@ -2182,43 +2303,52 @@ enum FaultShutdownCheck {
 }
 
 async fn verify_cancellable_catch_up_barrier() {
-    let pre_app = App::new()
-        .store(Store::new(InMemoryStore::new()))
-        .actor_with(|ctx| {
-            ctx.stop_handle().stop();
-            ProbeActor::default()
-        })
-        .saga(
-            SagaHosting::new(FulfillmentSaga, pname("pre-cancelled"), NoopTransport)
+    let mut app = within(App::begin().store(InMemoryStore::new()).open())
+        .await
+        .expect("the application opens");
+    within(app.actor(ProbeActor::default()))
+        .await
+        .expect("the probe starts");
+    app.stop_handle().stop();
+    let cancelled = within(
+        app.saga(
+            SagaHosting::new(FulfillmentSaga, pname("pre-cancelled"))
+                .on_queue(fulfillment_queue(NoopWorker))
                 .react_from_family::<OrderEvent, 0>(pname("orders")),
-        );
-    let StartupError::Stopped { actor, started } = startup_err(within(pre_app.start()).await)
-    else {
+        ),
+    )
+    .await;
+    let StartupError::Stopped { actor, started } = startup_err(cancelled) else {
         panic!("expected StartupError::Stopped");
     };
-    assert!(actor.contains("FulfillmentSaga"));
+    assert!(actor.contains("FulfillmentJobs"));
     assert_probe_retired(&started);
 
-    for pause_mode in [FAULT_PAUSE_HYDRATE, FAULT_PAUSE_READ_ALL] {
+    let held_reads = [
+        (FAULT_PAUSE_READ_ALL, "FulfillmentJobs"),
+        (FAULT_PAUSE_HYDRATE, "FulfillmentSaga"),
+        (FAULT_PAUSE_READ_ALL_AFTER_CLAIM, "FulfillmentSaga"),
+    ];
+    for (pause_mode, catching_up) in held_reads {
         let paused = Arc::new(Notify::new());
-        let waiter = Arc::clone(&paused);
-        let mode = Arc::new(AtomicU8::new(pause_mode));
-        let store = Store::new(FaultyStore::with_pause(mode, paused));
-        let stop_slot: Arc<OnceLock<StopHandle>> = Arc::default();
-        let writer = Arc::clone(&stop_slot);
-        let app = App::new()
-            .store(store)
-            .actor_with(move |ctx| {
-                let _ok = writer.set(ctx.stop_handle());
-                ProbeActor::default()
-            })
-            .saga(
-                SagaHosting::new(FulfillmentSaga, pname("paused-catchup"), NoopTransport)
-                    .react_from_family::<OrderEvent, 0>(pname("orders")),
-            );
-        let (start_res, ()) = tokio::join!(within(app.start()), async {
-            within(waiter.notified()).await;
-            stop_slot.get().expect("StopHandle").stop();
+        let reached = Arc::clone(&paused);
+        let mode = Arc::new(AtomicU8::new(FAULT_NONE));
+        let store = Store::new(FaultyStore::with_pause(Arc::clone(&mode), paused));
+        let mut app = within(App::begin().store(store).open())
+            .await
+            .expect("the application opens");
+        // The store holds its reads once it is open: opening reads it to check its format.
+        mode.store(pause_mode, Ordering::Release);
+        within(app.actor(ProbeActor::default()))
+            .await
+            .expect("the probe starts");
+        let stop = app.stop_handle();
+        let hosting = SagaHosting::new(FulfillmentSaga, pname("paused-catchup"))
+            .on_queue(fulfillment_queue(NoopWorker))
+            .react_from_family::<OrderEvent, 0>(pname("orders"));
+        let (start_res, ()) = tokio::join!(within(app.saga(hosting)), async {
+            within(reached.notified()).await;
+            stop.stop();
         });
         let StartupError::Stopped {
             actor: stopped_actor,
@@ -2227,11 +2357,15 @@ async fn verify_cancellable_catch_up_barrier() {
         else {
             panic!("expected StartupError::Stopped");
         };
-        assert!(stopped_actor.contains("FulfillmentSaga"));
+        assert!(stopped_actor.contains(catching_up));
         assert_probe_retired(&report);
     }
 }
 
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn verify_live_store_fault_escalation() {
     let cases = [
         (FAULT_READ_ALL, FaultShutdownCheck::UncleanShutdown),
@@ -2240,20 +2374,27 @@ async fn verify_live_store_fault_escalation() {
     for (fault, check) in cases {
         let mode = Arc::new(AtomicU8::new(FAULT_NONE));
         let f_store = Store::new(FaultyStore::new(Arc::clone(&mode)));
-        let app = start_ok(
-            App::new()
-                .store(fail_closed_cfg(f_store.clone()))
-                .actor(OrderLedger.family(pname("orders")))
-                .saga(
-                    SagaHosting::new(FulfillmentSaga, pname("live-fault"), NoopTransport)
-                        .checkpoint_every(NonZeroU64::MIN)
-                        .react_from_family::<OrderEvent, 0>(pname("orders")),
-                ),
+        let mut app = within(App::begin().store(fail_closed_cfg(f_store.clone())).open())
+            .await
+            .expect("app starts");
+        within(app.entity(OrderLedger.family(pname("orders"))))
+            .await
+            .expect("app starts");
+        let saga = within(
+            app.saga(
+                SagaHosting::new(FulfillmentSaga, pname("live-fault"))
+                    .on_queue(
+                        fulfillment_queue(NoopWorker)
+                            .fault_escalation(StoreFaultEscalation::ReturnErrorOnly),
+                    )
+                    .checkpoint_every(NonZeroU64::MIN)
+                    .react_from_family::<OrderEvent, 0>(pname("orders")),
+            ),
         )
-        .await;
-        let saga: SagaRef<FulfillmentSaga> = app.saga();
-        let ord_stream = OutboxStreamAddressing::DedicatedFamily(pname("orders"))
-            .stream_key_for_entity_id(b"ord-fault");
+        .await
+        .expect("app starts");
+        let app = within(app.ready()).await.expect("app starts");
+        let ord_stream = family_stream("orders", "ord-fault");
         let raw = serde_json::to_vec(&OrderEvent::OrderPlaced {
             order_id: "ord-fault".to_owned(),
             cents: 50,
@@ -2290,7 +2431,6 @@ async fn startup_validation_guards_tenant_isolation_cancellable_catch_up_and_fau
     let store = Store::new(InMemoryStore::new());
     verify_without_reactions_guard(&store).await;
     verify_duplicate_reaction_guards(&store).await;
-    verify_assigned_placement_guard(&store).await;
     verify_stream_collision_and_duplicate_actor_guards(&store).await;
     verify_startup_catchup_io_errors().await;
     verify_multi_tenant_namespace_isolation().await;

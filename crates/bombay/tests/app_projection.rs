@@ -7,27 +7,20 @@ use core::convert::Infallible;
 use core::error::Error as CoreError;
 use core::fmt;
 use core::future::pending;
-use core::num::{NonZeroU32, NonZeroU64};
+use core::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::collections::BTreeSet;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use application_support::{retired, retired_clean, within};
-#[cfg(feature = "axum")]
-use bombay::NoExposedActors;
 use bombay::durable::{
-    AssignedKeys, ConfiguredStore, Decision, Entities, EntityRef, IntoEventStore, Namespace,
-    NoMigration, SharedError, StoreConfig, StoreFaultEscalation,
+    Decision, Entities, EntityRef, IntoEventStore, Namespace, SharedError, StoreConfig,
+    StoreFaultEscalation,
 };
 use bombay::entity::EntityId;
 use bombay::ports::identity::{DeploymentId, PrincipalAid, ProtocolName, TenantId};
-use bombay::ports::placement::{InMemoryPlacementAuthority, StaticMembership};
 use bombay::prelude::*;
-use bombay::{
-    ActorFailureAssessment, ActorRegistration, AppSubsystem, ApplicationIdentity, DeferredApp,
-    DeferredProjectionApp, HasAggregate, HostedProjection, Registrations, RetirementAssessment,
-    StartupBuilder, StartupContext,
-};
+use bombay::{ActorFailureAssessment, RetirementAssessment};
 use bombay_durable_drivers::fjall::FjallStore;
 use bombay_durable_drivers::memory::{InMemoryAllPos, InMemoryStore, InMemoryStoreError};
 use bombay_durable_drivers::tempdir;
@@ -38,13 +31,18 @@ use mnesis_store::checkpoint::{
 };
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandWrite,
-    GuardedCommit, GuardedWrite, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
+    GuardedCommit, GuardedWrite, InboxError, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
     PolicyValue,
 };
 use mnesis_store::projection::Projector;
+use mnesis_store::state::{Hydrated, SnapshotStore};
+use mnesis_store::table::{
+    AtomicCheckpointError, AtomicProjectionStore, ScopedTableBatch, StateTableStore,
+    TableBatchesError, TableError,
+};
 use mnesis_store::{
-    AppendError, CodecSnapshotStoreError, JsonCodec, PendingBatch, RawEventStore, SchemaVersion,
-    Store, StreamKey, WakeSource, pending_envelope,
+    AllWatermarkStore, AppendError, CodecSnapshotStoreError, JsonCodec, PendingBatch,
+    RawEventStore, SchemaVersion, Store, StreamKey, WakeSource, pending_envelope,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::sync::Notify;
@@ -70,29 +68,57 @@ macro_rules! await_ready {
         .await
     };
 }
+/// An application that hosts one projection.
+struct Reading<P: Projector> {
+    app: RunningApp,
+    proj: ProjectionRef<P>,
+}
+
+/// An application that hosts the orders and one projection.
+struct Serving<P: Projector> {
+    app: RunningApp,
+    orders: Entities<OrderLedger>,
+    proj: ProjectionRef<P>,
+}
+
 macro_rules! run_app {
-    ($s:expr, $p:expr) => {
-        start_ok(App::new().store($s).projection($p)).await
-    };
+    ($s:expr, $p:expr) => {{
+        let mut app = within(App::begin().store($s).open())
+            .await
+            .expect("app starts");
+        let proj = within(app.projection($p)).await.expect("app starts");
+        let app = within(app.ready()).await.expect("app starts");
+        Reading { app, proj }
+    }};
     ($s:expr, $a:expr, $p:expr) => {{
-        let b = App::new().store($s).actor($a);
-        start_ok(b.projection($p)).await
+        let mut app = within(App::begin().store($s).open())
+            .await
+            .expect("app starts");
+        let orders = within(app.entity($a)).await.expect("app starts");
+        let proj = within(app.projection($p)).await.expect("app starts");
+        let app = within(app.ready()).await.expect("app starts");
+        Serving { app, orders, proj }
     }};
 }
 macro_rules! try_app {
-    ($s:expr, $p:expr) => {
-        within(App::new().store($s).projection($p).start()).await
-    };
+    ($s:expr, $p:expr) => {{
+        let mut app = within(App::begin().store($s).open())
+            .await
+            .expect("app opens");
+        within(app.projection($p)).await
+    }};
     ($s:expr, $a:expr, $p:expr) => {{
-        let b = App::new().store($s).actor($a);
-        within(b.projection($p).start()).await
+        let mut app = within(App::begin().store($s).open())
+            .await
+            .expect("app opens");
+        within(app.actor($a))
+            .await
+            .expect("the earlier actor starts");
+        within(app.projection($p)).await
     }};
 }
 
 const fn assert_clone_and_debug<Val: Clone + fmt::Debug + Send + Sync + 'static>() {}
-const fn assert_has_proj<Actors: bombay::HasProjection<OrderProjector, Idx>, Idx>() {}
-#[cfg(feature = "axum")]
-const fn assert_no_exposed<Actors: NoExposedActors, Store, Id>(_: &App<Actors, Store, Id>) {}
 
 fn pname(raw: &str) -> ProtocolName {
     ProtocolName::try_from(Box::<str>::from(raw)).expect("protocol name")
@@ -106,21 +132,14 @@ fn make_ns(dep: &str, tenant: &str, family: &str, ctrl: &str) -> Namespace {
     let c = ctrl.parse::<PrincipalAid>().expect("ctrl");
     Namespace::new(d, t, pname(family), c)
 }
-async fn start_ok<Actors: Registrations, Store: Send>(
-    app: App<Actors, Store>,
-) -> RunningApp<Actors, Store> {
-    within(app.start()).await.expect("app starts")
-}
-async fn retire_ok<Actors: Registrations, Store>(app: RunningApp<Actors, Store>) {
+async fn retire_ok(app: RunningApp) {
     let report = retired_clean(app).await;
     assert_eq!(
         report.internal_failures(),
         ActorFailureAssessment::NoFailuresFound
     );
 }
-fn startup_err<Actors: Registrations, Store>(
-    res: Result<RunningApp<Actors, Store>, StartupError>,
-) -> StartupError {
+fn startup_err<Started>(res: Result<Started, StartupError>) -> StartupError {
     let Err(err) = res else {
         panic!("expected StartupError");
     };
@@ -271,34 +290,6 @@ impl ProbeActor {
     }
 }
 
-struct ProbeSubsystem;
-impl<Actors, Store, Identity, Idx> AppSubsystem<Actors, Store, Identity, Idx> for ProbeSubsystem
-where
-    Actors: Registrations<Identity>,
-    Actors::Entries: HasProjection<OrderProjector, Idx>,
-    Store: Clone + Send + 'static,
-    Identity: ApplicationIdentity,
-{
-    type Installed = DeferredApp<ProbeActor, ActorRegistration, Actors, Store, Identity>;
-    fn install(self, app: App<Actors, Store, Identity>) -> Self::Installed {
-        app.actor_with(|ctx| ProbeActor(Some(ctx.projection::<OrderProjector, Idx>())))
-    }
-}
-
-struct OrderProjectionBuilder(Arc<AtomicUsize>);
-impl<Actors, Store, Identity, Idx> StartupBuilder<Actors, Store, Identity, Idx>
-    for OrderProjectionBuilder
-where
-    Actors: Registrations<Identity> + HasAggregate<OrderLedger, Idx>,
-    Identity: ApplicationIdentity,
-{
-    type Registration = ProjectionHosting<OrderProjector>;
-    fn build(self, ctx: &StartupContext<'_, Actors, Store, Identity>) -> Self::Registration {
-        let _verified: Entities<OrderLedger> = ctx.entities::<OrderLedger, Idx>();
-        host_order("built-revenue", &self.0)
-    }
-}
-
 fn host_order(name: &str, applies: &Arc<AtomicUsize>) -> ProjectionHosting<OrderProjector> {
     ProjectionHosting::new(pname(name), SINGLE, OrderProjector::new(applies))
 }
@@ -308,15 +299,11 @@ fn host_peer(name: &str) -> ProjectionHosting<PeerProjector> {
 fn fail_closed_cfg<Backend>(store: Store<Backend>) -> StoreConfig<Backend> {
     StoreConfig::new(store).fault_escalation(StoreFaultEscalation::FailClosedShutdown)
 }
-fn order_total<Actors: Registrations + HasProjection<OrderProjector, Idx>, Store, Idx>(
-    app: &RunningApp<Actors, Store>,
-) -> u64 {
-    app.projection::<OrderProjector, _>().state().order_cents
+fn order_total(proj: &ProjectionRef<OrderProjector>) -> u64 {
+    proj.state().order_cents
 }
-fn peer_cents<Actors: Registrations + HasProjection<PeerProjector, Idx>, Store, Idx>(
-    app: &RunningApp<Actors, Store>,
-) -> u64 {
-    app.projection::<PeerProjector, _>().state().order_cents
+fn peer_cents(proj: &ProjectionRef<PeerProjector>) -> u64 {
+    proj.state().order_cents
 }
 async fn record_order(entity: EntityRef<OrderLedger>, cents: u64) {
     let res = within(entity.handle(CommerceEvent::OrderPlaced(cents))).await;
@@ -380,8 +367,6 @@ fn assert_dup_proj(err: StartupError, probe: PriorProbe) {
 
 #[test]
 fn public_projection_exports_variants_and_namespace_store_scope_matching() {
-    type Slot = HostedProjection<OrderProjector, InMemoryStore, JsonCodec>;
-    assert_has_proj::<(Slot, ()), bombay::behavior::Here>();
     assert_clone_and_debug::<bombay::durable::ProjectionRef<OrderProjector>>();
     assert_clone_and_debug::<bombay::durable::ProjectionView<RevenueSummary>>();
     let _: Option<bombay::durable::ProjectionHosting<OrderProjector>> = None;
@@ -417,11 +402,15 @@ fn public_projection_exports_variants_and_namespace_store_scope_matching() {
     }
 }
 
-async fn seed_three_orders<Backend: PolicyInbox + 'static>(store: Store<Backend>) {
-    let app = start_ok(App::new().store(store).actor(OrderLedger)).await;
-    record_order(app.entity("order-1"), 100).await;
-    record_order(app.entity("order-1"), 50).await;
-    record_order(app.entity("order-2"), 25).await;
+async fn seed_three_orders<Backend: DurableStoreBackend>(store: Store<Backend>) {
+    let mut app = within(App::begin().store(store).open())
+        .await
+        .expect("app starts");
+    let handles = within(app.entity(OrderLedger)).await.expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
+    record_order(handles.get("order-1"), 100).await;
+    record_order(handles.get("order-1"), 50).await;
+    record_order(handles.get("order-2"), 25).await;
     retire_ok(app).await;
 }
 
@@ -441,86 +430,72 @@ fn assert_caught_up_handles(proj: &ProjectionRef<OrderProjector>) {
     assert!(origins.contains("order-1") && origins.contains("order-2"));
 }
 
-async fn verify_live_tail_and_shutdown<Actors, Store, OrdIdx, ProjIdx>(
-    app: RunningApp<Actors, Store>,
-) where
-    Actors:
-        Registrations + HasAggregate<OrderLedger, OrdIdx> + HasProjection<OrderProjector, ProjIdx>,
-{
-    let proj: ProjectionRef<OrderProjector> = app.projection();
+async fn verify_live_tail_and_shutdown(serving: Serving<OrderProjector>) {
+    let Serving { app, orders, proj } = serving;
     assert_caught_up_handles(&proj);
-    record_order(app.entity("order-2"), 30).await;
-    record_order(app.entity("order-3"), 45).await;
+    record_order(orders.get("order-2"), 30).await;
+    record_order(orders.get("order-3"), 45).await;
     await_ready!(proj.folded_count() == 5);
     assert_eq!(proj.state().order_cents, 250);
     within(app.shutdown()).await.expect("clean shutdown");
 }
 
-async fn verify_reopen_resumes_from_shutdown_flush<Backend>(store: Store<Backend>, name: &str)
-where
-    Backend: PolicyInbox
-        + WakeSource<Error: Send + Sync + 'static>
-        + CheckpointStore<Vec<u8>, Backend::AllPosition>
-        + 'static,
-    Backend::AllStream: Unpin,
-{
+async fn verify_reopen_resumes_from_shutdown_flush<Backend: DurableStoreBackend>(
+    store: Store<Backend>,
+    name: &str,
+) {
     let calls = Arc::default();
-    let reopened = run_app!(store, OrderLedger, host_order(name, &calls));
-    let proj: ProjectionRef<OrderProjector> = reopened.projection();
+    let Serving { app, orders, proj } = run_app!(store, OrderLedger, host_order(name, &calls));
     assert_eq!(proj.status(), ProjectionStatus::Live);
     assert_eq!((proj.state().order_cents, count_of(&calls)), (250, 0));
     let baseline = proj.folded_count();
-    record_order(reopened.entity("order-4"), 10).await;
+    record_order(orders.get("order-4"), 10).await;
     await_ready!(proj.state().order_cents == 260);
     assert_eq!((count_of(&calls), proj.folded_count()), (1, baseline + 1));
-    retire_ok(reopened).await;
+    retire_ok(app).await;
 }
 
-async fn verify_deferred_and_prepared(store: Store<InMemoryStore>) {
-    type DefPeerApp<Actors, Store, Id> =
-        DeferredProjectionApp<PeerProjector, InMemoryStore, JsonCodec, Actors, Store, Id>;
+async fn verify_projections_catch_up_before_ready(store: Store<InMemoryStore>) {
     let built_calls = Arc::default();
-    let base = App::new().store(store).actor(OrderLedger);
-    let built = base.projection_built(OrderProjectionBuilder(Arc::clone(&built_calls)));
-    let deferred: DefPeerApp<_, _, _> = built.projection_with(|ctx| {
-        let _entities = ctx.entities::<OrderLedger, _>();
-        let _earlier: ProjectionRef<OrderProjector> = ctx.projection();
-        host_peer("with-rev")
-    });
-    #[cfg(feature = "axum")]
-    assert_no_exposed(&deferred);
-    let prepared: PreparedApp<_, _, _> = within(deferred.start_unexposed()).await.expect("prep");
-    let prep_ord: ProjectionRef<OrderProjector> = prepared.projection();
-    assert_eq!(prep_ord.state().order_cents, 260);
+    let mut app = within(App::begin().store(store).open())
+        .await
+        .expect("open");
+    let _orders: Entities<OrderLedger> = within(app.entity(OrderLedger)).await.expect("open");
+    let revenue: ProjectionRef<OrderProjector> =
+        within(app.projection(host_order("built-revenue", &built_calls)))
+            .await
+            .expect("open");
+    let peer: ProjectionRef<PeerProjector> = within(app.projection(host_peer("with-rev")))
+        .await
+        .expect("open");
+    assert_eq!(revenue.state().order_cents, 260);
     assert_eq!(count_of(&built_calls), 6);
-    let exposed = within(prepared.expose_mesh()).await.expect("expose");
-    assert_eq!(peer_cents(&exposed), 260);
-    retire_ok(exposed).await;
+    let app = within(app.ready()).await.expect("ready");
+    assert_eq!(peer_cents(&peer), 260);
+    retire_ok(app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catch_up_barrier_live_tail_shutdown_flush_reopen_and_deferred_wiring() {
-    type Slot = HostedProjection<OrderProjector, InMemoryStore, JsonCodec>;
     let mem = Store::new(InMemoryStore::new());
     seed_three_orders(mem.clone()).await;
     let calls = Arc::default();
     let cad = NonZeroU64::new(64).expect("64");
-    let base = App::new().store(mem.clone()).actor(OrderLedger);
-    let with_proj: App<(Slot, _), _, _> =
-        base.projection(host_order("rev-main", &calls).checkpoint_every(cad));
-    #[cfg(feature = "axum")]
-    assert_no_exposed(&with_proj);
-    let builder = with_proj.install(ProbeSubsystem);
-    #[cfg(feature = "axum")]
-    assert_no_exposed(&builder);
-
-    let app = start_ok(builder).await;
+    let mut app = within(App::begin().store(mem.clone()).open())
+        .await
+        .expect("app starts");
+    let orders = within(app.entity(OrderLedger)).await.expect("app starts");
+    let hosting = host_order("rev-main", &calls).checkpoint_every(cad);
+    let proj = within(app.projection(hosting)).await.expect("app starts");
+    let reader: ActorRef<ProbeActor> = within(app.actor(ProbeActor(Some(proj.clone()))))
+        .await
+        .expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
     assert_eq!(count_of(&calls), 3);
-    let reader: ActorRef<ProbeActor> = app.actor();
     assert_eq!(within(reader.order_total()).await.expect("reader"), 175);
-    verify_live_tail_and_shutdown(app).await;
+    verify_live_tail_and_shutdown(Serving { app, orders, proj }).await;
     verify_reopen_resumes_from_shutdown_flush(mem.clone(), "rev-main").await;
-    verify_deferred_and_prepared(mem).await;
+    verify_projections_catch_up_before_ready(mem).await;
 
     let dir = tempdir().expect("tempdir");
     let fj_one = FjallStore::builder(dir.path()).open().expect("open");
@@ -546,53 +521,68 @@ async fn replica_owners_isolate_checkpoints_and_duplicate_keys_or_types_fail_fas
         h.checkpoint_every(NonZeroU64::MIN)
     };
     let app_a = run_app!(store.clone(), OrderLedger, rep("rep-a", &zero));
-    retire_ok(run_app!(store.clone(), rep("rep-b", &zero))).await;
-    record_order(app_a.entity("order-9"), 60).await;
-    record_order(app_a.entity("order-9"), 70).await;
-    await_ready!(order_total(&app_a) == 305);
-    retire_ok(app_a).await;
+    retire_ok(run_app!(store.clone(), rep("rep-b", &zero)).app).await;
+    record_order(app_a.orders.get("order-9"), 60).await;
+    record_order(app_a.orders.get("order-9"), 70).await;
+    await_ready!(order_total(&app_a.proj) == 305);
+    retire_ok(app_a.app).await;
 
     let (calls_a, calls_b) = (Arc::default(), Arc::default());
     let reopen_a = run_app!(store.clone(), rep("rep-a", &calls_a));
-    assert_eq!((order_total(&reopen_a), count_of(&calls_a)), (305, 0));
-    retire_ok(reopen_a).await;
+    assert_eq!((order_total(&reopen_a.proj), count_of(&calls_a)), (305, 0));
+    retire_ok(reopen_a.app).await;
     let reopen_b = run_app!(store.clone(), rep("rep-b", &calls_b));
-    assert_eq!((order_total(&reopen_b), count_of(&calls_b)), (305, 2));
-    retire_ok(reopen_b).await;
+    assert_eq!((order_total(&reopen_b.proj), count_of(&calls_b)), (305, 2));
+    retire_ok(reopen_b.app).await;
 
-    let dup = App::new().store(store.clone()).projection(host_peer("a"));
-    let dup_err = startup_err(within(dup.projection(host_peer("b")).start()).await);
+    let mut dup = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("app opens");
+    within(dup.projection(host_peer("a")))
+        .await
+        .expect("the earlier projection starts");
+    let dup_err = startup_err(within(dup.projection(host_peer("b"))).await);
     let StartupError::DuplicateActor { actor, started } = dup_err else {
         panic!("expected DuplicateActor");
     };
     assert!(actor.contains("PeerProjector") && started.actors().is_empty());
 
-    let h_k = host_order("k", &zero);
-    let s2 = App::new().store(store.clone()).projection(h_k);
-    let e2 = startup_err(within(s2.projection(host_peer("k")).start()).await);
-    assert_dup_proj(e2, PriorProbe::Absent);
+    let mut second = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("app opens");
+    within(second.projection(host_order("k", &zero)))
+        .await
+        .expect("the earlier projection starts");
+    let second_err = startup_err(within(second.projection(host_peer("k"))).await);
+    assert_dup_proj(second_err, PriorProbe::Absent);
 
-    let s3 = App::new().store(store).actor(ProbeActor::default());
-    let s3 = s3.projection(host_order("k", &zero));
-    let e3 = startup_err(within(s3.projection_with(|_| host_peer("k")).start()).await);
-    assert_dup_proj(e3, PriorProbe::Retired);
+    let mut third = within(App::begin().store(store).open())
+        .await
+        .expect("app opens");
+    within(third.actor(ProbeActor::default()))
+        .await
+        .expect("the earlier actor starts");
+    within(third.projection(host_order("k", &zero)))
+        .await
+        .expect("the earlier projection starts");
+    let third_err = startup_err(within(third.projection(host_peer("k"))).await);
+    assert_dup_proj(third_err, PriorProbe::Retired);
 }
 
 async fn seed_commerce<Cfg, Kind>(cfg: Cfg, ord: u64, pay: u64)
 where
-    Cfg: IntoEventStore<
-            Kind,
-            Backend = InMemoryStore,
-            Codec = JsonCodec,
-            Authority = Infallible,
-            Migration = NoMigration,
-        >,
+    Cfg: IntoEventStore<Kind, Backend = InMemoryStore, Codec = JsonCodec>,
 {
     let o = OrderLedger.family(pname("orders"));
     let p = PaymentLedger.family(pname("payments"));
-    let app = start_ok(App::new().store(cfg).actor(o).actor(p)).await;
-    record_order(app.entity("ord-1"), ord).await;
-    let pay_ref: EntityRef<PaymentLedger> = app.entity("pay-1");
+    let mut app = within(App::begin().store(cfg).open())
+        .await
+        .expect("app starts");
+    let orders = within(app.entity(o)).await.expect("app starts");
+    let payment_ledgers = within(app.entity(p)).await.expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
+    record_order(orders.get("ord-1"), ord).await;
+    let pay_ref: EntityRef<PaymentLedger> = payment_ledgers.get("pay-1");
     let res = within(pay_ref.handle(CommerceEvent::PaymentCaptured(pay))).await;
     assert!(matches!(res, Ok(Decision::Changed(_))));
     retire_ok(app).await;
@@ -603,16 +593,14 @@ async fn read_scoped(
     ns: &Namespace,
     h: ProjectionHosting<PeerProjector>,
 ) -> (u64, u64) {
-    let app = run_app!(StoreConfig::new(store.clone()).namespace(ns.clone()), h);
-    let state = app.projection::<PeerProjector, _>().state();
+    let Reading { app, proj } = run_app!(StoreConfig::new(store.clone()).namespace(ns.clone()), h);
+    let state = proj.state();
     let pair = (state.order_cents, state.payment_cents);
     retire_ok(app).await;
     pair
 }
 
-fn assert_filter_unsupported<Actors: Registrations, Store>(
-    res: Result<RunningApp<Actors, Store>, StartupError>,
-) {
+fn assert_filter_unsupported<Started>(res: Result<Started, StartupError>) {
     let StartupError::ProjectionFilterUnsupported {
         projection,
         name,
@@ -627,7 +615,7 @@ fn assert_filter_unsupported<Actors: Registrations, Store>(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stream_filters_isolate_tenants_and_reject_empty_or_assigned_existing_filters() {
+async fn stream_filters_isolate_tenants_and_reject_empty_filters() {
     let store = Store::new(InMemoryStore::new());
     let ns_a = make_ns("prod", "tenant-a", "default", CTRL_A);
     let ns_b = make_ns("prod", "tenant-b", "default", CTRL_A);
@@ -653,29 +641,14 @@ async fn stream_filters_isolate_tenants_and_reject_empty_or_assigned_existing_fi
     seed_commerce(ded.clone(), 120, 55).await;
     let h_ded = host_peer("ded-orders").from_families([pname("orders")]);
     let reader = run_app!(ded.clone(), h_ded);
-    let ded_state = reader.projection::<PeerProjector, _>().state();
+    let ded_state = reader.proj.state();
     assert_eq!((ded_state.order_cents, ded_state.payment_cents), (120, 0));
-    retire_ok(reader).await;
+    retire_ok(reader.app).await;
 
     let ef = host_peer("ef").from_families([]);
     assert_filter_unsupported(try_app!(ded.clone(), ef));
     let en = host_peer("en").from_namespaces([]);
     assert_filter_unsupported(try_app!(ded, en));
-
-    let s = Store::new(InMemoryStore::new());
-    let ns = make_ns("prod", "legacy", "orders", CTRL_A);
-    let auth = InMemoryPlacementAuthority::standard(StaticMembership::standard());
-    let ex =
-        || StoreConfig::new(s.clone()).assigned(ns.clone(), auth.clone(), AssignedKeys::Existing);
-    let xf = host_peer("xf").from_families([pname("orders")]);
-    assert_filter_unsupported(try_app!(ex(), xf));
-    let xn = host_peer("xn").from_namespaces([ns.clone()]);
-    assert_filter_unsupported(try_app!(ex(), xn));
-
-    append_order_raw(&s, b"legacy-raw-1", 77).await;
-    let ok_app = run_app!(ex(), host_peer("ex-ok"));
-    assert_eq!(peer_cents(&ok_app), 77);
-    retire_ok(ok_app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -692,7 +665,7 @@ async fn skipped_only_live_traffic_advances_durable_checkpoint_at_cadence_withou
     assert_eq!((count_of(&acc_one), count_of(&app_cnt_one)), (1, 1));
 
     append_raw(&store, b"raw-noise", "NoisePulse", b"{not-json").await;
-    let ord_ref: EntityRef<OrderLedger> = app_one.entity("ord-1");
+    let ord_ref: EntityRef<OrderLedger> = app_one.orders.get("ord-1");
     for seq in 1..=8_u64 {
         let res = within(ord_ref.handle(CommerceEvent::NoisePulse(seq))).await;
         assert!(res.is_ok());
@@ -703,9 +676,12 @@ async fn skipped_only_live_traffic_advances_durable_checkpoint_at_cadence_withou
 
     let (acc_two, app_cnt_two) = (Arc::default(), Arc::default());
     let app_two = run_app!(store, mk_host(&acc_two, &app_cnt_two));
-    assert_eq!((order_total(&app_two), count_of(&app_cnt_two)), (10, 0));
+    assert_eq!(
+        (order_total(&app_two.proj), count_of(&app_cnt_two)),
+        (10, 0)
+    );
     assert!(count_of(&acc_two) <= 2);
-    retire_ok(app_two).await;
+    retire_ok(app_two.app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -716,26 +692,29 @@ async fn checkpoint_conflict_reloads_automatically_via_arc_without_cloning_proje
     let pri_calls = Arc::default();
     let h_pri = host_order("ck", &pri_calls).checkpoint_every(NonZeroU64::new(2).expect("2"));
     let primary = run_app!(store.clone(), OrderLedger, h_pri);
-    let pri_proj: ProjectionRef<OrderProjector> = primary.projection();
+    let pri_proj = primary.proj;
     assert_eq!(pri_proj.state().order_cents, 100);
-    record_order(primary.entity("ord-c"), 200).await;
+    record_order(primary.orders.get("ord-c"), 200).await;
     await_ready!(pri_proj.state().order_cents == 300);
 
     let contender = run_app!(store.clone(), host_peer("ck"));
-    assert_eq!(peer_cents(&contender), 300);
-    retire_ok(contender).await;
+    assert_eq!(peer_cents(&contender.proj), 300);
+    retire_ok(contender.app).await;
 
-    record_order(primary.entity("ord-c"), 300).await;
-    record_order(primary.entity("ord-c"), 400).await;
+    record_order(primary.orders.get("ord-c"), 300).await;
+    record_order(primary.orders.get("ord-c"), 400).await;
     await_ready!(pri_proj.state().order_cents == 1_000);
     await_ready!(pri_proj.status() == ProjectionStatus::Live);
     assert!(count_of(&pri_calls) >= 5);
-    retire_ok(primary).await;
+    retire_ok(primary.app).await;
 
     let ver_calls = Arc::default();
     let verifier = run_app!(store, host_order("ck", &ver_calls));
-    assert_eq!((order_total(&verifier), count_of(&ver_calls)), (1_000, 0));
-    retire_ok(verifier).await;
+    assert_eq!(
+        (order_total(&verifier.proj), count_of(&ver_calls)),
+        (1_000, 0)
+    );
+    retire_ok(verifier.app).await;
 }
 
 type JsonErr = serde_json::Error;
@@ -779,10 +758,10 @@ async fn schema_version_mismatch_fails_closed_or_rebuilds_from_genesis() {
 
     let h1 = host_v(v1, ProjectionSchemaPolicy::FailClosed, &zero);
     let app_v1 = run_app!(store.clone(), OrderLedger, h1);
-    record_order(app_v1.entity("ord-s"), 100).await;
-    record_order(app_v1.entity("ord-s"), 250).await;
-    await_ready!(order_total(&app_v1) == 350);
-    retire_ok(app_v1).await;
+    record_order(app_v1.orders.get("ord-s"), 100).await;
+    record_order(app_v1.orders.get("ord-s"), 250).await;
+    await_ready!(order_total(&app_v1.proj) == 350);
+    retire_ok(app_v1.app).await;
 
     let h_fail = host_v(v2, ProjectionSchemaPolicy::FailClosed, &zero);
     let err = startup_err(try_app!(store.clone(), ProbeActor::default(), h_fail));
@@ -792,15 +771,18 @@ async fn schema_version_mismatch_fails_closed_or_rebuilds_from_genesis() {
     let reb_calls = Arc::default();
     let h_reb = host_v(v2, ProjectionSchemaPolicy::RebuildOnMismatch, &reb_calls);
     let rebuilt = run_app!(store.clone(), h_reb);
-    assert_eq!((order_total(&rebuilt), count_of(&reb_calls)), (350, 2));
-    retire_ok(rebuilt).await;
+    assert_eq!((order_total(&rebuilt.proj), count_of(&reb_calls)), (350, 2));
+    retire_ok(rebuilt.app).await;
 
     let fc = ProjectionSchemaPolicy::FailClosed;
     for policy in [fc, ProjectionSchemaPolicy::RebuildOnMismatch] {
         let resumed_calls = Arc::default();
         let resumed = run_app!(store.clone(), host_v(v2, policy, &resumed_calls));
-        assert_eq!((order_total(&resumed), count_of(&resumed_calls)), (350, 0));
-        retire_ok(resumed).await;
+        assert_eq!(
+            (order_total(&resumed.proj), count_of(&resumed_calls)),
+            (350, 0)
+        );
+        retire_ok(resumed.app).await;
     }
 }
 
@@ -826,12 +808,13 @@ impl FaultyStore {
 type MemPos = InMemoryAllPos;
 type Batch<'a> = PendingBatch<'a>;
 type MemRes<Val> = Result<Val, InMemoryStoreError>;
+type MemInbox<Val> = Result<Val, InboxError<InMemoryStoreError>>;
 type MemApp<Val> = Result<Val, AppendError<InMemoryStoreError>>;
-type AuthRes = MemRes<AuthorityChange>;
+type AuthRes = MemInbox<AuthorityChange>;
 type CmdRes = MemApp<CommandCommit<MemPos>>;
-type PolRes = MemRes<PolicyRead<MemPos>>;
+type PolRes = MemInbox<PolicyRead<MemPos>>;
 type OptRev = Option<PolicyRevision>;
-type PolChg = MemRes<PolicyChange>;
+type PolChg = MemInbox<PolicyChange>;
 type GrdRes = MemApp<GuardedCommit<MemPos>>;
 type HydRes = MemRes<CheckpointHydrated<Vec<u8>, MemPos>>;
 type CkptW<'a> = CheckpointWrite<'a, Vec<u8>, MemPos>;
@@ -877,7 +860,11 @@ impl CommandInbox for FaultyStore {
     async fn transfer_authority(&self, s: &StreamKey, e: Option<NonZeroU64>) -> AuthRes {
         self.inner.transfer_authority(s, e).await
     }
-    async fn lookup_command(&self, s: &StreamKey, k: CommandKey) -> MemRes<CommandLookup<MemPos>> {
+    async fn lookup_command(
+        &self,
+        s: &StreamKey,
+        k: CommandKey,
+    ) -> MemInbox<CommandLookup<MemPos>> {
         self.inner.lookup_command(s, k).await
     }
     async fn commit_command(&self, s: &StreamKey, w: CommandWrite<'_>) -> CmdRes {
@@ -897,6 +884,29 @@ impl PolicyInbox for FaultyStore {
     }
 }
 
+impl SnapshotStore<Vec<u8>, Version> for FaultyStore {
+    type Error = InMemoryStoreError;
+
+    async fn hydrate(
+        &self,
+        id: &impl Id,
+        schema_version: NonZeroU32,
+    ) -> MemRes<Hydrated<Vec<u8>, Version>> {
+        SnapshotStore::<Vec<u8>, Version>::hydrate(&self.inner, id, schema_version).await
+    }
+
+    async fn commit(
+        &self,
+        id: &impl Id,
+        schema_version: NonZeroU32,
+        position: Version,
+        state: &Vec<u8>,
+    ) -> MemRes<()> {
+        SnapshotStore::<Vec<u8>, Version>::commit(&self.inner, id, schema_version, position, state)
+            .await
+    }
+}
+
 impl CheckpointStore<Vec<u8>, MemPos> for FaultyStore {
     type Error = InMemoryStoreError;
     async fn hydrate_checkpoint(&self, id: &impl Id, v: NonZeroU32) -> HydRes {
@@ -911,6 +921,78 @@ impl CheckpointStore<Vec<u8>, MemPos> for FaultyStore {
             return Err(CheckpointError::Store(InMemoryStoreError::CorruptVersion));
         }
         self.inner.commit_checkpoint(id, w).await
+    }
+}
+
+impl AllWatermarkStore for FaultyStore {
+    async fn await_readable_head(&self) -> MemRes<Option<MemPos>> {
+        self.inner.await_readable_head().await
+    }
+}
+
+impl StateTableStore for FaultyStore {
+    type Error = InMemoryStoreError;
+
+    async fn get_entry(
+        &self,
+        table: &impl Id,
+        key: &TableKey,
+    ) -> Result<Option<TableEntry>, TableError<Self::Error>> {
+        self.inner.get_entry(table, key).await
+    }
+
+    async fn scan_entries(
+        &self,
+        table: &impl Id,
+        range: &TableRange,
+        limit: ScanLimit,
+    ) -> Result<TablePage, TableError<Self::Error>> {
+        self.inner.scan_entries(table, range, limit).await
+    }
+
+    async fn scan_expired_entries(
+        &self,
+        table: &impl Id,
+        as_of: ExpiryTick,
+        after: Option<&ExpiredCursor>,
+        limit: ScanLimit,
+    ) -> Result<ExpiredPage, TableError<Self::Error>> {
+        self.inner
+            .scan_expired_entries(table, as_of, after, limit)
+            .await
+    }
+
+    async fn commit_table_batch(
+        &self,
+        table: &impl Id,
+        batch: &TableBatch,
+    ) -> Result<CommittedBatch, TableError<Self::Error>> {
+        self.inner.commit_table_batch(table, batch).await
+    }
+
+    async fn commit_table_batches(
+        &self,
+        tables: &[ScopedTableBatch<'_>],
+    ) -> Result<Vec<CommittedBatch>, TableBatchesError<Self::Error>> {
+        self.inner.commit_table_batches(tables).await
+    }
+
+    fn point_lock_keys(&self) -> Option<NonZeroUsize> {
+        self.inner.point_lock_keys()
+    }
+}
+
+impl AtomicProjectionStore<MemPos> for FaultyStore {
+    async fn commit_checkpoint_with_tables(
+        &self,
+        checkpoint_id: &impl Id,
+        checkpoint: CkptW<'_>,
+        tables_to_clear: &[&StreamKey],
+        tables: &[ScopedTableBatch<'_>],
+    ) -> Result<NonZeroU64, AtomicCheckpointError<InMemoryStoreError>> {
+        self.inner
+            .commit_checkpoint_with_tables(checkpoint_id, checkpoint, tables_to_clear, tables)
+            .await
     }
 }
 
@@ -942,12 +1024,8 @@ async fn verify_catch_up_failures_retire_earlier_actors() {
     );
 }
 
-async fn assert_io_fault_escalates<Actors, Idx>(
-    app: RunningApp<Actors, ConfiguredStore<FaultyStore>>,
-) where
-    Actors: Registrations + HasProjection<PeerProjector, Idx>,
-{
-    let proj: ProjectionRef<PeerProjector> = app.projection();
+async fn assert_io_fault_escalates(reading: Reading<PeerProjector>) {
+    let Reading { app, proj } = reading;
     within(app.stopped()).await;
     await_ready!(proj.status() == ProjectionStatus::Failed);
     assert!(
@@ -967,24 +1045,26 @@ async fn apply_and_decode_failures_isolate_from_writes_while_store_io_escalates_
     let store = Store::new(InMemoryStore::new());
     let ceil_p = OrderProjector::tracked(&zero, &zero, Some(500));
     let ceil_h = ProjectionHosting::new(pname("ceil-proj"), SINGLE, ceil_p);
-    let app = run_app!(fail_closed_cfg(store), OrderLedger, ceil_h);
-    let proj: ProjectionRef<OrderProjector> = app.projection();
-    record_order(app.entity("ord-1"), 200).await;
+    let Serving { app, orders, proj } = run_app!(fail_closed_cfg(store), OrderLedger, ceil_h);
+    record_order(orders.get("ord-1"), 200).await;
     await_ready!(proj.state().order_cents == 200);
-    record_order(app.entity("ord-1"), 400).await;
+    record_order(orders.get("ord-1"), 400).await;
     await_ready!(proj.status() == ProjectionStatus::Failed);
     assert!(proj.failure().expect("apply cause").is::<CeilingExceeded>());
     assert_eq!(proj.state().order_cents, 200);
     assert!(!app.shutdown_signal().is_triggered());
-    record_order(app.entity("ord-2"), 90).await;
+    record_order(orders.get("ord-2"), 90).await;
     within(app.shutdown())
         .await
         .expect("read-side apply error keeps shutdown clean");
 
     let dec_store = Store::new(InMemoryStore::new());
     let dec_cfg = fail_closed_cfg(dec_store.clone());
-    let dec_app = run_app!(dec_cfg, OrderLedger, host_peer("dec-iso"));
-    let dec_proj: ProjectionRef<PeerProjector> = dec_app.projection();
+    let Serving {
+        app: dec_app,
+        orders: dec_orders,
+        proj: dec_proj,
+    } = run_app!(dec_cfg, OrderLedger, host_peer("dec-iso"));
     append_raw(&dec_store, b"corrupt-ok", "OrderPlaced", b"{bad").await;
     await_ready!(dec_proj.status() == ProjectionStatus::Failed);
     assert!(
@@ -994,7 +1074,7 @@ async fn apply_and_decode_failures_isolate_from_writes_while_store_io_escalates_
             .is::<serde_json::Error>()
     );
     assert!(!dec_app.shutdown_signal().is_triggered());
-    record_order(dec_app.entity("ord-healthy"), 125).await;
+    record_order(dec_orders.get("ord-healthy"), 125).await;
     within(dec_app.shutdown())
         .await
         .expect("read-side decode error keeps shutdown clean");
@@ -1013,17 +1093,20 @@ async fn apply_and_decode_failures_isolate_from_writes_while_store_io_escalates_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn projector_panics_isolate_from_writes_and_shutdown_flush_faults_escalate_unclean() {
     let live_cfg = fail_closed_cfg(Store::new(InMemoryStore::new()));
-    let live_app = run_app!(live_cfg, OrderLedger, host_peer("live-panic"));
-    let live_proj: ProjectionRef<PeerProjector> = live_app.projection();
-    record_order(live_app.entity("ord-p"), 50).await;
-    await_ready!(peer_cents(&live_app) == 50);
-    record_order(live_app.entity("ord-p"), PANIC_SENTINEL).await;
+    let Serving {
+        app: live_app,
+        orders: live_orders,
+        proj: live_proj,
+    } = run_app!(live_cfg, OrderLedger, host_peer("live-panic"));
+    record_order(live_orders.get("ord-p"), 50).await;
+    await_ready!(peer_cents(&live_proj) == 50);
+    record_order(live_orders.get("ord-p"), PANIC_SENTINEL).await;
     await_ready!(live_proj.status() == ProjectionStatus::Failed);
     let panic_msg = live_proj.failure().expect("panic cause").to_string();
     assert!(panic_msg.contains("simulated projector panic"));
-    assert_eq!(peer_cents(&live_app), 50);
+    assert_eq!(peer_cents(&live_proj), 50);
     assert!(!live_app.shutdown_signal().is_triggered());
-    record_order(live_app.entity("ord-healthy"), 80).await;
+    record_order(live_orders.get("ord-healthy"), 80).await;
     let rep = retired(live_app).await;
     assert_eq!(
         rep.internal_failures(),
@@ -1039,10 +1122,12 @@ async fn projector_panics_isolate_from_writes_and_shutdown_flush_faults_escalate
         let flush_mode = Arc::new(AtomicU8::new(FAULT_NONE));
         let flush_store = Store::new(FaultyStore::new(Arc::clone(&flush_mode)));
         let cfg = StoreConfig::new(flush_store.clone()).fault_escalation(esc);
-        let flush_app = run_app!(cfg, host_peer("shutdown-flush"));
-        let flush_proj: ProjectionRef<PeerProjector> = flush_app.projection();
+        let Reading {
+            app: flush_app,
+            proj: flush_proj,
+        } = run_app!(cfg, host_peer("shutdown-flush"));
         append_order_raw(&flush_store, b"unflushed-tail", 42).await;
-        await_ready!(peer_cents(&flush_app) == 42);
+        await_ready!(peer_cents(&flush_proj) == 42);
         assert!(!flush_app.shutdown_signal().is_triggered());
         flush_mode.store(FAULT_COMMIT, Ordering::Release);
         let outcome = within(flush_app.shutdown()).await;
@@ -1058,13 +1143,15 @@ async fn projector_panics_isolate_from_writes_and_shutdown_flush_faults_escalate
 
     let rep_mode = Arc::new(AtomicU8::new(FAULT_NONE));
     let rep_store = Store::new(FaultyStore::new(Arc::clone(&rep_mode)));
-    let rep_app = run_app!(
+    let Reading {
+        app: rep_app,
+        proj: rep_proj,
+    } = run_app!(
         fail_closed_cfg(rep_store.clone()),
         host_peer("shutdown-report")
     );
-    let rep_proj: ProjectionRef<PeerProjector> = rep_app.projection();
     append_order_raw(&rep_store, b"unflushed-report", 42).await;
-    await_ready!(peer_cents(&rep_app) == 42);
+    await_ready!(peer_cents(&rep_proj) == 42);
     rep_mode.store(FAULT_COMMIT, Ordering::Release);
     let report = retired(rep_app).await;
     assert_eq!(
@@ -1088,15 +1175,15 @@ async fn projector_panics_isolate_from_writes_and_shutdown_flush_faults_escalate
 async fn startup_catch_up_barrier_cancels_on_stop_handle_and_retires_started_actors() {
     let pre_store = Store::new(InMemoryStore::new());
     append_order_raw(&pre_store, b"pre-stop", 10).await;
-    let pre_app = App::new()
-        .store(pre_store)
-        .actor_with(|ctx| {
-            ctx.stop_handle().stop();
-            ProbeActor::default()
-        })
-        .projection(host_peer("cancelled-pre"));
-    let StartupError::Stopped { actor, started } = startup_err(within(pre_app.start()).await)
-    else {
+    let mut pre_app = within(App::begin().store(pre_store).open())
+        .await
+        .expect("app opens");
+    within(pre_app.actor(ProbeActor::default()))
+        .await
+        .expect("the earlier actor starts");
+    pre_app.stop_handle().stop();
+    let cancelled = within(pre_app.projection(host_peer("cancelled-pre"))).await;
+    let StartupError::Stopped { actor, started } = startup_err(cancelled) else {
         panic!("expected StartupError::Stopped");
     };
     assert!(actor.contains("PeerProjector"));
@@ -1107,18 +1194,17 @@ async fn startup_catch_up_barrier_cancels_on_stop_handle_and_retires_started_act
         let waiter = Arc::clone(&paused);
         let mode = Arc::new(AtomicU8::new(pause_mode));
         let store = Store::new(FaultyStore::with_pause(mode, paused));
-        let stop_slot: Arc<OnceLock<StopHandle>> = Arc::default();
-        let slot_writer = Arc::clone(&stop_slot);
-        let app = App::new()
-            .store(store)
-            .actor_with(move |ctx| {
-                let _ok = slot_writer.set(ctx.stop_handle());
-                ProbeActor::default()
-            })
-            .projection(host_peer("cancelled-catchup"));
-        let (start_res, ()) = tokio::join!(within(app.start()), async {
+        let mut app = within(App::begin().store(store).open())
+            .await
+            .expect("app opens");
+        within(app.actor(ProbeActor::default()))
+            .await
+            .expect("the earlier actor starts");
+        let stop = app.stop_handle();
+        let catching_up = app.projection(host_peer("cancelled-catchup"));
+        let (start_res, ()) = tokio::join!(within(catching_up), async {
             within(waiter.notified()).await;
-            stop_slot.get().expect("captured StopHandle").stop();
+            stop.stop();
         });
         let StartupError::Stopped {
             actor: stopped_actor,
@@ -1180,18 +1266,25 @@ fn host_panicking_state(name: &str) -> ProjectionHosting<PanickingStateProjector
 #[tokio::test]
 async fn state_codec_panics_and_same_batch_decode_prefix_preserve_causes_and_isolation() {
     let enc_store = Store::new(InMemoryStore::new());
-    let enc_base = App::new()
-        .store(fail_closed_cfg(enc_store))
-        .actor(ProbeActor::default())
-        .actor(OrderLedger);
-    let enc_app = start_ok(enc_base.projection(host_panicking_state("state-encode"))).await;
-    let enc_proj: ProjectionRef<PanickingStateProjector> = enc_app.projection();
-    record_order(enc_app.entity("ord-enc"), 777).await;
+    let mut enc_app = within(App::begin().store(fail_closed_cfg(enc_store)).open())
+        .await
+        .expect("app starts");
+    within(enc_app.actor(ProbeActor::default()))
+        .await
+        .expect("app starts");
+    let enc_orders = within(enc_app.entity(OrderLedger))
+        .await
+        .expect("app starts");
+    let enc_proj = within(enc_app.projection(host_panicking_state("state-encode")))
+        .await
+        .expect("app starts");
+    let enc_app = within(enc_app.ready()).await.expect("app starts");
+    record_order(enc_orders.get("ord-enc"), 777).await;
     await_ready!(enc_proj.status() == ProjectionStatus::Failed);
     let enc_msg = enc_proj.failure().expect("encode panic").to_string();
     assert!(enc_msg.contains("simulated state encode panic"));
     assert!(!enc_app.shutdown_signal().is_triggered());
-    record_order(enc_app.entity("ord-still-healthy"), 25).await;
+    record_order(enc_orders.get("ord-still-healthy"), 25).await;
     let enc_report = retired(enc_app).await;
     assert_probe_retired(&enc_report);
     assert_eq!(
@@ -1201,13 +1294,16 @@ async fn state_codec_panics_and_same_batch_decode_prefix_preserve_causes_and_iso
 
     DECODE_PANIC_ARMED.store(false, Ordering::Release);
     let dec_ckpt_store = Store::new(InMemoryStore::new());
-    let seed_app = run_app!(
+    let Serving {
+        app: seed_app,
+        orders: seed_orders,
+        proj: seed_proj,
+    } = run_app!(
         dec_ckpt_store.clone(),
         OrderLedger,
         host_panicking_state("state-decode")
     );
-    let seed_proj: ProjectionRef<PanickingStateProjector> = seed_app.projection();
-    record_order(seed_app.entity("ord-dec"), 888).await;
+    record_order(seed_orders.get("ord-dec"), 888).await;
     await_ready!(seed_proj.state().cents == 888);
     retire_ok(seed_app).await;
 
@@ -1231,8 +1327,10 @@ async fn state_codec_panics_and_same_batch_decode_prefix_preserve_causes_and_iso
 
     let batch_store = Store::new(InMemoryStore::new());
     let batch_h = ProjectionHosting::new(pname("batch-prefix"), SINGLE, PanickingStateProjector);
-    let batch_app = run_app!(batch_store.clone(), batch_h);
-    let batch_proj: ProjectionRef<PanickingStateProjector> = batch_app.projection();
+    let Reading {
+        app: batch_app,
+        proj: batch_proj,
+    } = run_app!(batch_store.clone(), batch_h);
     append_order_raw(&batch_store, b"batch-good", 60).await;
     append_raw(&batch_store, b"batch-corrupt", "OrderPlaced", b"{bad").await;
     await_ready!(batch_proj.status() == ProjectionStatus::Failed);

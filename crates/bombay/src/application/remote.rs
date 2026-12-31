@@ -2,340 +2,31 @@
 
 use core::future::Future;
 use core::hash::Hash;
-use core::num::NonZeroU64;
-use std::sync::Arc;
 
 use behavior::Protocol;
-#[cfg(feature = "durable")]
-use tokio::sync::mpsc;
 
-use super::actor::{ActorRef, LocalCallError, MethodCalls, ProtocolOf, RegisteredActor};
-use super::identity::{AppIdentity, CloseFailure, ExposeFailure};
-use super::keyed_pool::{KeyedPoolRef, KeyedPooled, StartedKeyedPool};
+use super::actor::{
+    ActorRef, BehaviorOf, LocalCallError, LocalClient, MethodCalls, ProtocolOf, RegisteredActor,
+};
+use super::batch_pool::BatchPooled;
+use super::keyed_pool::{KeyedPoolRef, KeyedPooled};
+use super::mesh_identity::{HasIdentity, OpenedMesh};
+use super::pool::FairPooled;
+use super::rate_limited::RateLimited;
 use super::registration::{
-    Registration, RegistrationSlot, Standalone, StartEntry, StartRegistrations, Started,
-    StartupError, StartupRefusal,
+    ActorRegistration, EntryKey, Registration, StartEntry, StartRegistration, StartupRefusal,
 };
-use super::remote_refs::{
-    RemoteFanOutProtocol, RemoteFanOutRef, RemoteProtocol, RemoteRef, actor_operation_policy,
-};
+use super::remote_refs::{RemoteFanOutProtocol, RemoteProtocol};
 use super::remote_topic_actor::TopicActor;
-use super::{App, Custody, PeriodicActor, Pooled, RunningApp, Supervised};
-#[cfg(feature = "durable")]
-use crate::domain::placement::Holder;
-#[cfg(feature = "durable")]
-use crate::entity::HostIdentity;
-#[cfg(test)]
-use crate::ports::identity::RuntimeSessionId;
-use crate::ports::identity::{
-    ActorName, AdvertisedProtocol, DeploymentMode, ForwardingSupport, IdentityNameError, NodeAid,
-    OperationPermission, ScopedActorId,
-};
+use super::virtual_actors::{VirtualActorFactory, VirtualActors, VirtualEntityBehavior};
+use super::{Custody, PeriodicActor, Pooled, Supervised, actor_name};
+use crate::address::MailAddr;
+use crate::ports::identity::{ActorName, IdentityNameError, OperationPermission, ScopedActorId};
 use crate::ports::topic::TopicCheckpointPort;
 use crate::remote_adapter::{
-    CallOutput, Exposure, FanOutCaller, ForwardingConfig, ForwardingMode, InboundCall, Mesh,
-    MeshCloseError, MeshControl, MeshIdentity, MeshStartupError, OperationMutability,
-    PlacedSessionEnd, RemoteCaller, RemoteRefusal, Responder, ResponderFailure, actor_key,
+    CallOutput, ExposedProtocol, ExposureReach, InboundCall, Mesh, MeshIdentity,
+    OperationMutability, Responder, ResponderFailure,
 };
-use crate::terminal::ShutdownReport;
-
-/// A mesh identity an [`App`] was configured with, and the deployment mode
-/// the application selected for it; the mesh opens at start.
-pub struct ConfiguredIdentity<Id> {
-    identity: Id,
-    mode: DeploymentMode,
-    forwarding: ForwardingMode,
-}
-
-/// The mesh of a started application and the routes its exposed actors declared.
-pub(crate) struct MeshNode<Id: MeshIdentity> {
-    mesh: Arc<Mesh<Id>>,
-    exposures: Vec<Exposure>,
-    forwarding: ForwardingMode,
-    /// A teardown failure from a failed startup's early withdrawal, reported by `close`.
-    withdraw_failure: Option<MeshCloseError>,
-}
-
-/// Ends the placement session `Closed` as soon as a running application is dropped without
-/// `shutdown`, while serve tasks and remote references still hold the mesh.
-impl<Id: MeshIdentity> Drop for MeshNode<Id> {
-    fn drop(&mut self) {
-        self.mesh.end_placed_session(PlacedSessionEnd::Closed);
-    }
-}
-
-impl<Actors, Store> App<Actors, Store, ()> {
-    /// Join this application to its deployment's mTLS mesh as `identity`.
-    ///
-    /// At start the mesh session opens before any actor, every
-    /// [`expose`](RemoteActor::expose)d actor becomes callable by this node's
-    /// AID, and [`RunningApp::remote`] reaches actors on peer nodes.
-    ///
-    /// The deployment is [`DeploymentMode::Production`]: an identity whose
-    /// proofs are only simulated does not start. Tests and examples opt in to
-    /// simulated proofs with [`test_identity`](Self::test_identity).
-    pub fn identity<Id: MeshIdentity>(
-        self,
-        identity: Id,
-    ) -> App<Actors, Store, ConfiguredIdentity<Id>> {
-        self.mesh_identity(identity, DeploymentMode::Production)
-    }
-
-    /// Join the mesh like [`identity`](Self::identity), explicitly allowing
-    /// simulated proofs ([`DeploymentMode::ExplicitTest`]) for tests and
-    /// examples.
-    pub fn test_identity<Id: MeshIdentity>(
-        self,
-        identity: Id,
-    ) -> App<Actors, Store, ConfiguredIdentity<Id>> {
-        self.mesh_identity(identity, DeploymentMode::ExplicitTest)
-    }
-
-    fn mesh_identity<Id: MeshIdentity>(
-        self,
-        identity: Id,
-        mode: DeploymentMode,
-    ) -> App<Actors, Store, ConfiguredIdentity<Id>> {
-        App {
-            actors: self.actors,
-            store: self.store,
-            identity: ConfiguredIdentity {
-                identity,
-                mode,
-                forwarding: ForwardingMode::Disabled,
-            },
-            allocations: self.allocations,
-            mailbox_capacity: self.mailbox_capacity,
-        }
-    }
-}
-
-impl<Actors, Store, Id: MeshIdentity> App<Actors, Store, ConfiguredIdentity<Id>> {
-    /// Enable two-hop authenticated gateway forwarding with [`ForwardingConfig::standard`].
-    ///
-    /// Forwarding is disabled by default; enabling it exposes this node's
-    /// gateway discovery and forwarding routes so callers can reach targets via
-    /// [`RemoteRef::via`].
-    pub const fn enable_forwarding(self) -> Self {
-        self.with_forwarding(ForwardingConfig::standard())
-    }
-
-    /// Enable two-hop authenticated gateway forwarding with explicit timeouts.
-    pub const fn with_forwarding(mut self, config: ForwardingConfig) -> Self {
-        self.identity.forwarding = ForwardingMode::Enabled(config);
-        self
-    }
-}
-
-impl<Id: MeshIdentity> MeshNode<Id> {
-    /// Declare discovery, then authorize and sign it, declare every route, and publish it.
-    async fn publish<Actors: StartRegistrations>(
-        &mut self,
-        actors: &Actors::Running,
-        advertised_protocols: Vec<AdvertisedProtocol>,
-        forwarding_support: ForwardingSupport,
-    ) -> Result<(), ExposeFailure> {
-        let has_deferred_gate = Actors::has_deferred_topic_gate(actors);
-        if has_deferred_gate
-            && self.mesh.identity().network().layout.kind()
-                == crate::remote::NetworkLayoutKind::Client
-        {
-            return Err(MeshStartupError::Declaration(Box::new(
-                std::io::Error::other(
-                    "verified topic admission gate requires Peer or Router mesh layout",
-                ),
-            )));
-        }
-        if advertised_protocols.is_empty()
-            && matches!(self.forwarding, ForwardingMode::Disabled)
-            && !has_deferred_gate
-        {
-            return Ok(());
-        }
-        let advertised_protocols = self
-            .mesh
-            .declare_discovery(advertised_protocols, forwarding_support);
-        // Phase A: authorize and sign the advertisement before any Zenoh route is declared.
-        let prepared = self
-            .mesh
-            .prepare_advertisement(advertised_protocols.clone(), forwarding_support)
-            .await?;
-        // Phase B: declare all actor routes, deferred topic admission gates, and gateway routes.
-        Actors::expose(actors, &self.mesh, &mut self.exposures).await?;
-        if let ForwardingMode::Enabled(config) = self.forwarding {
-            let gateway_exposures = self.mesh.expose_gateway(config).await?;
-            self.exposures.extend(gateway_exposures);
-        }
-        // Phase C: publish pull + push discovery monotonically under the update lock.
-        self.mesh
-            .publish_initial_discovery(advertised_protocols, forwarding_support, prepared)
-            .await
-    }
-
-    /// Withdraw discovery, then every declared route newest first, each draining its
-    /// in-flight calls before it returns.
-    async fn withdraw(&mut self) -> Result<(), MeshCloseError> {
-        let mut failure = None;
-        if let Err(error) = self.mesh.withdraw_discovery().await {
-            MeshCloseError::combine(&mut failure, error);
-        }
-        for exposure in self.exposures.drain(..).rev() {
-            if let Err(error) = exposure.withdraw().await {
-                MeshCloseError::combine(&mut failure, error);
-            }
-        }
-        failure.map_or(Ok(()), Err)
-    }
-}
-
-impl<Id: MeshIdentity> AppIdentity for ConfiguredIdentity<Id> {
-    type Running = MeshNode<Id>;
-
-    async fn open(self) -> Result<MeshNode<Id>, StartupError> {
-        let mesh = match Mesh::open(self.identity, self.mode).await {
-            Ok(mesh) => Arc::new(mesh),
-            Err(error) => {
-                return Err(StartupError::Mesh {
-                    error,
-                    started: ShutdownReport::new(Vec::new()),
-                });
-            }
-        };
-        Ok(MeshNode {
-            mesh,
-            exposures: Vec::new(),
-            forwarding: self.forwarding,
-            withdraw_failure: None,
-        })
-    }
-
-    #[cfg(feature = "durable")]
-    fn host_identity(running: &MeshNode<Id>) -> Option<Arc<HostIdentity>> {
-        let identity = running.mesh.identity();
-        Some(Arc::new(HostIdentity {
-            deployment: identity.deployment().clone(),
-            holder: Holder {
-                node: identity.node_aid().clone(),
-                runtime: running.mesh.runtime().clone(),
-            },
-        }))
-    }
-
-    #[cfg(feature = "durable")]
-    fn fault_withdraw_hook(
-        running: &MeshNode<Id>,
-        custody: &mut Custody,
-    ) -> impl Future<Output = Result<Option<mpsc::Sender<()>>, StartupRefusal>> + Send {
-        super::remote_fault::start_fault_withdrawal(Arc::clone(&running.mesh), custody)
-    }
-
-    fn set_exposure_deferred(running: &MeshNode<Id>, deferred: bool) {
-        running.mesh.set_exposure_deferred(deferred);
-    }
-
-    async fn expose<'a, Actors: StartRegistrations>(
-        running: &'a mut MeshNode<Id>,
-        actors: &'a Actors::Running,
-    ) -> Result<(), ExposeFailure> {
-        running.mesh.set_exposure_deferred(false);
-        let mut advertised_protocols = Vec::new();
-        Actors::advertised_protocols(&mut advertised_protocols)?;
-        let forwarding_support = match running.forwarding {
-            ForwardingMode::Disabled => ForwardingSupport::Disabled,
-            ForwardingMode::Enabled(_) => ForwardingSupport::Enabled,
-        };
-        // Validate every actor protocol (including single-segment `/` disjointness from
-        // `outbox/<family>`) before placement or Phase A discovery signing (`DISC-02`).
-        for entry in &advertised_protocols {
-            let _validated_key = actor_key(
-                running.mesh.identity().deployment(),
-                running.mesh.identity().node_aid(),
-                entry.protocol.as_str(),
-            )
-            .map_err(MeshStartupError::Key)?;
-        }
-        // Caller-only nodes bind their placement session too (`PLACE-05`).
-        running
-            .mesh
-            .prepare_placed_session(&advertised_protocols)
-            .await?;
-        let published = running
-            .publish::<Actors>(actors, advertised_protocols, forwarding_support)
-            .await;
-        if published.is_err() {
-            // Fence new acquisitions before the unbounded route drain below; installed grants
-            // stay live while routes drain under them.
-            running.mesh.end_placed_session(PlacedSessionEnd::Abandoned);
-            // Every route and any activated deferred topic admission gate stops serving and
-            // drains before the grants are released, so no call admitted under them runs once
-            // a peer can acquire the scope; withdrawing waits on each serving task even when
-            // undeclaring fails.
-            let mut failure = running.withdraw().await.err();
-            if let Err(error) = running.mesh.close_topics().await {
-                MeshCloseError::combine(&mut failure, error);
-            }
-            running.withdraw_failure = failure;
-            running.mesh.abandon_placed_session().await;
-        }
-        published
-    }
-
-    async fn close(mut running: MeshNode<Id>) -> Result<(), CloseFailure> {
-        // Fence new acquisitions before the unbounded discovery withdrawal and route drain.
-        running.mesh.end_placed_session(PlacedSessionEnd::Closed);
-        let mut failure = running.withdraw_failure.take();
-        if let Err(error) = running.withdraw().await {
-            MeshCloseError::combine(&mut failure, error);
-        }
-        if let Err(error) = running.mesh.close().await {
-            MeshCloseError::combine(&mut failure, error);
-        }
-        failure.map_or(Ok(()), Err)
-    }
-}
-
-/// An application identity that joins a mesh: one configured with `.identity(...)`.
-#[diagnostic::on_unimplemented(
-    message = "this `App` has no mesh identity",
-    label = "configure the mesh with `App::new().identity(identity)`",
-    note = "an exposed remote actor requires `.identity(...)` on `App` before `.actor(actor.expose())`",
-    note = "`app.remote::<A>(peer)` requires `.identity(...)` on `App`"
-)]
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-pub trait Meshed: AppIdentity {
-    /// The configured mesh identity.
-    type Id: MeshIdentity;
-
-    /// Inspect the configured mesh [`NetworkLayoutKind`](crate::remote::NetworkLayoutKind) before startup.
-    #[doc(hidden)]
-    fn configured_layout_kind(&self) -> crate::remote::NetworkLayoutKind;
-
-    /// The running mesh.
-    #[allow(
-        private_interfaces,
-        reason = "the runtime alone reaches the running mesh"
-    )]
-    fn mesh(running: &Self::Running) -> &Arc<Mesh<Self::Id>>;
-}
-
-impl<Id: MeshIdentity> Meshed for ConfiguredIdentity<Id> {
-    type Id = Id;
-
-    fn configured_layout_kind(&self) -> crate::remote::NetworkLayoutKind {
-        self.identity.network().layout.kind()
-    }
-
-    #[allow(
-        private_interfaces,
-        reason = "the runtime alone reaches the running mesh"
-    )]
-    fn mesh(running: &MeshNode<Id>) -> &Arc<Mesh<Id>> {
-        &running.mesh
-    }
-}
 
 /// Why an exposed actor did not answer a verified call; the caller sees uncertainty.
 #[derive(Debug, thiserror::Error)]
@@ -379,8 +70,9 @@ impl DispatchError {
 ///
 /// `#[bombay::actor(remote)]` implements this trait: arguments and outputs
 /// travel as JSON, so each must implement `serde::Serialize` and
-/// `serde::Deserialize`. Register the actor with `.actor(actor.expose())` on
-/// an [`App`] with an identity; peers reach it with [`RunningApp::remote`].
+/// `serde::Deserialize`. Register the actor with `app.actor(actor.expose())`
+/// on an application with an identity; peers reach it with
+/// [`RunningApp::remote`](super::RunningApp::remote).
 ///
 /// Every `&self` / `&mut self` method of the `#[bombay::actor(remote)]` impl
 /// is callable by every verified peer, whatever its Rust visibility; keep
@@ -395,7 +87,13 @@ pub trait RemoteActor: RemoteProtocol + RegisteredActor {
 
     /// Make this actor callable by peers once registered.
     fn expose(self) -> Exposed<Self> {
-        Exposed { registration: self }
+        Exposed::to(self, ExposureReach::Cluster)
+    }
+
+    /// [`expose`](Self::expose) it, and also let nodes of other meshes that
+    /// [`dial`](super::RunningApp::dial) this one call it.
+    fn expose_federated(self) -> Exposed<Self> {
+        Exposed::to(self, ExposureReach::Federated)
     }
 }
 
@@ -408,6 +106,25 @@ pub trait RemoteFanOutActor: RemoteActor + RemoteFanOutProtocol {}
 #[derive(Debug)]
 pub struct Exposed<R> {
     registration: R,
+    reach: ExposureReach,
+}
+
+impl<R> Exposed<R> {
+    const fn to(registration: R, reach: ExposureReach) -> Self {
+        Self {
+            registration,
+            reach,
+        }
+    }
+}
+
+/// How peers name actor `A`.
+const fn exposed_protocol<A: RemoteProtocol>(reach: ExposureReach) -> ExposedProtocol {
+    ExposedProtocol {
+        name: A::PROTOCOL,
+        schema_version: A::SCHEMA_VERSION,
+        reach,
+    }
 }
 
 impl<A> Pooled<A> {
@@ -417,7 +134,82 @@ impl<A> Pooled<A> {
     where
         A: RemoteActor,
     {
-        Exposed { registration: self }
+        Exposed::to(self, ExposureReach::Cluster)
+    }
+
+    /// [`expose`](Self::expose) it, and also let nodes of other meshes that
+    /// [`dial`](super::RunningApp::dial) this one call it.
+    pub fn expose_federated(self) -> Exposed<Self>
+    where
+        A: RemoteActor,
+    {
+        Exposed::to(self, ExposureReach::Federated)
+    }
+}
+
+impl<A, Select> FairPooled<A, Select> {
+    /// Make this fair worker pool callable by peers once registered.
+    pub fn expose(self) -> Exposed<Self>
+    where
+        A: RemoteActor,
+    {
+        Exposed::to(self, ExposureReach::Cluster)
+    }
+
+    /// [`expose`](Self::expose) it, and also let nodes of other meshes that
+    /// [`dial`](super::RunningApp::dial) this one call it.
+    pub fn expose_federated(self) -> Exposed<Self>
+    where
+        A: RemoteActor,
+    {
+        Exposed::to(self, ExposureReach::Federated)
+    }
+}
+
+impl<A> BatchPooled<A> {
+    /// Make this batching worker pool callable by peers once registered.
+    pub fn expose(self) -> Exposed<Self>
+    where
+        A: RemoteActor,
+    {
+        Exposed::to(self, ExposureReach::Cluster)
+    }
+
+    /// [`expose`](Self::expose) it, and also let nodes of other meshes that
+    /// [`dial`](super::RunningApp::dial) this one call it.
+    pub fn expose_federated(self) -> Exposed<Self>
+    where
+        A: RemoteActor,
+    {
+        Exposed::to(self, ExposureReach::Federated)
+    }
+}
+
+impl<Target, Select> RateLimited<Target, Select> {
+    /// Make this rate-limited actor callable by peers once registered. A
+    /// throttled peer receives the authenticated `RemoteCallError::Overloaded`.
+    #[allow(
+        private_bounds,
+        reason = "only the runtime starts registrations; applications choose among the provided registration kinds"
+    )]
+    pub fn expose(self) -> Exposed<Self>
+    where
+        Target: StartRegistration<Actor: RemoteActor>,
+    {
+        Exposed::to(self, ExposureReach::Cluster)
+    }
+
+    /// [`expose`](Self::expose) it, and also let nodes of other meshes that
+    /// [`dial`](super::RunningApp::dial) this one call it.
+    #[allow(
+        private_bounds,
+        reason = "only the runtime starts registrations; applications choose among the provided registration kinds"
+    )]
+    pub fn expose_federated(self) -> Exposed<Self>
+    where
+        Target: StartRegistration<Actor: RemoteActor>,
+    {
+        Exposed::to(self, ExposureReach::Federated)
     }
 }
 
@@ -427,7 +219,16 @@ impl<A> Supervised<A> {
     where
         A: RemoteActor,
     {
-        Exposed { registration: self }
+        Exposed::to(self, ExposureReach::Cluster)
+    }
+
+    /// [`expose`](Self::expose) it, and also let nodes of other meshes that
+    /// [`dial`](super::RunningApp::dial) this one call it.
+    pub fn expose_federated(self) -> Exposed<Self>
+    where
+        A: RemoteActor,
+    {
+        Exposed::to(self, ExposureReach::Federated)
     }
 }
 
@@ -437,7 +238,16 @@ impl<A, Tick> PeriodicActor<A, Tick> {
     where
         A: RemoteActor,
     {
-        Exposed { registration: self }
+        Exposed::to(self, ExposureReach::Cluster)
+    }
+
+    /// [`expose`](Self::expose) it, and also let nodes of other meshes that
+    /// [`dial`](super::RunningApp::dial) this one call it.
+    pub fn expose_federated(self) -> Exposed<Self>
+    where
+        A: RemoteActor,
+    {
+        Exposed::to(self, ExposureReach::Federated)
     }
 }
 
@@ -449,7 +259,16 @@ impl<A, Payload, OnMessage, Checkpoints: TopicCheckpointPort, OnNotice>
     where
         A: RemoteActor,
     {
-        Exposed { registration: self }
+        Exposed::to(self, ExposureReach::Cluster)
+    }
+
+    /// [`expose`](Self::expose) it, and also let nodes of other meshes that
+    /// [`dial`](super::RunningApp::dial) this one call it.
+    pub fn expose_federated(self) -> Exposed<Self>
+    where
+        A: RemoteActor,
+    {
+        Exposed::to(self, ExposureReach::Federated)
     }
 }
 
@@ -491,6 +310,7 @@ pub trait KeyedRemoteActor: RemoteActor + MethodCalls {
 #[derive(Debug)]
 pub struct ExposedKeyed<Actor, Key> {
     registration: KeyedPooled<Actor, Key>,
+    reach: ExposureReach,
 }
 
 impl<Actor, Key> KeyedPooled<Actor, Key> {
@@ -501,37 +321,31 @@ impl<Actor, Key> KeyedPooled<Actor, Key> {
         Actor: KeyedRemoteActor<RouteKey = Key>,
         Key: Ord + Hash + Clone + Send + Sync + 'static,
     {
-        ExposedKeyed { registration: self }
+        ExposedKeyed {
+            registration: self,
+            reach: ExposureReach::Cluster,
+        }
+    }
+
+    /// [`expose_keyed`](Self::expose_keyed), and also let nodes of other meshes that
+    /// [`dial`](super::RunningApp::dial) this one call it.
+    pub fn expose_keyed_federated(self) -> ExposedKeyed<Actor, Key>
+    where
+        Actor: KeyedRemoteActor<RouteKey = Key>,
+        Key: Ord + Hash + Clone + Send + Sync + 'static,
+    {
+        ExposedKeyed {
+            registration: self,
+            reach: ExposureReach::Federated,
+        }
     }
 }
 
-impl<Actor, Key, Store, Identity> Registration<Store, Identity, ExposedRegistration>
-    for ExposedKeyed<Actor, Key>
+impl<Actor, Key> Responder for KeyedPoolRef<Actor, Key>
 where
     Actor: KeyedRemoteActor<RouteKey = Key>,
+    ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
     Key: Ord + Hash + Clone + Send + Sync + 'static,
-    KeyedPooled<Actor, Key>: StartEntry<Identity>
-        + RegistrationSlot<Key = Actor, Started = StartedKeyedPool<Actor, Key>>,
-    ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
-    Identity: Meshed,
-{
-    type Entry = Self;
-
-    fn entry(self, _store: &Store) -> Self {
-        self
-    }
-}
-
-pub(super) struct KeyedDispatcher<Actor: KeyedRemoteActor, Target> {
-    pub(super) target: Target,
-    pub(super) actor: core::marker::PhantomData<fn() -> Actor>,
-}
-
-impl<Actor, Target> Responder for KeyedDispatcher<Actor, Target>
-where
-    Actor: KeyedRemoteActor,
-    Target: KeyedActorTarget<Actor, Actor::RouteKey> + 'static,
-    ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
 {
     type Error = DispatchError;
 
@@ -551,86 +365,116 @@ where
         &self,
         call: InboundCall,
     ) -> impl Future<Output = Result<CallOutput, DispatchError>> + Send + '_ {
-        Actor::dispatch_keyed(&self.target, call)
+        Actor::dispatch_keyed(self, call)
     }
 }
 
-impl<Actor, Key, Identity> StartEntry<Identity> for ExposedKeyed<Actor, Key>
+impl<Actor, Key, Factory> Responder for VirtualActors<Actor, Key, Factory>
 where
+    Factory: VirtualActorFactory<Actor, Key>,
+    Actor: KeyedRemoteActor<RouteKey = Key>,
+    ProtocolOf<Actor>: Protocol<Addr = MailAddr, Msg = Actor::Call>,
+    Key: Ord + Hash + Clone + Send + Sync + 'static,
+    BehaviorOf<Actor>: VirtualEntityBehavior,
+{
+    type Error = DispatchError;
+
+    fn failure(&self, error: &DispatchError) -> ResponderFailure {
+        error.failure()
+    }
+
+    fn required_permission(&self, method: &str) -> Option<OperationPermission> {
+        Actor::operation_permission(method)
+    }
+
+    fn mutability(&self, method: &str) -> Option<OperationMutability> {
+        Actor::operation_mutability(method)
+    }
+
+    fn respond(
+        &self,
+        call: InboundCall,
+    ) -> impl Future<Output = Result<CallOutput, DispatchError>> + Send + '_ {
+        Actor::dispatch_keyed(self, call)
+    }
+}
+
+impl<Actor, Key, Id> Registration<HasIdentity<Id>> for ExposedKeyed<Actor, Key>
+where
+    Id: MeshIdentity,
     Actor: KeyedRemoteActor<RouteKey = Key>,
     Key: Ord + Hash + Clone + Send + Sync + 'static,
-    KeyedPooled<Actor, Key>: StartEntry<Identity>
-        + RegistrationSlot<Key = Actor, Started = StartedKeyedPool<Actor, Key>>,
+    KeyedPooled<Actor, Key>: StartEntry<HasIdentity<Id>, Started = KeyedPoolRef<Actor, Key>>,
     ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
-    Identity: AppIdentity,
 {
+    type Started = KeyedPoolRef<Actor, Key>;
+}
+
+impl<Actor, Key, Id> StartEntry<HasIdentity<Id>> for ExposedKeyed<Actor, Key>
+where
+    Id: MeshIdentity,
+    Actor: KeyedRemoteActor<RouteKey = Key>,
+    Key: Ord + Hash + Clone + Send + Sync + 'static,
+    KeyedPooled<Actor, Key>: StartEntry<HasIdentity<Id>, Started = KeyedPoolRef<Actor, Key>>,
+    ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
+{
+    fn keys() -> Vec<EntryKey> {
+        vec![EntryKey::of::<Actor>()]
+    }
+
     fn check(&self) -> Result<(), StartupRefusal> {
-        StartEntry::<Identity>::check(&self.registration)
+        self.registration.check()
     }
 
-    fn start<'a>(
+    async fn start(
         self,
-        custody: &'a mut Custody,
-        identity: &'a Identity::Running,
-    ) -> impl Future<Output = Result<StartedKeyedPool<Actor, Key>, StartupRefusal>> + Send + 'a
-    {
-        StartEntry::<Identity>::start(self.registration, custody, identity)
+        custody: &mut Custody,
+        opened: &mut OpenedMesh<Id>,
+    ) -> Result<Self::Started, StartupRefusal> {
+        opened.claim_protocol(Actor::PROTOCOL, actor_name::<Actor>())?;
+        let pool = self.registration.start(custody, opened).await?;
+        opened.expose_when_ready(exposed_protocol::<Actor>(self.reach), pool.clone())?;
+        Ok(pool)
     }
 }
 
-impl<Actor, Key> RegistrationSlot for ExposedKeyed<Actor, Key>
+impl<R, A, Id> Registration<HasIdentity<Id>> for Exposed<R>
 where
-    Actor: KeyedRemoteActor<RouteKey = Key>,
-    Key: Ord + Hash + Clone + Send + Sync + 'static,
-    ProtocolOf<Actor>: Protocol<Msg = Actor::Call>,
+    Id: MeshIdentity,
+    A: RemoteActor,
+    R: ActorRegistration<Actor = A> + StartEntry<HasIdentity<Id>, Started = ActorRef<A>>,
 {
-    type Key = Actor;
-    type Started = StartedKeyedPool<Actor, Key>;
-    type Start = Standalone;
-
-    fn exposed_protocol() -> Option<&'static str> {
-        Some(<Actor as RemoteProtocol>::PROTOCOL)
-    }
-
-    fn exposed_schema_version() -> NonZeroU64 {
-        <Actor as RemoteProtocol>::SCHEMA_VERSION
-    }
-
-    async fn expose<Id: MeshIdentity>(
-        started: &StartedKeyedPool<Actor, Key>,
-        mesh: &Arc<Mesh<Id>>,
-    ) -> Result<Option<Exposure>, MeshStartupError> {
-        let responder = KeyedDispatcher::<Actor, _> {
-            target: KeyedPoolRef::from_started(started, started.allocations().clone()),
-            actor: core::marker::PhantomData,
-        };
-        mesh.expose(<Actor as RemoteProtocol>::PROTOCOL, responder)
-            .await
-            .map(Some)
-    }
+    type Started = ActorRef<A>;
 }
 
-/// [`Registration`] kind of an exposed actor.
-pub enum ExposedRegistration {}
-
-impl<R, Store, Identity> Registration<Store, Identity, ExposedRegistration> for Exposed<R>
+impl<R, A, Id> StartEntry<HasIdentity<Id>> for Exposed<R>
 where
-    R: StartEntry<Identity> + RegistrationSlot<Started = Started<<R as RegistrationSlot>::Key>>,
-    R::Key: RemoteActor,
-    Identity: Meshed,
+    Id: MeshIdentity,
+    A: RemoteActor,
+    R: ActorRegistration<Actor = A> + StartEntry<HasIdentity<Id>, Started = ActorRef<A>>,
 {
-    type Entry = Self;
+    fn keys() -> Vec<EntryKey> {
+        vec![EntryKey::of::<A>()]
+    }
 
-    fn entry(self, _store: &Store) -> Self {
-        self
+    fn check(&self) -> Result<(), StartupRefusal> {
+        self.registration.check()
+    }
+
+    async fn start(
+        self,
+        custody: &mut Custody,
+        opened: &mut OpenedMesh<Id>,
+    ) -> Result<ActorRef<A>, StartupRefusal> {
+        opened.claim_protocol(A::PROTOCOL, actor_name::<A>())?;
+        let actor = self.registration.start(custody, opened).await?;
+        let responder: &LocalClient<A> = actor.as_ref();
+        opened.expose_when_ready(exposed_protocol::<A>(self.reach), responder.clone())?;
+        Ok(actor)
     }
 }
 
-struct Dispatcher<A: RegisteredActor> {
-    actor: ActorRef<A>,
-}
-
-impl<A: RemoteActor> Responder for Dispatcher<A> {
+impl<A: RemoteActor> Responder for LocalClient<A> {
     type Error = DispatchError;
 
     fn failure(&self, error: &DispatchError) -> ResponderFailure {
@@ -649,56 +493,8 @@ impl<A: RemoteActor> Responder for Dispatcher<A> {
         &self,
         call: InboundCall,
     ) -> impl Future<Output = Result<CallOutput, DispatchError>> + Send + '_ {
-        A::dispatch(&self.actor, call)
-    }
-}
-
-impl<R, Identity> StartEntry<Identity> for Exposed<R>
-where
-    R: StartEntry<Identity> + RegistrationSlot<Started = Started<<R as RegistrationSlot>::Key>>,
-    R::Key: RemoteActor,
-    Identity: AppIdentity,
-{
-    fn check(&self) -> Result<(), StartupRefusal> {
-        StartEntry::<Identity>::check(&self.registration)
-    }
-
-    fn start<'a>(
-        self,
-        custody: &'a mut Custody,
-        identity: &'a Identity::Running,
-    ) -> impl Future<Output = Result<Started<R::Key>, StartupRefusal>> + Send + 'a {
-        StartEntry::<Identity>::start(self.registration, custody, identity)
-    }
-}
-
-impl<R> RegistrationSlot for Exposed<R>
-where
-    R: RegistrationSlot<Started = Started<<R as RegistrationSlot>::Key>>,
-    R::Key: RemoteActor,
-{
-    type Key = R::Key;
-    type Started = Started<R::Key>;
-    type Start = Standalone;
-
-    fn exposed_protocol() -> Option<&'static str> {
-        Some(<R::Key as RemoteProtocol>::PROTOCOL)
-    }
-
-    fn exposed_schema_version() -> NonZeroU64 {
-        <R::Key as RemoteProtocol>::SCHEMA_VERSION
-    }
-
-    async fn expose<Id: MeshIdentity>(
-        started: &Started<R::Key>,
-        mesh: &Arc<Mesh<Id>>,
-    ) -> Result<Option<Exposure>, MeshStartupError> {
-        let responder = Dispatcher {
-            actor: ActorRef::<R::Key>::new(started.client.clone()),
-        };
-        mesh.expose(<R::Key as RemoteProtocol>::PROTOCOL, responder)
-            .await
-            .map(Some)
+        let actor = ActorRef::<A>::from(self.clone());
+        async move { A::dispatch(&actor, call).await }
     }
 }
 
@@ -715,78 +511,3 @@ pub(crate) fn resolve_topic_actor<A: RegisteredActor, Id: MeshIdentity>(
         name,
     })
 }
-
-#[allow(
-    private_bounds,
-    reason = "the runtime alone opens and closes an application's identity"
-)]
-impl<Actors: StartRegistrations, Store, Identity: AppIdentity> RunningApp<Actors, Store, Identity> {
-    /// The mesh session's runtime id, which the `#486` live campaign peers report so the
-    /// orchestrator can render per-`ZenohId` router ACLs after every restart.
-    #[cfg(test)]
-    pub(crate) fn remote_runtime_id(&self) -> &RuntimeSessionId
-    where
-        Identity: Meshed,
-    {
-        Identity::mesh(&self.mesh).runtime()
-    }
-
-    /// Obtain a cloneable runtime [`MeshControl`] handle for roaming LAN fail-back,
-    /// dynamic connect-endpoint updates, and immediate principal revocation eviction (`B11`).
-    #[must_use]
-    pub fn mesh_control(&self) -> MeshControl<<Identity as Meshed>::Id>
-    where
-        Identity: Meshed,
-    {
-        MeshControl::new(Arc::clone(Identity::mesh(&self.mesh)))
-    }
-
-    /// The typed reference of actor `A` exposed on the peer node `peer`.
-    ///
-    /// Nothing is sent until a method is called. Calling this on an `App`
-    /// without an identity does not compile.
-    #[must_use]
-    pub fn remote<A: RemoteProtocol>(&self, peer: NodeAid) -> RemoteRef<A, <Identity as Meshed>::Id>
-    where
-        Identity: Meshed,
-    {
-        RemoteRef::from_caller(
-            RemoteCaller::new(Arc::clone(Identity::mesh(&self.mesh)), peer, A::PROTOCOL)
-                .with_schema_version(A::SCHEMA_VERSION),
-        )
-    }
-
-    /// Build a bounded, compile-time read-only fan-out reference across `peers` (`QUERY-01..04`).
-    ///
-    /// # Errors
-    /// Returns [`RemoteRefusal::Query`] if `peers` is empty, contains duplicates, or exceeds
-    /// the local mesh's configured `QueryLimits::max_fan_out_responders`.
-    pub fn remote_fan_out<A: RemoteFanOutProtocol>(
-        &self,
-        peers: Vec<NodeAid>,
-    ) -> Result<RemoteFanOutRef<A, <Identity as Meshed>::Id>, RemoteRefusal>
-    where
-        Identity: Meshed,
-    {
-        let caller = FanOutCaller::new(
-            Arc::clone(Identity::mesh(&self.mesh)),
-            peers,
-            A::PROTOCOL,
-            A::SCHEMA_VERSION,
-            actor_operation_policy::<A>,
-        )?;
-        Ok(RemoteFanOutRef::from_caller(caller))
-    }
-}
-
-#[cfg(all(test, feature = "durable", not(bombay_layer_check)))]
-#[path = "../../tests/application_remote_whitebox/mod.rs"]
-mod tests;
-
-#[cfg(all(test, not(bombay_layer_check)))]
-#[path = "../../tests/application_remote_whitebox/close_conservation.rs"]
-mod close_conservation_tests;
-
-#[cfg(all(test, not(bombay_layer_check)))]
-#[path = "../../tests/application_remote_whitebox/abandon_order.rs"]
-mod abandon_order_tests;

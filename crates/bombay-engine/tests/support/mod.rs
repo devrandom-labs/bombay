@@ -4,7 +4,9 @@ use core::ops::ControlFlow;
 use behavior::{
     Behavior, ClassifySettlement, Interpretation, Never, SettlementStatus, SourceCustody,
 };
-use bombay_engine::{ActionsOf, ActiveEnvironment, Driver, Environment};
+use bombay_engine::{
+    ActionsOf, Activated, Activation, ActiveEnvironment, Driver, Environment, RetirementLoans,
+};
 
 pub struct TestEnvironment<E>(E);
 
@@ -52,9 +54,7 @@ where
     async fn activate(
         environment: &mut Option<Self>,
         actions: &mut Option<ActionsOf<B>>,
-        received: &mut Option<
-            Result<(Self::Active, Interpretation<Self::Settlement>), (Self::Error, Self::Residual)>,
-        >,
+        received: &mut Option<Activation<Self, B>>,
     ) {
         if received.is_some() {
             return;
@@ -69,7 +69,10 @@ where
         let active = environment
             .take()
             .expect("the original test environment remains available");
-        *received = Some(Ok((active, interpretation)));
+        *received = Some(Ok(Activated {
+            active,
+            interpretation,
+        }));
     }
 
     async fn retire(
@@ -144,16 +147,17 @@ where
         ControlFlow::Continue(())
     }
 
-    async fn retire(
-        environment: &mut Option<Self>,
-        actions: &mut Option<ActionsOf<B>>,
-        interpretation: &mut Option<Interpretation<Self::Settlement>>,
-        source: &mut Option<SourceCustody<Self::Settlement>>,
-        source_index: &mut Option<usize>,
-        ingress: &mut Option<ControlFlow<Self::RetirementRequest, Option<B::Event>>>,
-        settlements: &mut Option<Vec<Self::Settlement>>,
-        received: &mut Option<Self::Residual>,
-    ) {
+    async fn retire(loans: RetirementLoans<'_, Self, B>) {
+        let RetirementLoans {
+            environment,
+            actions,
+            interpretation,
+            source,
+            source_index,
+            ingress,
+            settlements,
+            received,
+        } = loans;
         if received.is_some()
             || actions.is_some()
             || interpretation.is_some()

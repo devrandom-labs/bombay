@@ -17,17 +17,16 @@ use zenoh::qos::CongestionControl;
 use super::super::super::forwarding::{ForwardingConfig, gateway_discover_key};
 use super::super::super::peer_discovery::{
     DiscoveryPublication, GatewayBundleAdmission, PeerSubscriptions, SignedDiscovery,
-    discovery_push_key, encode_gateway_discovery_bundle,
+    encode_gateway_discovery_bundle,
 };
 use super::super::{
     DeploymentMode, Mesh, MeshIdentity, RemoteCallError, RemoteCaller, RemoteRefusal,
-    RemoteUncertainty, actor_key, discovery, node_key,
+    RemoteUncertainty, discovery,
 };
-use super::network_support::certificates::{Holder, deployment_roots, endpoints};
 use super::{
     BOUND, CALLER, Counting, Double, GATEWAY, Meshes, NODE, OTHER, OTHER_GATEWAY, PROTOCOL,
     await_route_ready, bound_locator, connecting_to, deployment, direct_advertisement, listening,
-    open, protocol, publish_counter_discovery, runtime, sign_advertisement_for,
+    listening_router, open, protocol, publish_counter_discovery, runtime, sign_advertisement_for,
 };
 use crate::ports::identity::{
     AdvertisedProtocol, AdvertisementEndpoint, AdvertisementLimits, AdvertisementRouteInput,
@@ -37,8 +36,13 @@ use crate::ports::identity::{
     PrincipalAid, ProofSubject, ProtectionInput, ProtocolName, RouteCacheConfig,
     RouteUpdateOutcome, RuntimeSessionId, TenantId, VerificationFailure, VerificationInput,
 };
+use crate::remote::ConnectionEndpoints;
 use crate::remote::{Network, request_binding};
+use crate::remote_adapter::ExposureReach;
 use crate::remote_adapter::envelope;
+use crate::remote_adapter::keys::{actor_key, discovery_push_key, node_key};
+use crate::remote_adapter::query_execution::LocalDelivery;
+use crate::remote_adapter::test_pool::{pooled, steps};
 use crate::testing::{SimulatedMeshIdentity, SimulatedProofError};
 
 const SHORT_TIMEOUT: Duration = Duration::from_millis(600);
@@ -111,9 +115,8 @@ async fn disc03_gateway_discovery_preserves_schema_version_mismatch() {
         let gateway = open(
             GATEWAY,
             Network::peer(
-                Some(endpoints(&Holder::Router, vec!["localhost:0".to_owned()])),
-                Some(endpoints(&Holder::Caller, vec![target_addr])),
-                deployment_roots(),
+                Some(ConnectionEndpoints::new(vec!["localhost:0".to_owned()])),
+                Some(ConnectionEndpoints::new(vec![target_addr])),
             ),
             |d| d,
         )
@@ -126,20 +129,18 @@ async fn disc03_gateway_discovery_preserves_schema_version_mismatch() {
             .unwrap();
         let caller = open(CALLER, connecting_to(gw_addr), |d| d).await;
 
-        let disc_key =
-            String::from(gateway_discover_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap());
-        let tgt_disc_key = String::from(node_key(&deployment(), &NODE.parse().unwrap()).unwrap());
+        let disc_key = String::from(gateway_discover_key(&GATEWAY.parse().unwrap()).unwrap());
+        let tgt_disc_key = String::from(node_key(&NODE.parse().unwrap()).unwrap());
         await_route_ready(gateway.session.native(), &tgt_disc_key).await;
         await_route_ready(caller.session.native(), &disc_key).await;
 
         let expected_v2 = NonZeroU64::new(2).unwrap();
-        let schema_refused =
-            RemoteCaller::new(Arc::clone(&caller), NODE.parse().unwrap(), PROTOCOL)
-                .with_schema_version(expected_v2)
-                .via(GATEWAY.parse().unwrap())
-                .with_timeout(SHORT_TIMEOUT)
-                .call::<_, u64>("value", ())
-                .await;
+        let schema_refused = RemoteCaller::new(pooled(&caller), NODE.parse().unwrap(), PROTOCOL)
+            .with_schema_version(expected_v2)
+            .via(GATEWAY.parse().unwrap())
+            .with_timeout(SHORT_TIMEOUT)
+            .call::<_, u64>("value", ())
+            .await;
         assert!(
             matches!(
                 schema_refused,
@@ -171,7 +172,7 @@ async fn disc03_gateway_disabled_forwarding_refuses_pre_send() {
         let disabled_addr = bound_locator(&disabled_gw).await;
         let disabled_gw_aid: NodeAid = OTHER_GATEWAY.parse().unwrap();
         let disabled_disc_key =
-            String::from(gateway_discover_key(&deployment(), &disabled_gw_aid).unwrap());
+            String::from(gateway_discover_key(&disabled_gw_aid).unwrap());
         let disabled_q = disabled_gw
             .session
             .native()
@@ -210,7 +211,7 @@ async fn disc03_gateway_disabled_forwarding_refuses_pre_send() {
                 .unwrap();
         });
         let gw_disabled_err =
-            RemoteCaller::new(Arc::clone(&caller), NODE.parse().unwrap(), PROTOCOL)
+            RemoteCaller::new(pooled(&caller), NODE.parse().unwrap(), PROTOCOL)
                 .via(disabled_gw_aid)
                 .with_timeout(SHORT_TIMEOUT)
                 .call::<_, u64>("value", ())
@@ -341,17 +342,17 @@ async fn assert_authorized_redirect_retargets_binding(
     );
     await_route_ready(
         allow_caller.session.native(),
-        &String::from(node_key(&deployment(), &source_aid).unwrap()),
+        &String::from(node_key(&source_aid).unwrap()),
     )
     .await;
     await_route_ready(
         allow_caller.session.native(),
-        &String::from(node_key(&deployment(), &dest_aid).unwrap()),
+        &String::from(node_key(&dest_aid).unwrap()),
     )
     .await;
     await_route_ready(
         allow_caller.session.native(),
-        &String::from(actor_key(&deployment(), &dest_aid, PROTOCOL).unwrap()),
+        &String::from(actor_key(&dest_aid, PROTOCOL).unwrap()),
     )
     .await;
 
@@ -378,7 +379,7 @@ async fn assert_authorized_redirect_retargets_binding(
             .unwrap();
     });
 
-    let redirected = RemoteCaller::new(Arc::clone(&allow_caller), source_aid, PROTOCOL)
+    let redirected = RemoteCaller::new(pooled(&allow_caller), source_aid, PROTOCOL)
         .with_timeout(Duration::from_secs(3))
         .call::<_, u64>("value", ())
         .await
@@ -394,17 +395,17 @@ async fn disc06_redirect_default_deny_authorized_retarget_loop_and_hop_limit() {
         let source_aid: NodeAid = NODE.parse().unwrap();
         let dest_aid: NodeAid = OTHER.parse().unwrap();
 
-        let dest_host = open(OTHER, listening(), |d| d).await;
+        let dest_host = open(OTHER, listening_router(), |d| d).await;
         let dest_addr = bound_locator(&dest_host).await;
         let dest_disc_hits = Arc::new(AtomicUsize::new(0));
-        let dest_disc_key = String::from(node_key(&deployment(), &dest_aid).unwrap());
+        let dest_disc_key = String::from(node_key(&dest_aid).unwrap());
         let dest_disc_q = dest_host
             .session
             .native()
             .declare_queryable(dest_disc_key.clone())
             .await
             .unwrap();
-        let dest_actor_key = String::from(actor_key(&deployment(), &dest_aid, PROTOCOL).unwrap());
+        let dest_actor_key = String::from(actor_key(&dest_aid, PROTOCOL).unwrap());
         let dest_actor_q = dest_host
             .session
             .native()
@@ -419,7 +420,7 @@ async fn disc06_redirect_default_deny_authorized_retarget_loop_and_hop_limit() {
         )
         .await;
 
-        let source_disc_key = String::from(node_key(&deployment(), &source_aid).unwrap());
+        let source_disc_key = String::from(node_key(&source_aid).unwrap());
         let source_disc_q = dest_host
             .session
             .native()
@@ -456,7 +457,7 @@ async fn disc06_redirect_default_deny_authorized_retarget_loop_and_hop_limit() {
             }
         });
 
-        let denied = RemoteCaller::new(Arc::clone(&deny_caller), source_aid.clone(), PROTOCOL)
+        let denied = RemoteCaller::new(pooled(&deny_caller), source_aid.clone(), PROTOCOL)
             .with_timeout(SHORT_TIMEOUT)
             .call::<_, u64>("value", ())
             .await;
@@ -532,7 +533,7 @@ async fn disc06_redirect_loop_and_hop_limit_refuse_pre_send() {
                 RouteUpdateOutcome::Accepted
             );
         }
-        let loop_err = RemoteCaller::new(Arc::clone(&loop_caller), origin_aid.clone(), PROTOCOL)
+        let loop_err = RemoteCaller::new(pooled(&loop_caller), origin_aid.clone(), PROTOCOL)
             .call::<_, u64>("value", ())
             .await;
         assert!(
@@ -558,7 +559,7 @@ async fn disc06_redirect_loop_and_hop_limit_refuse_pre_send() {
                 RouteUpdateOutcome::Accepted
             );
         }
-        let limit_err = RemoteCaller::new(Arc::clone(&loop_caller), origin_aid, PROTOCOL)
+        let limit_err = RemoteCaller::new(pooled(&loop_caller), origin_aid, PROTOCOL)
             .call::<_, u64>("value", ())
             .await;
         assert!(
@@ -585,6 +586,7 @@ async fn disc07_same_secret_foreign_aid_spoof_advertisement_and_withdrawal_rejec
             .host
             .expose(
                 PROTOCOL,
+                ExposureReach::Cluster,
                 Counting {
                     calls: Arc::clone(&calls),
                 },
@@ -593,18 +595,18 @@ async fn disc07_same_secret_foreign_aid_spoof_advertisement_and_withdrawal_rejec
             .unwrap();
         let _signed = publish_counter_discovery(&meshes.host, ForwardingSupport::Disabled).await;
         let host_aid: NodeAid = NODE.parse().unwrap();
-        let node_disc = String::from(node_key(&deployment(), &host_aid).unwrap());
-        let route_key = String::from(actor_key(&deployment(), &host_aid, PROTOCOL).unwrap());
+        let node_disc = String::from(node_key(&host_aid).unwrap());
+        let route_key = String::from(actor_key(&host_aid, PROTOCOL).unwrap());
         await_route_ready(meshes.caller.session.native(), &node_disc).await;
         await_route_ready(meshes.caller.session.native(), &route_key).await;
 
-        let caller_ref = RemoteCaller::new(Arc::clone(&meshes.caller), host_aid.clone(), PROTOCOL);
+        let caller_ref = RemoteCaller::new(pooled(&meshes.caller), host_aid.clone(), PROTOCOL);
         assert_eq!(caller_ref.call::<_, u64>("value", ()).await.unwrap(), 5);
 
         // Publish a same-secret foreign-AID spoofed Fenced(99) advertisement AND spoofed withdrawal
         // onto HostA's targeted discovery push channel.
         let foreign_aid: NodeAid = OTHER.parse().unwrap();
-        let push_key = String::from(discovery_push_key(&deployment(), &host_aid).unwrap());
+        let push_key = String::from(discovery_push_key(&host_aid).unwrap());
         let spoof_adv = direct_advertisement(
             &host_aid,
             &runtime("spoofed-rt"),
@@ -682,11 +684,7 @@ fn active_subscription_peers(mesh: &super::Node) -> Vec<NodeAid> {
 async fn open_hub_router() -> (super::Node, String) {
     let router = open(
         GATEWAY,
-        Network::router(
-            endpoints(&Holder::Router, vec!["localhost:0".to_owned()]),
-            None,
-            deployment_roots(),
-        ),
+        Network::router(ConnectionEndpoints::new(vec!["localhost:0".to_owned()])),
         |d| d,
     )
     .await;
@@ -696,13 +694,12 @@ async fn open_hub_router() -> (super::Node, String) {
 
 async fn open_client_node(
     aid: &str,
-    holder: &Holder,
     router_addr: String,
     configure: impl FnOnce(Double) -> Double,
 ) -> super::Node {
     open(
         aid,
-        Network::client(endpoints(holder, vec![router_addr]), deployment_roots()),
+        Network::client(ConnectionEndpoints::new(vec![router_addr])),
         configure,
     )
     .await
@@ -712,15 +709,13 @@ async fn open_client_node(
 async fn disc07_offline_target_cleanup_eviction_retirement_and_close_fencing() {
     timeout(BOUND, async {
         let (router, router_addr) = open_hub_router().await;
-        let first_host =
-            open_client_node(NODE, &Holder::Recipient, router_addr.clone(), |d| d).await;
+        let first_host = open_client_node(NODE, router_addr.clone(), |d| d).await;
         let _signed_first =
             publish_counter_discovery(&first_host, ForwardingSupport::Disabled).await;
-        let second_host =
-            open_client_node(OTHER, &Holder::Recipient, router_addr.clone(), |d| d).await;
+        let second_host = open_client_node(OTHER, router_addr.clone(), |d| d).await;
         let _signed_second =
             publish_counter_discovery(&second_host, ForwardingSupport::Disabled).await;
-        let caller = open_client_node(CALLER, &Holder::Caller, router_addr, |d| Double {
+        let caller = open_client_node(CALLER, router_addr, |d| Double {
             inner: d.inner.with_route_cache_config(RouteCacheConfig {
                 max_nodes: NonZeroUsize::new(1).unwrap(),
                 ..RouteCacheConfig::standard()
@@ -732,7 +727,7 @@ async fn disc07_offline_target_cleanup_eviction_retirement_and_close_fencing() {
         let second_aid: NodeAid = OTHER.parse().unwrap();
         let offline_aid: NodeAid = OTHER_GATEWAY.parse().unwrap();
 
-        let offline = RemoteCaller::new(Arc::clone(&caller), offline_aid.clone(), PROTOCOL)
+        let offline = RemoteCaller::new(pooled(&caller), offline_aid.clone(), PROTOCOL)
             .with_timeout(Duration::from_millis(250))
             .call::<_, u64>("value", ())
             .await;
@@ -744,24 +739,30 @@ async fn disc07_offline_target_cleanup_eviction_retirement_and_close_fencing() {
 
         await_route_ready(
             caller.session.native(),
-            &String::from(node_key(&deployment(), &first_aid).unwrap()),
+            &String::from(node_key(&first_aid).unwrap()),
         )
         .await;
-        let _resolved_first = RemoteCaller::new(Arc::clone(&caller), first_aid.clone(), PROTOCOL)
-            .resolve_route()
-            .await
-            .unwrap();
+        let _resolved_first = steps(
+            &caller,
+            &RemoteCaller::new(pooled(&caller), first_aid.clone(), PROTOCOL),
+        )
+        .resolve_route(LocalDelivery::Preferred)
+        .await
+        .unwrap();
         assert_eq!(active_subscription_peers(&caller), vec![first_aid.clone()]);
 
         await_route_ready(
             caller.session.native(),
-            &String::from(node_key(&deployment(), &second_aid).unwrap()),
+            &String::from(node_key(&second_aid).unwrap()),
         )
         .await;
-        let _resolved_second = RemoteCaller::new(Arc::clone(&caller), second_aid.clone(), PROTOCOL)
-            .resolve_route()
-            .await
-            .unwrap();
+        let _resolved_second = steps(
+            &caller,
+            &RemoteCaller::new(pooled(&caller), second_aid.clone(), PROTOCOL),
+        )
+        .resolve_route(LocalDelivery::Preferred)
+        .await
+        .unwrap();
         assert_eq!(active_subscription_peers(&caller), vec![second_aid]);
 
         caller.close().await.unwrap();
@@ -791,7 +792,7 @@ struct FencedHostHandle {
 }
 
 async fn open_fenced_host(router_addr: String, epoch: u64) -> FencedHostHandle {
-    let mesh = open_client_node(NODE, &Holder::Recipient, router_addr, |d| Double {
+    let mesh = open_client_node(NODE, router_addr, |d| Double {
         inner: d
             .inner
             .with_discovery_epoch(DiscoveryEpoch::Fenced(NonZeroU64::new(epoch).unwrap())),
@@ -802,6 +803,7 @@ async fn open_fenced_host(router_addr: String, epoch: u64) -> FencedHostHandle {
     let exposure = mesh
         .expose(
             PROTOCOL,
+            ExposureReach::Cluster,
             Counting {
                 calls: Arc::clone(&calls),
             },
@@ -821,22 +823,22 @@ async fn open_fenced_host(router_addr: String, epoch: u64) -> FencedHostHandle {
 async fn disc08_fenced_epoch_supersession_and_unwithdrawn_crash_recovery() {
     timeout(BOUND, async {
         let (router, router_addr) = open_hub_router().await;
-        let caller = open_client_node(CALLER, &Holder::Caller, router_addr.clone(), |d| d).await;
+        let caller = open_client_node(CALLER, router_addr.clone(), |d| d).await;
         let host_aid: NodeAid = NODE.parse().unwrap();
 
         let first = open_fenced_host(router_addr.clone(), 1).await;
         await_route_ready(
             caller.session.native(),
-            &String::from(node_key(&deployment(), &host_aid).unwrap()),
+            &String::from(node_key(&host_aid).unwrap()),
         )
         .await;
         await_route_ready(
             caller.session.native(),
-            &String::from(actor_key(&deployment(), &host_aid, PROTOCOL).unwrap()),
+            &String::from(actor_key(&host_aid, PROTOCOL).unwrap()),
         )
         .await;
 
-        let caller_ref = RemoteCaller::new(Arc::clone(&caller), host_aid.clone(), PROTOCOL)
+        let caller_ref = RemoteCaller::new(pooled(&caller), host_aid.clone(), PROTOCOL)
             .with_timeout(SHORT_TIMEOUT);
         assert_eq!(caller_ref.call::<_, u64>("value", ()).await.unwrap(), 5);
 
@@ -864,7 +866,7 @@ async fn disc08_fenced_epoch_supersession_and_unwithdrawn_crash_recovery() {
         let second = open_fenced_host(router_addr, 2).await;
         await_route_ready(
             caller.session.native(),
-            &String::from(actor_key(&deployment(), &host_aid, PROTOCOL).unwrap()),
+            &String::from(actor_key(&host_aid, PROTOCOL).unwrap()),
         )
         .await;
         timeout(Duration::from_secs(5), async {
@@ -882,7 +884,7 @@ async fn disc08_fenced_epoch_supersession_and_unwithdrawn_crash_recovery() {
         .await
         .expect("Fenced(2) recovery succeeds");
 
-        let push_key = String::from(discovery_push_key(&deployment(), &host_aid).unwrap());
+        let push_key = String::from(discovery_push_key(&host_aid).unwrap());
         router
             .session
             .native()
@@ -907,9 +909,9 @@ async fn disc08_fenced_epoch_supersession_and_unwithdrawn_crash_recovery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disc03_wire_version_mismatch_refuses_pre_send() {
     timeout(BOUND, async {
-        let meshes = Meshes::linked(|d| d, |d| d).await;
+        let meshes = Meshes::routed(|double| double).await;
         let other_aid: NodeAid = OTHER.parse().unwrap();
-        let route = String::from(node_key(&deployment(), &other_aid).unwrap());
+        let route = String::from(node_key(&other_aid).unwrap());
         let queryable = meshes
             .host
             .session
@@ -956,7 +958,7 @@ async fn disc03_wire_version_mismatch_refuses_pre_send() {
                 .unwrap();
         });
 
-        let outcome = RemoteCaller::new(Arc::clone(&meshes.caller), other_aid, PROTOCOL)
+        let outcome = RemoteCaller::new(pooled(&meshes.caller), other_aid, PROTOCOL)
             .with_timeout(SHORT_TIMEOUT)
             .call::<_, u64>("value", ())
             .await;
@@ -1038,10 +1040,10 @@ async fn disc06_transitive_two_hop_redirect_denies_unauthorized_root_edge_pre_pu
         let mid_aid: NodeAid = OTHER.parse().unwrap();
         let final_aid: NodeAid = OTHER_GATEWAY.parse().unwrap();
 
-        let host = open(OTHER, listening(), |d| d).await;
+        let host = open(OTHER, listening_router(), |d| d).await;
         let host_addr = bound_locator(&host).await;
         let final_hits = Arc::new(AtomicUsize::new(0));
-        let final_key = String::from(node_key(&deployment(), &final_aid).unwrap());
+        let final_key = String::from(node_key(&final_aid).unwrap());
         let final_q = host
             .session
             .native()
@@ -1084,7 +1086,7 @@ async fn disc06_transitive_two_hop_redirect_denies_unauthorized_root_edge_pre_pu
             );
         }
 
-        let refused = RemoteCaller::new(Arc::clone(&caller), origin_aid, PROTOCOL)
+        let refused = RemoteCaller::new(pooled(&caller), origin_aid, PROTOCOL)
             .with_timeout(SHORT_TIMEOUT)
             .call::<_, u64>("value", ())
             .await;
@@ -1147,7 +1149,7 @@ async fn disc07_direct_endpoint_self_binding_and_message_expiry_reject_bad_adver
         let other_aid: NodeAid = OTHER.parse().unwrap();
 
         let checker = open(CALLER, listening(), |d| d).await;
-        let foreign_ep = String::from(node_key(&deployment(), &other_aid).unwrap());
+        let foreign_ep = String::from(node_key(&other_aid).unwrap());
         let bad_ep_adv = direct_adv_with_endpoint_and_expiry(
             &host_aid,
             "rt-foreign-ep",
@@ -1164,11 +1166,11 @@ async fn disc07_direct_endpoint_self_binding_and_message_expiry_reject_bad_adver
                 )
                 .await
                 .is_none(),
-            "Direct advertisement lacking node_key(deployment, adv.node()) must fail verification"
+            "Direct advertisement lacking node_key(adv.node()) must fail verification"
         );
         checker.close().await.unwrap();
 
-        let own_ep = String::from(node_key(&deployment(), &host_aid).unwrap());
+        let own_ep = String::from(node_key(&host_aid).unwrap());
         let expired_adv = direct_adv_with_endpoint_and_expiry(
             &host_aid,
             "rt-expired",
@@ -1313,9 +1315,8 @@ async fn disc07_full_cache_gateway_bundle_preserves_fenced_watermark() {
 
 async fn open_long_claim_gateway(target_addr: String) -> Arc<Mesh<LongClaimExpiryIdentity>> {
     let network = Network::peer(
-        Some(endpoints(&Holder::Router, vec!["localhost:0".to_owned()])),
-        Some(endpoints(&Holder::Caller, vec![target_addr])),
-        deployment_roots(),
+        Some(ConnectionEndpoints::new(vec!["localhost:0".to_owned()])),
+        Some(ConnectionEndpoints::new(vec![target_addr])),
     );
     Arc::new(
         Mesh::open(
@@ -1343,7 +1344,7 @@ async fn disc07_gateway_skips_expired_and_redirect_target_advertisements() {
         let redirect_to: NodeAid = OTHER.parse().unwrap();
         let target_host = open(NODE, listening(), |d| d).await;
         let target_addr = bound_locator(&target_host).await;
-        let target_disc_key = String::from(node_key(&deployment(), &target_aid).unwrap());
+        let target_disc_key = String::from(node_key(&target_aid).unwrap());
         let target_q = target_host
             .session
             .native()
@@ -1403,15 +1404,17 @@ async fn disc07_gateway_skips_expired_and_redirect_target_advertisements() {
         await_route_ready(gateway.session.native(), &target_disc_key).await;
         await_route_ready(
             caller.session.native(),
-            &String::from(gateway_discover_key(&deployment(), &GATEWAY.parse().unwrap()).unwrap()),
+            &String::from(gateway_discover_key(&GATEWAY.parse().unwrap()).unwrap()),
         )
         .await;
 
-        let resolved = RemoteCaller::new(Arc::clone(&caller), target_aid, PROTOCOL)
-            .via(GATEWAY.parse().unwrap())
-            .resolve_route()
-            .await
-            .unwrap();
+        let resolved = steps(
+            &caller,
+            &RemoteCaller::new(pooled(&caller), target_aid, PROTOCOL).via(GATEWAY.parse().unwrap()),
+        )
+        .resolve_route(LocalDelivery::Preferred)
+        .await
+        .unwrap();
         assert_eq!(resolved.host_runtime, target_host.runtime);
         target_responder.await.unwrap();
         for exposure in gw_exposures.into_iter().rev() {

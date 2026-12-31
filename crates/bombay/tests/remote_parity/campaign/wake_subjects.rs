@@ -1,51 +1,138 @@
 //! The two C-06 ledgers that start with persisted state their codec cannot replay. SIM and live
 //! seed, credit and drain them through this one path, over any store.
 
+use core::convert::Infallible;
 use core::mem;
 use core::num::NonZeroU32;
+use core::time::Duration;
 use std::sync::Arc;
 
 use mnesis::Version;
 use mnesis_store::bytes::Bytes;
-use mnesis_store::inbox::PolicyInbox;
 use mnesis_store::{
     Encode, PendingBatch, RawEventStore, SchemaVersion, Store, StreamKey, pending_envelope,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use tokio::time::sleep;
 
 use crate::application::App;
 use crate::durable::{
-    Decision, EntityError, EntityRef, Handled, IncompatibleEvent, MnesisReminders, Namespace,
-    ReminderRefusal, Resolution, StoreConfig,
+    Decision, DurableStoreBackend, EntityError, EntityRef, Handled, IncompatibleEvent, JobChange,
+    JobDraft, JobQueue, JobRefusal, JobSource, Namespace, ProjectedEvent, Resolution, StoreConfig,
 };
 use crate::entity::EntityId;
-use crate::ports::reminder::{
-    PersistentTimestamp, ReminderCycleReport, ReminderDeliveryOutcome, ReminderDeliveryPort,
-    ReminderDispatch, ReminderDispatcher, ReminderDraft, ReminderItemFailure, ReminderPort,
-    ReminderSchedule,
+use crate::ports::job::{
+    JobAttempt, JobDelivery, JobOutcome, JobPeriod, JobQueueSchema, JobSchedule, JobWorker,
+    Occurrence, PersistentTimestamp, RetryPolicy, UniqueKey,
 };
 use crate::prelude::Hosted;
 
-use super::durable_evidence::{
-    CommittedClaim, Credit, DrainedReminders, QuarantineCause, ReminderSettlement,
-};
+use super::durable_evidence::{Credit, DrainedWakes, QuarantineCause, WakeRun, WakeSettlement};
 use super::durable_ledger::{
-    CampaignCodec, CodecRelease, LedgerDecodeError, LedgerEvent, RecipientLedger, Seed, SeedMark,
-    Wake,
+    CampaignCodec, CodecRelease, LedgerDecodeError, LedgerEvent, LedgerState, RecipientLedger,
+    Seed, SeedMark, Wake,
 };
 use super::durable_sim::LedgerReply;
-use super::law::{C06_CATCH_UP_POLICY, C06_FIRST_DUE_MS, C06_INTERVAL_MS, WakeSubject};
+use super::job_cycle::{JobCycle, PendingRetries, SharedAttempts};
+use super::law::{C06_FIRST_DUE_MS, C06_INTERVAL_MS, C06_MISSED_TICKS, WakeSubject};
 
-const REMINDER_ID: u32 = 1;
+const TIMER_ID: u32 = 1;
+/// The stored type of the event that sets a timer.
+const ARMED: &str = "Armed";
+/// The pause before a wake is offered again to a ledger whose queue still reads its last event.
+const INTAKE_PAUSE: Duration = Duration::from_millis(10);
 /// Newer than the schema that the runtime reads.
 const FUTURE_SCHEMA: SchemaVersion =
     SchemaVersion::new(NonZeroU32::new(2).expect("nonzero schema version"));
 
 pub(super) type SubjectEntity = EntityRef<RecipientLedger>;
 type SubjectError = EntityError<RecipientLedger>;
-type SubjectReport<Backend> =
-    ReminderCycleReport<<MnesisReminders<Backend> as ReminderPort>::Error, SubjectError>;
+
+/// The queue of one subject, so that a cycle runs the wake of that subject alone.
+trait WakeQueue: JobQueueSchema<Payload = TimerJob> {
+    const SUBJECT: WakeSubject;
+}
+
+/// What a wake job carries. Its due time is stored in its row.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct TimerJob {
+    timer: u32,
+}
+
+struct CorruptWakes;
+
+impl JobQueueSchema for CorruptWakes {
+    const NAME: &'static str = "campaign-corrupt-wakes";
+    type Payload = TimerJob;
+}
+
+impl WakeQueue for CorruptWakes {
+    const SUBJECT: WakeSubject = WakeSubject::CorruptRecovered;
+}
+
+struct FutureWakes;
+
+impl JobQueueSchema for FutureWakes {
+    const NAME: &'static str = "campaign-future-wakes";
+    type Payload = TimerJob;
+}
+
+impl WakeQueue for FutureWakes {
+    const SUBJECT: WakeSubject = WakeSubject::FutureSchemaQuarantined;
+}
+
+/// Turns the event that sets the timer of a subject into its periodic job.
+///
+/// It refuses every other event undecoded, so an event that the codec cannot read stops the
+/// ledger that holds it and not the queue.
+struct TimerSource;
+
+impl<Q: WakeQueue> JobSource<Q> for TimerSource {
+    type Event = LedgerEvent;
+
+    fn accepts(&self, _stream: &StreamKey, event_type: &str) -> bool {
+        event_type == ARMED
+    }
+
+    fn changes(
+        &self,
+        event: &ProjectedEvent<LedgerEvent>,
+    ) -> impl IntoIterator<Item = JobChange<Q>> {
+        match event.event {
+            LedgerEvent::Armed { subject, timer } if subject == Q::SUBJECT => {
+                Some(JobChange::Enqueue(timer_job(timer)))
+            }
+            LedgerEvent::Armed { .. }
+            | LedgerEvent::Credited { .. }
+            | LedgerEvent::Seeded(_)
+            | LedgerEvent::Woken { .. } => None,
+        }
+    }
+}
+
+fn timer_job<Q: WakeQueue>(timer: u32) -> JobDraft<Q> {
+    let key = UniqueKey::new(timer.to_be_bytes().as_slice()).expect("a short unique key");
+    JobDraft::new(TimerJob { timer })
+        .scheduled(JobSchedule::Every {
+            first: PersistentTimestamp::from_unix_millis(C06_FIRST_DUE_MS),
+            period: JobPeriod::from_millis(C06_INTERVAL_MS),
+            missed: C06_MISSED_TICKS,
+        })
+        .unique(key)
+}
+
+/// The delays of all recovery cycles together stay far below the period of a timer.
+fn wake_retry() -> RetryPolicy {
+    RetryPolicy::new(
+        Duration::from_millis(1),
+        Duration::from_millis(2),
+        2.0,
+        NonZeroU32::new(64).expect("positive attempts"),
+    )
+    .expect("ordered backoff bounds")
+}
 
 pub(super) const fn subject_id(subject: WakeSubject) -> &'static str {
     match subject {
@@ -54,50 +141,52 @@ pub(super) const fn subject_id(subject: WakeSubject) -> &'static str {
     }
 }
 
-/// Write the persisted state of both C-06 subjects, each with one periodic reminder.
+/// Write the persisted state of both C-06 subjects, each with one periodic timer.
 ///
-/// The second event of [`WakeSubject::FutureSchemaQuarantined`] has a newer schema than the runtime
+/// The last event of [`WakeSubject::FutureSchemaQuarantined`] has a newer schema than the runtime
 /// reads. No aggregate command can write one, so it is a raw append. Its payload is unreadable too, so
 /// a runtime that decodes before it checks the schema reports the wrong cause.
 pub(super) async fn seed_subjects<Backend>(store: Store<Backend>, namespace: Namespace)
 where
-    Backend: PolicyInbox + Send + Sync + 'static,
+    Backend: DurableStoreBackend,
 {
     let raw = store.clone();
-    let app = App::new()
-        .store(StoreConfig::new(store).codec(CampaignCodec::new(CodecRelease::Corrected)))
-        .actor(RecipientLedger.namespace(namespace.clone()))
-        .start()
+    let mut app = App::begin()
+        .store(
+            StoreConfig::new(store)
+                .codec(CampaignCodec::new(CodecRelease::Corrected))
+                .namespace(namespace.clone()),
+        )
+        .open()
         .await
         .expect("the seeding application starts");
+    let entities = app
+        .entity(RecipientLedger.namespace(namespace.clone()))
+        .await
+        .expect("the seeding application starts");
+    let app = app.ready().await.expect("the seeding application starts");
     for (subject, mark) in [
         (WakeSubject::CorruptRecovered, SeedMark::Unreadable),
         (WakeSubject::FutureSchemaQuarantined, SeedMark::Plain),
     ] {
-        let reminder = ReminderDraft::upsert(
-            REMINDER_ID.to_be_bytes().as_slice(),
-            ReminderSchedule::Periodic {
-                first: PersistentTimestamp::from_unix_millis(C06_FIRST_DUE_MS),
-                interval_ms: C06_INTERVAL_MS,
-                catch_up: C06_CATCH_UP_POLICY,
-            },
-            b"".as_slice(),
-        )
-        .expect("a valid periodic schedule");
-        let seeded = app
-            .entity::<RecipientLedger, _>(subject_id(subject))
-            .handle_with_reminders(Seed(mark), &[reminder])
+        let seeded = entities
+            .get(subject_id(subject))
+            .handle(Seed {
+                mark,
+                subject,
+                timer: TIMER_ID,
+            })
             .await
-            .expect("the seeder commits the first event");
+            .expect("the seeder commits the first events");
         assert!(
             matches!(seeded, Decision::Changed(_)),
-            "a seed commits one event"
+            "a seed commits its mark and its timer"
         );
     }
 
     let future = subject_id(WakeSubject::FutureSchemaQuarantined);
-    let head = app
-        .entity::<RecipientLedger, _>(future)
+    let head = entities
+        .get(future)
         .version()
         .await
         .expect("the seeder reads its stream head")
@@ -173,153 +262,168 @@ pub(super) async fn credit_subject(
     }
 }
 
-/// One reminder cycle and the ticks that woke its ledger.
+/// One wake cycle and the runs that woke its ledger.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct ReminderDrain {
+pub(super) struct WakeDrain {
     pub(super) woken: Vec<Wake>,
-    pub(super) drained: DrainedReminders,
+    pub(super) drained: DrainedWakes,
 }
 
-/// Production [`ReminderDeliveryPort`] seam: each claimed tick is one command on the ledger.
-struct LedgerReminderDelivery {
+/// One run and the wake that it offered.
+struct OfferedWake {
+    wake: Wake,
+    run: WakeRun,
+}
+
+/// Production [`JobWorker`] seam: each run of a wake job is one command on the ledger that set
+/// the timer.
+struct WakeWorker<Q: WakeQueue> {
     entity: SubjectEntity,
-    woken: Mutex<Vec<Wake>>,
+    queue: watch::Receiver<Option<JobQueue<Q>>>,
+    offered: Arc<Mutex<Vec<OfferedWake>>>,
 }
 
-impl ReminderDeliveryPort for LedgerReminderDelivery {
-    type Error = SubjectError;
+impl<Q: WakeQueue> WakeWorker<Q> {
+    /// The due time that the queue stored for the running occurrence.
+    async fn due(&self, delivery: &JobDelivery) -> u64 {
+        let mut lent = self.queue.clone();
+        let queue = lent
+            .wait_for(Option::is_some)
+            .await
+            .expect("the cycle lends its queue")
+            .clone()
+            .expect("the lent queue is present");
+        let status = queue
+            .status(delivery.id())
+            .await
+            .expect("the queue reads the running job")
+            .expect("a running job has a row");
+        status.row().fields().due.unix_millis()
+    }
 
-    async fn deliver(
+    async fn offer(
         &self,
-        dispatch: &ReminderDispatch,
-    ) -> Result<ReminderDeliveryOutcome, SubjectError> {
-        let reminder = dispatch
-            .key()
-            .id()
-            .try_into()
-            .map(u32::from_be_bytes)
-            .expect("the seeder wrote a four-byte reminder identity");
-        let wake = Wake {
-            reminder,
-            due: dispatch.due().unix_millis(),
-        };
-        match self.entity.deliver_reminder(dispatch, wake).await {
-            Ok(Handled::Decided(Decision::Changed(_))) => {
-                self.woken.lock().push(wake);
-                Ok(ReminderDeliveryOutcome::Consumed)
+        delivery: &JobDelivery,
+        wake: Wake,
+    ) -> Result<Handled<LedgerState, Infallible>, SubjectError> {
+        loop {
+            match self.entity.handle_job(delivery, wake).await {
+                Err(error) if behind_its_queue(&error) => sleep(INTAKE_PAUSE).await,
+                handled => return handled,
             }
-            Ok(Handled::Decided(Decision::NoOp(_))) => panic!("a wake always changes the ledger"),
-            Ok(Handled::Decided(Decision::Rejected(rejection))) => match rejection {},
-            Ok(Handled::Recorded(_)) => Ok(ReminderDeliveryOutcome::AlreadyConsumed),
-            Err(EntityError::ReminderRefused(
-                ReminderRefusal::Absent | ReminderRefusal::StaleDelivery,
-            )) => Ok(ReminderDeliveryOutcome::Stale),
-            Err(EntityError::ReminderRefused(ReminderRefusal::EpochFenced(mismatch))) => {
-                Ok(ReminderDeliveryOutcome::EpochFenced {
-                    observed: mismatch.current(),
-                })
-            }
-            Err(EntityError::WriterNotActive { .. } | EntityError::Busy) => {
-                Ok(ReminderDeliveryOutcome::Deferred)
-            }
-            Err(EntityError::UncertainReminder { .. }) => Ok(ReminderDeliveryOutcome::Uncertain),
-            Err(other) => Err(other),
         }
     }
 }
 
-/// One reminder commits at most one claim in a cycle, and nothing else competes for it.
-fn classify_cycle<Backend: PolicyInbox + 'static>(
-    subject: WakeSubject,
-    report: &SubjectReport<Backend>,
-) -> DrainedReminders {
-    let unexpected = || ReminderSettlement::Unexpected(format!("{report:?}"));
-    let ended = |claim, settlement| DrainedReminders {
-        subject,
-        claim,
-        settlement,
+/// Whether the queue has not yet read the last event of the ledger. The next offer can succeed.
+fn behind_its_queue(error: &SubjectError) -> bool {
+    let EntityError::Store(resolution) = error else {
+        return false;
     };
-    let ReminderCycleReport {
-        claimed,
-        adopted,
-        rejected: 0,
-        deduplicated: 0,
-        deferred: 0,
-        fenced: 0,
-        superseded: 0,
-        contended: 0,
-        consumed,
-        uncertain,
-        replay_pending,
-        failures,
-        ..
-    } = report
-    else {
-        return ended(None, Some(unexpected()));
-    };
-    let claim = match (claimed, adopted) {
-        (0, 0) => None,
-        (1, 0) => Some(CommittedClaim::First),
-        (0, 1) => Some(CommittedClaim::Adopted),
-        _ => return ended(None, Some(unexpected())),
-    };
-    let settlement = match (consumed, uncertain, replay_pending, failures.as_slice()) {
-        (0, 0, 0, []) if claim.is_none() => None,
-        (1, 0, 0, []) => Some(ReminderSettlement::Consumed),
-        (1, 0, 1, []) => Some(ReminderSettlement::ConsumedBeforeReplay),
-        (0, 1, 0, [ReminderItemFailure::DeliveryFailed { cause, .. }]) => {
-            Some(quarantine_cause(cause).map_or_else(unexpected, ReminderSettlement::Refused))
-        }
-        _ => Some(unexpected()),
-    };
-    ended(claim, settlement)
+    matches!(
+        resolution.as_ref(),
+        Resolution::JobRefused(JobRefusal::IntakeBehind)
+    )
 }
 
-/// Run one production reminder cycle of `subject` at `now`.
-pub(super) async fn drain_subject<Backend>(
-    entity: SubjectEntity,
-    reminders: MnesisReminders<Backend>,
-    subject: WakeSubject,
-    now: PersistentTimestamp,
-) -> ReminderDrain
-where
-    Backend: PolicyInbox + Send + Sync + 'static,
-{
-    let stopped = |cause: String| ReminderDrain {
-        woken: Vec::new(),
-        drained: DrainedReminders {
-            subject,
-            claim: None,
-            settlement: Some(ReminderSettlement::Unexpected(cause)),
-        },
-    };
-    // A cold ledger only defers a delivery. A quarantined one keeps the writer that it claimed.
-    let epoch = match entity.activate().await {
-        Ok(epoch) => epoch,
-        Err(error) if quarantine_cause(&error).is_some() => match entity.hosting_epoch().await {
-            Ok(Some(epoch)) => epoch,
-            other => return stopped(format!("a quarantined ledger keeps its writer: {other:?}")),
-        },
-        Err(error) => return stopped(format!("the ledger did not activate: {error:?}")),
-    };
-    let scope = entity.reminder_scope();
-    let delivery = Arc::new(LedgerReminderDelivery {
-        entity,
-        woken: Mutex::default(),
-    });
-    let report = ReminderDispatcher::standard(Arc::new(reminders), Arc::clone(&delivery))
-        .drain_scope(&scope, epoch, now)
+fn settlement(handled: &Result<Handled<LedgerState, Infallible>, SubjectError>) -> WakeSettlement {
+    match handled {
+        Ok(Handled::Decided(Decision::Changed(_))) => WakeSettlement::Consumed,
+        Ok(Handled::Decided(Decision::NoOp(_))) => panic!("a wake always changes the ledger"),
+        Ok(Handled::Decided(Decision::Rejected(rejection))) => match *rejection {},
+        Ok(Handled::Recorded(recorded)) => {
+            WakeSettlement::Unexpected(format!("the wake was applied before: {recorded:?}"))
+        }
+        Err(error) => quarantine_cause(error).map_or_else(
+            || WakeSettlement::Unexpected(format!("{error:?}")),
+            WakeSettlement::Refused,
+        ),
+    }
+}
+
+impl<Q: WakeQueue> JobWorker<Q> for WakeWorker<Q> {
+    type Error = SubjectError;
+
+    async fn run(&self, attempt: JobAttempt<TimerJob>) -> Result<JobOutcome, SubjectError> {
+        let delivery = attempt.delivery();
+        let Occurrence::Repeat(occurrence) = delivery.occurrence() else {
+            panic!("a timer repeats");
+        };
+        let wake = Wake {
+            timer: attempt.payload().timer,
+            due: self.due(delivery).await,
+        };
+        let handled = self.offer(delivery, wake).await;
+        self.offered.lock().push(OfferedWake {
+            wake,
+            run: WakeRun {
+                occurrence,
+                attempt: attempt.attempt(),
+                settlement: settlement(&handled),
+            },
+        });
+        handled.map(|_answer| JobOutcome::Done)
+    }
+}
+
+/// The store, partition and codec release that host the queues of both subjects.
+pub(super) struct WakeHost<Backend> {
+    pub(super) store: Store<Backend>,
+    pub(super) namespace: Namespace,
+    pub(super) release: CodecRelease,
+}
+
+impl<Backend: DurableStoreBackend> WakeHost<Backend> {
+    /// Run one production queue cycle of `subject`, whose ledger is `entity`, at `now`.
+    pub(super) async fn drain(
+        &self,
+        entity: SubjectEntity,
+        subject: WakeSubject,
+        now: PersistentTimestamp,
+    ) -> WakeDrain {
+        match subject {
+            WakeSubject::CorruptRecovered => self.drain_queue::<CorruptWakes>(entity, now).await,
+            WakeSubject::FutureSchemaQuarantined => {
+                self.drain_queue::<FutureWakes>(entity, now).await
+            }
+        }
+    }
+
+    async fn drain_queue<Q: WakeQueue>(
+        &self,
+        entity: SubjectEntity,
+        now: PersistentTimestamp,
+    ) -> WakeDrain {
+        let queue = watch::Sender::new(None);
+        let offered = Arc::new(Mutex::new(Vec::new()));
+        let worker = WakeWorker::<Q> {
+            entity,
+            queue: queue.subscribe(),
+            offered: Arc::clone(&offered),
+        };
+        let _end = JobCycle {
+            store: self.store.clone(),
+            namespace: self.namespace.clone(),
+            now,
+            retry: wake_retry(),
+            pending: PendingRetries::PassDelay,
+            queue,
+            attempts: SharedAttempts::<Q>::default(),
+        }
+        .run::<RecipientLedger, _, _, _>(CampaignCodec::new(self.release), TimerSource, worker)
         .await;
-    let woken = mem::take(&mut *delivery.woken.lock());
-    match report {
-        Ok(report) => ReminderDrain {
-            woken,
-            drained: classify_cycle::<Backend>(subject, &report),
-        },
-        Err(error) => ReminderDrain {
-            woken,
-            ..stopped(format!("the store did not load the reminders: {error:?}"))
-        },
+        let offered = mem::take(&mut *offered.lock());
+        WakeDrain {
+            woken: offered
+                .iter()
+                .filter(|offer| offer.run.settlement == WakeSettlement::Consumed)
+                .map(|offer| offer.wake)
+                .collect(),
+            drained: DrainedWakes {
+                subject: Q::SUBJECT,
+                runs: offered.into_iter().map(|offer| offer.run).collect(),
+            },
+        }
     }
 }
 
@@ -343,32 +447,40 @@ mod tests {
         append_event(
             &store,
             &namespace.stream(&EntityId::new(subject_id(subject))),
-            Version::INITIAL,
+            Version::INITIAL.next().expect("a second version"),
             SchemaVersion::INITIAL,
             Bytes::from_static(b"not json"),
         )
         .await;
         let codec = CampaignCodec::new(CodecRelease::Corrected);
-        let app = App::new()
-            .store(StoreConfig::new(store).codec(codec))
-            .actor(RecipientLedger.namespace(namespace))
-            .start()
+        let wakes = WakeHost {
+            store: store.clone(),
+            namespace: namespace.clone(),
+            release: CodecRelease::Corrected,
+        };
+        let mut app = App::begin()
+            .store(
+                StoreConfig::new(store)
+                    .codec(codec)
+                    .namespace(namespace.clone()),
+            )
+            .open()
             .await
             .expect("the application starts");
-        let entity = app.entity::<RecipientLedger, _>(subject_id(subject));
+        let entities = app
+            .entity(RecipientLedger.namespace(namespace))
+            .await
+            .expect("the application starts");
+        let _app = app.ready().await.expect("the application starts");
+        let entity = entities.get(subject_id(subject));
         let credit = Credit {
             call: CallId(1),
             by: 1,
         };
 
         let stopped = credit_subject(&entity, credit).await;
-        let drain = drain_subject(
-            entity,
-            app.reminders_for::<RecipientLedger, _>(),
-            subject,
-            PersistentTimestamp::from_unix_millis(C06_RECOVERED_AT_MS),
-        )
-        .await;
+        let now = PersistentTimestamp::from_unix_millis(C06_RECOVERED_AT_MS);
+        let drain = wakes.drain(entity, subject, now).await;
 
         let Err(EntityError::Store(resolution)) = stopped else {
             panic!("an unclassified stop is no ledger reply, got {stopped:?}");
@@ -382,14 +494,14 @@ mod tests {
                 if matches!(cause.downcast_ref(), Some(LedgerDecodeError::Json(_)))
         ));
         assert_eq!(drain.woken, []);
-        assert_eq!(drain.drained.claim, None);
+        let [run] = drain.drained.runs.as_slice() else {
+            panic!("one wake runs once in a cycle, got {:?}", drain.drained);
+        };
+        assert_eq!((run.occurrence.get(), run.attempt.get()), (1, 1));
         assert!(
-            matches!(
-                drain.drained.settlement,
-                Some(ReminderSettlement::Unexpected(_))
-            ),
+            matches!(run.settlement, WakeSettlement::Unexpected(_)),
             "unexpected settlement: {:?}",
-            drain.drained.settlement
+            run.settlement
         );
     }
 }

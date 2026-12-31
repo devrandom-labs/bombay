@@ -9,11 +9,10 @@ publish = false
 
 [dependencies]
 bombay-rs = { path = "../../crates/bombay", features = ["durable"] }
-mnesis = { version = "0.8.3", default-features = false, features = ["std", "derive"] }
-mnesis-fjall = "0.8.3"
-mnesis-store = { version = "0.8.3", default-features = false, features = ["std", "json"] }
-serde = { version = "1", features = ["derive"] }
-tokio = { version = "1.47", default-features = false, features = ["rt-multi-thread", "macros"] }
+mnesis = { version = "0.9.0", default-features = false, features = ["std", "derive"] }
+mnesis-fjall = { version = "0.9.0", features = ["snapshot", "projection"] }
+mnesis-store = { version = "0.9.0", default-features = false, features = ["std", "json"] }
+serde = { version = "1.0.230", features = ["derive"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

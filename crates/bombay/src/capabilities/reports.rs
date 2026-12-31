@@ -8,6 +8,7 @@ use behavior::{
 use behavior_actors::{InstallShutdownPlan, ReportShutdownPlan, ReportTerminalOutcome};
 use communication::{ControlClosed, ControlSender};
 use core::future::Future;
+use std::time::Instant;
 
 impl<C, N, P, Bindings, Services> TerminalReportTransaction
     for ApplicationCapabilities<C, N, P, Bindings, Services>
@@ -54,7 +55,7 @@ where
                     reason: ParentReportReason::ClosedParentControlLane,
                 },
             };
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -89,7 +90,7 @@ where
                 self.terminal_reports.report_outcome(request);
                 ItemSettlement::Accepted(())
             };
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -122,15 +123,8 @@ where
             let Some(request) = input.take() else {
                 return;
             };
-            let settlement = {
-                match self.control.send(request.into_event()) {
-                    Ok(()) => ItemSettlement::Accepted(()),
-                    Err(ControlClosed(_)) => {
-                        unreachable!("the actor control lane remains live while its effects commit")
-                    }
-                }
-            };
-            *received = Some(settlement);
+            self.send_to_self(request.into_event());
+            *received = Some(ItemSettlement::Accepted(()));
         }
     }
 }
@@ -157,9 +151,10 @@ impl<Event, Child, Position> LocalParentReports<Event, Child, Position> {
         Child: Behavior,
         Event: EventIngress<Position, ChildReport<Report>>,
     {
+        let at = Instant::now();
         self.parent
             .send_map(report, |report| {
-                Event::ingress(ChildReport::new(self.child, report))
+                Event::ingress(ChildReport::new(self.child, report, at))
             })
             .map_err(|ControlClosed(report)| report)
     }

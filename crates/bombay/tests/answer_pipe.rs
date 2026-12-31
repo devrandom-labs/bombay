@@ -20,14 +20,13 @@ use application_support::{
 use bombay::ports::identity::DeploymentId;
 #[cfg(feature = "remote")]
 use bombay::ports::topic::{
-    InMemoryTopicCheckpoints, TopicCheckpoint, TopicCheckpointAdvance, TopicCheckpointError,
-    TopicCheckpointExpectation, TopicCheckpointKey, TopicCheckpointPort, TopicCheckpointScope,
-    TopicContract, TopicName, TopicPublisherConfig, TopicReplayCapacity, TopicSubscriberConfig,
-    TopicSubscriberGate,
+    TopicCheckpoint, TopicCheckpointAdvance, TopicCheckpointError, TopicCheckpointExpectation,
+    TopicCheckpointKey, TopicCheckpointPort, TopicCheckpointScope, TopicContract, TopicName,
+    TopicPublisherConfig, TopicReplayCapacity, TopicSubscriberConfig, TopicSubscriberGate,
 };
 use bombay::prelude::*;
 #[cfg(feature = "remote")]
-use bombay::remote::{TopicDelivery, TopicNotice, TopicSubscriberMatch};
+use bombay::remote::{InMemoryTopicCheckpoints, TopicDelivery, TopicNotice, TopicSubscriberMatch};
 #[cfg(feature = "remote")]
 use bombay::testing::{SimulatedMeshIdentity, SimulatedTopicAuthority};
 use bombay::{ActorFailureAssessment, MailboxCapacity};
@@ -253,12 +252,9 @@ async fn wait_for_records(actor: &ActorRef<PipeActor>, count: usize) -> Vec<Pipe
 
 #[bombay::test]
 async fn singleton_stays_responsive_while_piped_future_awaits() {
-    let app = App::new()
-        .actor(PipeActor::default())
-        .start()
-        .await
-        .expect("app starts");
-    let actor: ActorRef<PipeActor> = app.actor();
+    let mut app = App::begin().open().await.expect("app starts");
+    let actor = app.actor(PipeActor::default()).await.expect("app starts");
+    let app = app.ready().await.expect("app starts");
     let (tx, rx) = oneshot::channel();
     let (entered_tx, entered_rx) = oneshot::channel();
 
@@ -289,12 +285,9 @@ async fn singleton_stays_responsive_while_piped_future_awaits() {
 
 #[bombay::test]
 async fn pipe_enforces_limit_ahead_of_mailbox_and_chains_at_limit_one() {
-    let app = App::new()
-        .actor(PipeActor::default())
-        .start()
-        .await
-        .expect("app starts");
-    let actor: ActorRef<PipeActor> = app.actor();
+    let mut app = App::begin().open().await.expect("app starts");
+    let actor = app.actor(PipeActor::default()).await.expect("app starts");
+    let app = app.ready().await.expect("app starts");
     let (tx, rx) = oneshot::channel();
 
     within(actor.pipe_chain_one(rx))
@@ -341,13 +334,13 @@ async fn pipe_enforces_limit_ahead_of_mailbox_and_chains_at_limit_one() {
 #[bombay::test]
 async fn pipe_refuses_when_activation_task_table_reaches_mailbox_capacity() {
     let capacity = MailboxCapacity::new(2).expect("valid mailbox capacity");
-    let app = App::new()
+    let mut app = App::begin()
         .mailbox_capacity(capacity)
-        .actor(PipeActor::default())
-        .start()
+        .open()
         .await
         .expect("app starts");
-    let actor: ActorRef<PipeActor> = app.actor();
+    let actor = app.actor(PipeActor::default()).await.expect("app starts");
+    let app = app.ready().await.expect("app starts");
     let (tx1, rx1) = oneshot::channel();
     let (tx2, rx2) = oneshot::channel();
 
@@ -382,12 +375,12 @@ async fn pipe_refuses_when_activation_task_table_reaches_mailbox_capacity() {
 
 #[bombay::test]
 async fn supervised_crash_isolates_replacement_from_pre_crash_pipes() {
-    let app = App::new()
+    let mut app = App::begin().open().await.expect("app starts");
+    let actor = app
         .actor(PipeActor::default().supervise())
-        .start()
         .await
         .expect("app starts");
-    let actor: ActorRef<PipeActor> = app.actor();
+    let app = app.ready().await.expect("app starts");
     let (tx_a, rx_a) = oneshot::channel();
     let (mut tx_b, rx_b) = oneshot::channel();
     let (entered_a_tx, entered_a_rx) = oneshot::channel();
@@ -445,12 +438,9 @@ async fn supervised_crash_isolates_replacement_from_pre_crash_pipes() {
 
 #[bombay::test]
 async fn retirement_cancels_pending_pipe_cooperatively() {
-    let app = App::new()
-        .actor(PipeActor::default())
-        .start()
-        .await
-        .expect("app starts");
-    let actor: ActorRef<PipeActor> = app.actor();
+    let mut app = App::begin().open().await.expect("app starts");
+    let actor = app.actor(PipeActor::default()).await.expect("app starts");
+    let app = app.ready().await.expect("app starts");
     let ran_outcome = Arc::new(AtomicBool::new(false));
 
     within(actor.pipe_forever(Arc::clone(&ran_outcome)))
@@ -466,12 +456,12 @@ async fn retirement_cancels_pending_pipe_cooperatively() {
 
 #[bombay::test]
 async fn piped_future_and_callback_panics_retire_or_restart_cleanly() {
-    let sup_app = App::new()
+    let mut sup_app = App::begin().open().await.expect("supervised app starts");
+    let sup = sup_app
         .actor(PipeActor::default().supervise())
-        .start()
         .await
         .expect("supervised app starts");
-    let sup: ActorRef<PipeActor> = sup_app.actor();
+    let sup_app = sup_app.ready().await.expect("supervised app starts");
 
     let ran_sibling = Arc::new(AtomicBool::new(false));
     within(sup.pipe_forever(Arc::clone(&ran_sibling)))
@@ -506,12 +496,12 @@ async fn piped_future_and_callback_panics_retire_or_restart_cleanly() {
     .await;
     retired_after_recovery(sup_app).await;
 
-    let plain_app = App::new()
+    let mut plain_app = App::begin().open().await.expect("unsupervised app starts");
+    let plain = plain_app
         .actor(PipeActor::default())
-        .start()
         .await
         .expect("unsupervised app starts");
-    let plain: ActorRef<PipeActor> = plain_app.actor();
+    let plain_app = plain_app.ready().await.expect("unsupervised app starts");
     let (plain_tx, plain_rx) = oneshot::channel();
     within(plain.pipe_future_panic(plain_rx))
         .await
@@ -664,12 +654,12 @@ async fn verify_pool_partial_refusal(worker: &ActorRef<PipeActor>) {
 
 #[bombay::test]
 async fn pooled_and_keyed_workers_stay_busy_across_multi_pipe_and_refusal() {
-    let pooled_app = App::new()
+    let mut pooled_app = App::begin().open().await.expect("pooled app starts");
+    let pool = pooled_app
         .actor(PipeActor::default().workers(1).backlog(0).shed_on_full())
-        .start()
         .await
         .expect("pooled app starts");
-    let pool: ActorRef<PipeActor> = pooled_app.actor();
+    let pooled_app = pooled_app.ready().await.expect("pooled app starts");
     verify_pool_worker_accounting(&pool).await;
     let pool_forever_ran = Arc::new(AtomicBool::new(false));
     within(pool.pipe_forever(Arc::clone(&pool_forever_ran)))
@@ -681,17 +671,18 @@ async fn pooled_and_keyed_workers_stay_busy_across_multi_pipe_and_refusal() {
         .expect("clean pooled shutdown");
     assert!(!pool_forever_ran.load(Ordering::Acquire));
 
-    let keyed_app = App::new()
+    let mut keyed_app = App::begin().open().await.expect("keyed app starts");
+    let pipe_actor = keyed_app
         .actor(
             PipeActor::default()
                 .keyed_workers::<u8>(1)
                 .backlog(0)
                 .shed_on_full(),
         )
-        .start()
         .await
         .expect("keyed app starts");
-    let shard: ActorRef<PipeActor> = keyed_app.keyed_pool::<PipeActor, u8, _>().for_key(7_u8);
+    let keyed_app = keyed_app.ready().await.expect("keyed app starts");
+    let shard: ActorRef<PipeActor> = pipe_actor.for_key(7_u8);
     verify_pool_worker_accounting(&shard).await;
     let keyed_forever_ran = Arc::new(AtomicBool::new(false));
     within(shard.pipe_forever(Arc::clone(&keyed_forever_ran)))
@@ -743,12 +734,15 @@ impl ReadOnlyPipeActor {
 
 #[bombay::test]
 async fn independent_into_actor_pipe_preserves_limit_and_pool_accounting() {
-    let app = App::new()
-        .actor(ReadOnlyPipeActor.workers(1).backlog(0).shed_on_full())
-        .start()
+    let mut app = App::begin()
+        .open()
         .await
         .expect("pooled read-only pipe app starts");
-    let pool: ActorRef<ReadOnlyPipeActor> = app.actor();
+    let pool = app
+        .actor(ReadOnlyPipeActor.workers(1).backlog(0).shed_on_full())
+        .await
+        .expect("pooled read-only pipe app starts");
+    let app = app.ready().await.expect("pooled read-only pipe app starts");
     within(async {
         while pool.ping().await.is_err() {
             bombay::yield_now().await;
@@ -1123,14 +1117,17 @@ async fn topic_actor_awaits_pipes_for_checkpoint_and_credit_while_rpc_stays_non_
     )
     .with_topic_authority(authority);
 
-    let feed = App::new()
+    let mut feed = App::begin()
         .test_identity(pub_id)
-        .actor(TopicFeed)
-        .start()
+        .open()
         .await
         .expect("publisher node starts");
-    let publisher = feed
-        .topic_publisher::<TopicFeed, u64, _>(
+    let owner = feed.actor(TopicFeed).await.expect("publisher node starts");
+    let topics = feed.topics();
+    let feed = feed.ready().await.expect("publisher node starts");
+    let publisher = topics
+        .publisher::<TopicFeed, u64>(
+            &owner,
             topic.clone(),
             TopicPublisherConfig::standard()
                 .with_contract(TopicContract::ReplayableHistory)
@@ -1142,8 +1139,12 @@ async fn topic_actor_awaits_pipes_for_checkpoint_and_credit_while_rpc_stays_non_
         .expect("topic publisher opens");
 
     let probe = TopicProbe::new();
-    let subscriber = App::new()
+    let mut subscriber = App::begin()
         .test_identity(sub_id)
+        .open()
+        .await
+        .expect("subscriber node starts");
+    let topic_ref = subscriber
         .actor(
             probe
                 .actor()
@@ -1155,16 +1156,15 @@ async fn topic_actor_awaits_pipes_for_checkpoint_and_credit_while_rpc_stays_non_
                 )
                 .on_notice(TopicPipeActor::on_topic_notice),
         )
-        .start()
         .await
         .expect("subscriber node starts");
+    let subscriber = subscriber.ready().await.expect("subscriber node starts");
     let matched = publisher
         .wait_for_subscribers(Duration::from_secs(10))
         .await
         .expect("subscriber discovery");
     assert_eq!(matched, TopicSubscriberMatch::Matched);
 
-    let topic_ref: ActorRef<TopicPipeActor> = subscriber.actor();
     let _first = within(publisher.publish(&11_u64))
         .await
         .expect("publish #1");

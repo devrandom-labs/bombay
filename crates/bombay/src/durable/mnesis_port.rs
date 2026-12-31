@@ -1,38 +1,35 @@
 //! The Mnesis interpreter for the native durable Entity effect.
 
 use core::cmp::Ordering;
-use core::convert::Infallible;
 use core::marker::PhantomData;
 use core::num::NonZeroU64;
 use std::sync::Arc;
 
 use mnesis::{Aggregate, Version};
 use mnesis_store::StreamKey;
-use mnesis_store::inbox::{CommandKey, PolicyInbox, PolicyRevision};
+use mnesis_store::inbox::{CommandKey, PolicyRevision};
 
 use crate::domain::durable::Horizon;
 use crate::entity::EntityId;
 use crate::entity::durable::{DurablePort, Progress, SessionUpdate, sealed};
 use crate::ports::identity::ProtocolName;
-use crate::ports::outbox::OwnedStreamScope;
+use crate::ports::job::JobQueueName;
 
-use super::error_cause::SharedError;
 use super::family_port::ErasedCommand;
+use super::job::recipient::{self, OwnJobStop};
 use super::ledger::{self, Point, Window};
-use super::migration::NoMigration;
 pub use super::mnesis_types::{AuthorityError, Evidence, RecordError, Resolution};
-pub(super) use super::mnesis_types::{Cache, Claim, Writer};
-pub(crate) use super::namespace::{Assigned, FamilyPort, StreamScope, Streams};
-pub use super::namespace::{AssignedKeys, Namespace, ScopeError};
-use super::outbox::{MnesisOutbox, OutboxStreamAddressing};
-use super::placement::{Assignments, Holder, PlacementScope};
-use super::reminder::{MnesisReminders, SharedScopeCache};
+pub(super) use super::mnesis_types::{Cache, Writer};
+pub use super::namespace::Namespace;
+pub(crate) use super::namespace::{FamilyPort, StreamAddressing, StreamScope, Streams};
 use super::replay::{NoSnapshots, SnapshotPolicy};
+use super::sharding::{ShardLayout, ShardPlacement, ShardRefusal, TurnSeat};
 use super::{
-    AdvanceError, CommandGeneration, CommandOffer, DurabilityMode, DurableRequest, EventCodec,
-    Hosted, HostingEpoch, InboxViolation, IssueError, OrdinaryCommandId, Receipts,
+    AdvanceError, CommandGeneration, CommandOffer, DurableRequest, DurableStoreBackend, EventCodec,
+    Hosted, HostingEpoch, InboxViolation, IssueError, OrdinaryCommandId, Receipts, TransferError,
 };
 
+mod activate;
 mod attempt;
 mod read;
 
@@ -42,7 +39,7 @@ pub(crate) type IdOf<A> = <A as Aggregate>::Id;
 
 /// Resolve effective `(namespace, dedicated_family)` overrides for an aggregate family.
 pub(crate) fn resolve_aggregate_partition(
-    streams: &Streams<impl Sized>,
+    streams: &Streams,
     family_override: Option<ProtocolName>,
     namespace_override: Option<Namespace>,
 ) -> (Option<Namespace>, Option<ProtocolName>) {
@@ -54,7 +51,7 @@ pub(crate) fn resolve_aggregate_partition(
             }),
             None,
         ),
-        (None, Streams::Shared { namespace, .. }) => (
+        (None, Streams::Shared(namespace)) => (
             Some(match family_override {
                 Some(name) => namespace.with_family(name),
                 None => namespace.clone(),
@@ -65,31 +62,16 @@ pub(crate) fn resolve_aggregate_partition(
     }
 }
 
-/// Resolve the exclusive [`StreamScope`] claimed by an aggregate partition, if any.
-pub(crate) fn compute_stream_scope<Authority>(
-    streams: &Streams<Authority>,
+/// The exclusive [`StreamScope`] an aggregate partition claims.
+pub(crate) fn compute_stream_scope(
     namespace: Option<&Namespace>,
     dedicated_family: Option<&ProtocolName>,
-) -> Option<StreamScope> {
-    if matches!(
-        streams,
-        Streams::Shared {
-            mode: DurabilityMode::Assigned(Assigned {
-                keys: AssignedKeys::Existing,
-                ..
-            }),
-            ..
-        }
-    ) {
-        return None;
+) -> StreamScope {
+    match (namespace, dedicated_family) {
+        (Some(namespace), _) => StreamScope::Namespaced(namespace.clone()),
+        (None, Some(name)) => StreamScope::DedicatedFamily(name.clone()),
+        (None, None) => StreamScope::Dedicated,
     }
-    if let Some(namespace) = namespace {
-        return Some(StreamScope::Namespaced(namespace.clone()));
-    }
-    if let Some(name) = dedicated_family {
-        return Some(StreamScope::DedicatedFamily(name.clone()));
-    }
-    Some(StreamScope::Dedicated)
 }
 
 /// Driver-free durable port of one hosted aggregate. All admission and writes
@@ -97,52 +79,41 @@ pub(crate) fn compute_stream_scope<Authority>(
 ///
 /// The port needs exclusive guarded-write access to its stream namespace. Raw
 /// appends and unguarded command writes bypass the retention and fencing checks.
-pub(crate) struct Mnesis<
-    Backend,
-    A: Hosted,
-    Codec,
-    Authority = Infallible,
-    Snap = NoSnapshots,
-    Mig = NoMigration,
-> {
-    pub(crate) family: Arc<FamilyPort<Backend, Codec, Authority, Mig>>,
+pub(crate) struct Mnesis<Backend, A: Hosted, Codec, Snap = NoSnapshots> {
+    pub(crate) family: Arc<FamilyPort<Backend, Codec>>,
     pub(super) namespace: Option<Namespace>,
     dedicated_family: Option<ProtocolName>,
     receipts: Receipts,
-    reminder_cache: SharedScopeCache,
     snapshots: Snap,
+    placement: ShardPlacement,
     aggregate: PhantomData<fn() -> A>,
 }
 
-impl<Backend, A: Hosted, Codec, Authority, Snap: Clone, Mig> Clone
-    for Mnesis<Backend, A, Codec, Authority, Snap, Mig>
-{
+impl<Backend, A: Hosted, Codec, Snap: Clone> Clone for Mnesis<Backend, A, Codec, Snap> {
     fn clone(&self) -> Self {
         Self {
             family: Arc::clone(&self.family),
             namespace: self.namespace.clone(),
             dedicated_family: self.dedicated_family.clone(),
             receipts: self.receipts,
-            reminder_cache: self.reminder_cache.clone(),
             snapshots: self.snapshots.clone(),
+            placement: self.placement.clone(),
             aggregate: PhantomData,
         }
     }
 }
 
-impl<Backend, A: Hosted, Codec, Authority, Mig>
-    Mnesis<Backend, A, Codec, Authority, NoSnapshots, Mig>
-{
+impl<Backend, A: Hosted, Codec> Mnesis<Backend, A, Codec, NoSnapshots> {
     /// Host one aggregate on a configured store; replies are recorded.
     #[allow(dead_code, reason = "used directly by durable whitebox harnesses")]
-    pub(crate) fn hosted(family: Arc<FamilyPort<Backend, Codec, Authority, Mig>>) -> Self {
+    pub(crate) fn hosted(family: Arc<FamilyPort<Backend, Codec>>) -> Self {
         Self::hosted_with(family, None, None)
     }
 
     /// Host one aggregate on a configured store with optional per-aggregate
     /// family or namespace isolation.
     pub(crate) fn hosted_with(
-        family: Arc<FamilyPort<Backend, Codec, Authority, Mig>>,
+        family: Arc<FamilyPort<Backend, Codec>>,
         family_override: Option<ProtocolName>,
         namespace_override: Option<Namespace>,
     ) -> Self {
@@ -153,91 +124,92 @@ impl<Backend, A: Hosted, Codec, Authority, Mig>
             namespace,
             dedicated_family,
             receipts: Receipts::Record,
-            reminder_cache: SharedScopeCache::default(),
             snapshots: NoSnapshots,
+            placement: ShardPlacement::Local(ShardLayout::UnshardedSingleton),
             aggregate: PhantomData,
         }
     }
 }
 
-impl<Backend, A: Hosted, Codec, Authority, Snap, Mig>
-    Mnesis<Backend, A, Codec, Authority, Snap, Mig>
-{
+impl<Backend, A: Hosted, Codec, Snap> Mnesis<Backend, A, Codec, Snap> {
     pub(crate) fn with_snapshots<NextSnap>(
         self,
         snapshots: NextSnap,
-    ) -> Mnesis<Backend, A, Codec, Authority, NextSnap, Mig> {
+    ) -> Mnesis<Backend, A, Codec, NextSnap> {
         Mnesis {
             family: self.family,
             namespace: self.namespace,
             dedicated_family: self.dedicated_family,
             receipts: self.receipts,
-            reminder_cache: self.reminder_cache,
             snapshots,
+            placement: self.placement,
             aggregate: PhantomData,
         }
+    }
+
+    /// Serve only the Entities whose shard this node holds.
+    pub(crate) fn placed_by(mut self, placement: ShardPlacement) -> Self {
+        self.placement = placement;
+        self
+    }
+
+    pub(crate) const fn placement(&self) -> &ShardPlacement {
+        &self.placement
+    }
+
+    /// Admit one turn of `session`'s Entity on this node.
+    ///
+    /// A writer from an earlier tenure of the shard is dropped, because another node may
+    /// have written since. The next command claims the stream again, and that claim fences
+    /// every older writer of it.
+    async fn admit_turn(&self, session: &mut Session<A>) -> Result<TurnSeat, ShardRefusal> {
+        let shard = self.placement.shard_of(session.id.get().as_ref());
+        let seat = self.placement.admit(shard).await?;
+        if session.tenure != seat.fence() {
+            session.writer = None;
+            session.tenure = seat.fence();
+        }
+        Ok(seat)
+    }
+
+    /// Check that no other node had claimed the shard of `seat`.
+    async fn confirm_seat(&self, seat: &TurnSeat) -> Result<(), RunOf<A>> {
+        seat.confirm().await.map_err(|refusal| {
+            if let Some(clerk) = self.placement.clerk() {
+                clerk.nudge();
+            }
+            Run::Done(Resolution::Authority(AuthorityError::Shard(refusal)))
+        })
     }
 
     pub(crate) fn is_poisoned(&self) -> bool {
         self.family.fault_monitor.is_poisoned()
     }
 
-    pub(crate) fn escalate_fatal_fault(&self) {
-        self.family.fault_monitor.escalate_fatal_fault();
+    /// Report a storage fault this family observed under the store's own policy.
+    pub(crate) fn report_store_fault(&self) {
+        let monitor = &self.family.fault_monitor;
+        let _reaction = monitor.report(monitor.default_policy());
     }
 
-    pub(crate) fn outbox_addressing(&self) -> OutboxStreamAddressing {
-        if let Streams::Shared {
-            namespace: shared_namespace,
-            mode:
-                DurabilityMode::Assigned(Assigned {
-                    keys: AssignedKeys::Existing,
-                    ..
-                }),
-        } = &self.family.streams
-        {
-            let effective = self.namespace.as_ref().unwrap_or(shared_namespace);
-            return OutboxStreamAddressing::AssignedExisting {
-                deployment: effective.deployment().clone(),
-                family: effective.family().clone(),
-            };
-        }
+    pub(crate) fn addressing(&self) -> StreamAddressing {
         if let Some(namespace) = &self.namespace {
-            return OutboxStreamAddressing::Namespaced(namespace.clone());
+            return StreamAddressing::Namespaced(namespace.clone());
         }
         if let Some(name) = &self.dedicated_family {
-            return OutboxStreamAddressing::DedicatedFamily(name.clone());
+            return StreamAddressing::DedicatedFamily(name.clone());
         }
-        OutboxStreamAddressing::Dedicated
-    }
-
-    pub(crate) fn outbox(&self) -> MnesisOutbox<Backend>
-    where
-        Backend: PolicyInbox + 'static,
-    {
-        MnesisOutbox::new(self.family.store.clone(), self.outbox_addressing())
-    }
-
-    pub(crate) fn reminders(&self) -> MnesisReminders<Backend> {
-        MnesisReminders::with_shared_cache(
-            self.family.store.clone(),
-            self.outbox_addressing(),
-            self.reminder_cache.clone(),
-        )
-    }
-
-    pub(super) const fn reminder_scope_cache(&self) -> &SharedScopeCache {
-        &self.reminder_cache
-    }
-
-    pub(crate) fn outbox_scope(&self, id: &EntityId<IdOf<A>>) -> OwnedStreamScope {
-        self.outbox_addressing()
-            .scope_for_entity_id(id.get().as_ref())
+        StreamAddressing::Dedicated
     }
 
     pub(super) fn stream_key(&self, id: &EntityId<IdOf<A>>) -> StreamKey {
-        self.outbox_addressing()
+        self.addressing()
             .stream_key_for_entity_id(id.get().as_ref())
+    }
+
+    /// Whether the Entity's key would name a stream another partition of the store frames.
+    pub(super) fn reserves(&self, id: &EntityId<IdOf<A>>) -> bool {
+        self.addressing().reserves(id.get().as_ref())
     }
 
     /// Select recording before sharing the port with the Entity host.
@@ -248,8 +220,8 @@ impl<Backend, A: Hosted, Codec, Authority, Snap, Mig>
     }
 }
 
-impl<Backend: PolicyInbox, A: Hosted, Codec: EventCodec<A>, Authority, Snap, Mig>
-    Mnesis<Backend, A, Codec, Authority, Snap, Mig>
+impl<Backend: DurableStoreBackend, A: Hosted, Codec: EventCodec<A>, Snap>
+    Mnesis<Backend, A, Codec, Snap>
 {
     /// Install a window on a pristine stream or advance the existing window monotonically.
     ///
@@ -261,6 +233,9 @@ impl<Backend: PolicyInbox, A: Hosted, Codec: EventCodec<A>, Authority, Snap, Mig
         issued: CommandGeneration,
         expired: Option<CommandGeneration>,
     ) -> Result<PolicyRevision, AdvanceError> {
+        if self.reserves(id) {
+            return Err(AdvanceError::ReservedId);
+        }
         let stream = self.stream_key(id);
         let next =
             Horizon::new(stream.as_bytes(), issued, expired).map_err(AdvanceError::Invalid)?;
@@ -269,7 +244,7 @@ impl<Backend: PolicyInbox, A: Hosted, Codec: EventCodec<A>, Authority, Snap, Mig
             .as_ref()
             .is_err_and(AdvanceError::is_fatal_store_fault)
         {
-            self.escalate_fatal_fault();
+            self.report_store_fault();
         }
         result
     }
@@ -280,13 +255,16 @@ impl<Backend: PolicyInbox, A: Hosted, Codec: EventCodec<A>, Authority, Snap, Mig
         id: &EntityId<IdOf<A>>,
         first: CommandGeneration,
     ) -> Result<(), AdvanceError> {
+        if self.reserves(id) {
+            return Err(AdvanceError::ReservedId);
+        }
         let stream = self.stream_key(id);
         let result = ledger::open_initial(self.family.store.raw(), &stream, first).await;
         if result
             .as_ref()
             .is_err_and(AdvanceError::is_fatal_store_fault)
         {
-            self.escalate_fatal_fault();
+            self.report_store_fault();
         }
         result
     }
@@ -296,23 +274,29 @@ impl<Backend: PolicyInbox, A: Hosted, Codec: EventCodec<A>, Authority, Snap, Mig
     /// # Errors
     /// The current window must be readable and open. System randomness errors are retained.
     pub async fn issue(&self, id: &EntityId<IdOf<A>>) -> Result<OrdinaryCommandId, IssueError> {
+        if self.reserves(id) {
+            return Err(IssueError::ReservedId);
+        }
         let stream = self.stream_key(id);
         let read = match ledger::read_policy(self.family.store.raw(), &stream, None).await {
             Ok(read) => read,
-            Err(cause) => {
-                self.escalate_fatal_fault();
-                return Err(IssueError::Read(SharedError::new(cause)));
+            Err(failure) => {
+                let refused = IssueError::from(failure);
+                if matches!(refused, IssueError::Read(_)) {
+                    self.report_store_fault();
+                }
+                return Err(refused);
             }
         };
         if read.command.is_some() {
-            self.escalate_fatal_fault();
+            self.report_store_fault();
             return Err(IssueError::UnexpectedLookup);
         }
         let Window { current, .. } = match Window::read(stream.as_bytes(), read.policy) {
             Ok(window) => window,
             Err(cause) => {
                 if !matches!(cause, super::PolicyError::Missing) {
-                    self.escalate_fatal_fault();
+                    self.report_store_fault();
                 }
                 return Err(IssueError::Policy(cause));
             }
@@ -332,33 +316,20 @@ pub(crate) struct Session<A: Hosted> {
     pub(super) id: EntityId<IdOf<A>>,
     pub(super) stream: StreamKey,
     pub(super) writer: Option<Writer<A>>,
+    /// The shard tenure `writer` was claimed in.
+    pub(super) tenure: Option<NonZeroU64>,
 }
 
 pub(super) struct Offer<'offer> {
     pub(super) command: &'offer CommandOffer,
     pub(super) key: CommandKey,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct HorizonBounds {
-    pub(super) issued_through: CommandGeneration,
-    pub(super) expired_through: Option<CommandGeneration>,
+    pub(super) seat: &'offer TurnSeat,
 }
 
 pub(super) struct Fresh {
     pub(super) epoch: Option<HostingEpoch>,
     pub(super) head: Option<Version>,
     pub(super) revision: PolicyRevision,
-    pub(super) horizon: Option<HorizonBounds>,
-}
-
-pub(super) struct WriterTarget<'scope> {
-    pub(super) scope: &'scope PlacementScope,
-    pub(super) holder: &'scope Holder,
-}
-
-pub(super) struct SelectedScope {
-    pub(super) placement: PlacementScope,
 }
 
 pub(super) enum Run<Result> {
@@ -371,20 +342,14 @@ pub(super) enum Run<Result> {
 pub(super) type RunOf<A> = Run<Resolution<A>>;
 pub(super) type ProgressOf<A> = Progress<Resolution<A>>;
 
-impl<Backend, A: Hosted, Codec, Authority, Snap, Mig> sealed::Sealed
-    for Mnesis<Backend, A, Codec, Authority, Snap, Mig>
-{
-}
+impl<Backend, A: Hosted, Codec, Snap> sealed::Sealed for Mnesis<Backend, A, Codec, Snap> {}
 
-impl<Backend, A, Codec, Authority, Snap, Mig> DurablePort
-    for Mnesis<Backend, A, Codec, Authority, Snap, Mig>
+impl<Backend, A, Codec, Snap> DurablePort for Mnesis<Backend, A, Codec, Snap>
 where
-    Backend: PolicyInbox + 'static,
+    Backend: DurableStoreBackend,
     A: Hosted,
     Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
-    Mig: 'static,
 {
     type Id = IdOf<A>;
     type Request = DurableRequest<A>;
@@ -397,6 +362,7 @@ where
             id,
             stream,
             writer: None,
+            tenure: None,
         }
     }
 
@@ -410,37 +376,60 @@ where
             progress.settle(Resolution::StorePoisoned);
             return SessionUpdate::Drain;
         }
+        if self.reserves(&session.id) {
+            progress.settle(Resolution::Authority(AuthorityError::ReservedId));
+            return SessionUpdate::Resume(session);
+        }
+        let seat = match self.admit_turn(&mut session).await {
+            Ok(seat) => seat,
+            Err(refusal) => {
+                progress.settle(Resolution::Authority(AuthorityError::Shard(refusal)));
+                return SessionUpdate::Resume(session);
+            }
+        };
         let run = match request {
-            DurableRequest::Read => self.current(&mut session, progress).await,
-            DurableRequest::Version => self.version(&mut session, progress).await,
+            DurableRequest::Read => self.current(&mut session, &seat, progress).await,
+            DurableRequest::Version => self.version(&mut session, &seat, progress).await,
             DurableRequest::HostingEpoch => Run::Done(Resolution::HostingEpoch(
-                session.writer.as_ref().map(|writer| writer.claim.epoch()),
+                session.writer.as_ref().map(|writer| writer.epoch),
             )),
-            DurableRequest::Activate => self.activate(&mut session, progress).await,
+            DurableRequest::Activate => self.activate(&mut session, &seat, progress).await,
             DurableRequest::Recover(offer) => {
                 let offer = Offer {
                     key: ledger::key(&session.stream, &offer),
                     command: &offer,
+                    seat: &seat,
                 };
-                self.run(&mut session, &offer, None, progress).await
+                self.run(&mut session, &offer, Turn::Recover, progress)
+                    .await
             }
             DurableRequest::Execute { offer, command } => {
                 let offer = Offer {
                     key: ledger::key(&session.stream, &offer),
                     command: &offer,
+                    seat: &seat,
                 };
-                self.run(&mut session, &offer, Some(command), progress)
+                self.run(&mut session, &offer, Turn::Execute(command), progress)
                     .await
             }
-            DurableRequest::DeliverReminder { dispatch, command } => {
-                self.deliver_reminder(&mut session, &dispatch, command, progress)
-                    .await
+            DurableRequest::ExecuteOwnJob {
+                queue,
+                offer,
+                command,
+            } => {
+                let offer = Offer {
+                    key: ledger::key(&session.stream, &offer),
+                    command: &offer,
+                    seat: &seat,
+                };
+                let turn = Turn::ExecuteOwnJob { queue, command };
+                self.run(&mut session, &offer, turn, progress).await
             }
         };
         match run {
             Run::Done(result) => {
                 if result.is_fatal_store_fault() {
-                    self.escalate_fatal_fault();
+                    self.report_store_fault();
                 }
                 progress.settle(result);
                 if let Some(writer) = session.writer.as_mut() {
@@ -450,7 +439,7 @@ where
             }
             Run::Drain(result) => {
                 if result.is_fatal_store_fault() {
-                    self.escalate_fatal_fault();
+                    self.report_store_fault();
                 }
                 progress.settle(result);
                 SessionUpdate::Drain
@@ -459,6 +448,18 @@ where
             Run::SettledDrain => SessionUpdate::Drain,
         }
     }
+}
+
+/// What one turn on an offer does once the store holds no record of it.
+enum Turn<A: Aggregate> {
+    /// Answer that no record exists.
+    Recover,
+    Execute(ErasedCommand<A>),
+    /// Execute only while `queue` still runs the offered job of this Entity.
+    ExecuteOwnJob {
+        queue: JobQueueName,
+        command: ErasedCommand<A>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -475,62 +476,55 @@ pub(super) enum RunPointMode {
     Loaded,
 }
 
-impl<Backend, A, Codec, Authority, Snap, Mig> Mnesis<Backend, A, Codec, Authority, Snap, Mig>
+impl<Backend, A, Codec, Snap> Mnesis<Backend, A, Codec, Snap>
 where
-    Backend: PolicyInbox + 'static,
+    Backend: DurableStoreBackend,
     A: Hosted,
     Codec: EventCodec<A>,
-    Authority: Assignments<IdOf<A>>,
     Snap: SnapshotPolicy<Backend, A, Codec>,
-    Mig: 'static,
 {
     async fn run(
         &self,
         session: &mut Session<A>,
         offer: &Offer<'_>,
-        command: Option<ErasedCommand<A>>,
+        turn: Turn<A>,
         progress: &mut ProgressOf<A>,
     ) -> RunOf<A> {
-        let Session { id, stream, writer } = session;
-        let selected = match self.check_scope(id, progress.host()) {
-            Ok(scope) => scope,
-            Err(cause) => return Run::Done(Resolution::Authority(cause)),
-        };
-        let point_mode = match (command.is_some(), writer.is_some()) {
+        let Session {
+            id, stream, writer, ..
+        } = session;
+        let point_mode = match (&turn, writer.is_some()) {
             (_, true) => RunPointMode::Loaded,
-            (false, false) => RunPointMode::InspectUnloaded,
-            (true, false) => RunPointMode::ExecuteUnloaded,
+            (Turn::Recover, false) => RunPointMode::InspectUnloaded,
+            (Turn::Execute(_) | Turn::ExecuteOwnJob { .. }, false) => RunPointMode::ExecuteUnloaded,
         };
         let point = match self.read_run_point(stream, offer, point_mode).await {
             Ok(point) => point,
             Err(result) => return Run::Done(result),
         };
-        if let Err(run) = Self::check_point(writer.as_mut(), &point, command.as_ref()) {
+        if let Err(run) = Self::check_point(writer.as_mut(), &point, &turn) {
             return run;
         }
         let mut fresh = match Self::classify(stream, offer, point) {
             Ok(fresh) => fresh,
             Err(result) => return Run::Done(result),
         };
-        let Some(command) = command else {
-            return Run::Done(Resolution::Missing);
+        let (own_queue, command) = match turn {
+            Turn::Recover => return Run::Done(Resolution::Missing),
+            Turn::Execute(command) => (None, command),
+            Turn::ExecuteOwnJob { queue, command } => (Some(queue), command),
         };
         let writer = match writer {
             Some(writer) => writer,
             unloaded @ None => {
-                let target =
-                    selected
-                        .as_ref()
-                        .zip(progress.host())
-                        .map(|(scope, host)| WriterTarget {
-                            scope,
-                            holder: &host.holder,
-                        });
-                let claim = match self.claim(id, stream, fresh.epoch, target).await {
-                    Ok(claim) => claim,
-                    Err(cause) => return Run::Drain(Resolution::Authority(cause)),
+                if let Err(run) = self.confirm_seat(offer.seat).await {
+                    return run;
+                }
+                let epoch = match self.claim(stream, fresh.epoch).await {
+                    Ok(epoch) => epoch,
+                    Err(cause) => return Self::unclaimed(cause),
                 };
-                let writer = unloaded.insert(Writer::new(claim, fresh.head, fresh.revision));
+                let writer = unloaded.insert(Writer::new(epoch, fresh.head, fresh.revision));
                 fresh = match self.refresh(stream, offer, writer).await {
                     Ok(fresh) => fresh,
                     Err(run) => return run,
@@ -541,12 +535,65 @@ where
         if let Err(run) = self.load(writer, id, stream, &fresh, &progress.scans).await {
             return run;
         }
+        if let Err(run) = self.keep_seat(offer, own_queue.as_ref()).await {
+            return run;
+        }
         let execution = Execution {
             offer,
             stream,
             revision: fresh.revision,
         };
-        self.attempt(id, writer, execution, command, progress).await
+        self.attempt(writer, execution, command, progress).await
+    }
+
+    /// Whether the loaded writer may still decide `offer`.
+    async fn keep_seat(
+        &self,
+        offer: &Offer<'_>,
+        own_queue: Option<&JobQueueName>,
+    ) -> Result<(), RunOf<A>> {
+        // A node that claimed the shard since fences this writer only once it uses the stream.
+        self.confirm_seat(offer.seat).await?;
+        match own_queue {
+            Some(queue) => self
+                .check_own_job(queue, offer.command)
+                .await
+                .map_err(Run::Done),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether `queue` still runs the job in `offer`, which this Entity set for itself.
+    ///
+    /// It runs under the loaded writer, so no event of this stream can appear between the
+    /// check and the guarded commit that follows it.
+    async fn check_own_job(
+        &self,
+        queue: &JobQueueName,
+        offer: &CommandOffer,
+    ) -> Result<(), Resolution<A>> {
+        let Some(run) = offer.job_run() else {
+            return Ok(());
+        };
+        recipient::check_own_job(&self.family.store, &self.family.streams, queue, run)
+            .await
+            .map_err(|stop| match stop {
+                OwnJobStop::Refused(refusal) => Resolution::JobRefused(refusal),
+                OwnJobStop::NotApplied(cause) => Resolution::NotApplied(cause),
+                OwnJobStop::Store(cause) => Resolution::Read(cause),
+            })
+    }
+
+    /// The writer claim failed. The activation retires unless the store proves that it did
+    /// nothing.
+    pub(super) fn unclaimed(cause: AuthorityError) -> RunOf<A> {
+        match cause {
+            AuthorityError::Transfer {
+                cause: TransferError::NotApplied(cause),
+                ..
+            } => Run::Done(Resolution::NotApplied(cause)),
+            refused => Run::Drain(Resolution::Authority(refused)),
+        }
     }
 
     fn check_writer_parts(
@@ -571,16 +618,16 @@ where
         current: Option<HostingEpoch>,
         head: Option<Version>,
     ) -> Result<(), RunOf<A>> {
-        Self::check_writer_parts(writer.claim.epoch(), &mut writer.floor, current, head)
+        Self::check_writer_parts(writer.epoch, &mut writer.floor, current, head)
     }
 
-    pub(super) fn check_point(
+    fn check_point(
         writer: Option<&mut Writer<A>>,
         point: &Point<Backend::AllPosition>,
-        command: Option<&ErasedCommand<A>>,
+        turn: &Turn<A>,
     ) -> Result<(), RunOf<A>> {
         if let Some(writer) = writer {
-            if command.is_some() {
+            if !matches!(turn, Turn::Recover) {
                 Self::check_writer(writer, point.epoch, point.head)?;
             }
             Self::check_revision(writer, point).map_err(Run::Done)?;

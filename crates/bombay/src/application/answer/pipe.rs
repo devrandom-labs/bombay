@@ -16,10 +16,21 @@ use crate::address::MailAddr;
 use crate::capabilities::ApplicationCapabilities;
 pub use crate::local::execution::PipeRefusal;
 
+/// How a piped future enters its actor's task table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PipeAdmission {
+    /// Beside fewer than this many other [`Answer::pipe`] futures.
+    Below(NonZeroUsize),
+    /// The runtime's own step. It counts against no limit an actor names, and
+    /// once started it ends even when the actor retires meanwhile.
+    #[cfg(feature = "remote")]
+    Runtime,
+}
+
 /// A background future whose outcome folds back into `Actor` in an independent
 /// turn without blocking the actor's mailbox while pending.
 pub(super) struct Piped<Fut: Future, OnOutcome> {
-    limit: NonZeroUsize,
+    admission: PipeAdmission,
     future: Option<Pin<Box<Fut>>>,
     outcome: Option<Result<Fut::Output, PipeRefusal>>,
     on_outcome: Option<OnOutcome>,
@@ -29,9 +40,9 @@ pub(super) struct Piped<Fut: Future, OnOutcome> {
 impl<Fut: Future, OnOutcome> Unpin for Piped<Fut, OnOutcome> {}
 
 impl<Fut: Future, OnOutcome> Piped<Fut, OnOutcome> {
-    fn new(limit: NonZeroUsize, future: Fut, on_outcome: OnOutcome) -> Self {
+    fn new(admission: PipeAdmission, future: Fut, on_outcome: OnOutcome) -> Self {
         Self {
-            limit,
+            admission,
             future: Some(Box::pin(future)),
             outcome: None,
             on_outcome: Some(on_outcome),
@@ -50,8 +61,8 @@ where
         Continuity::Piped
     }
 
-    fn pipe_limit(&self) -> Option<NonZeroUsize> {
-        Some(self.limit)
+    fn pipe_admission(&self) -> Option<PipeAdmission> {
+        Some(self.admission)
     }
 
     fn refuse_pipe(mut self: Pin<&mut Self>, refusal: PipeRefusal) {
@@ -101,8 +112,8 @@ impl<Inner: 'static, Outer: 'static> Publish<Outer> for WithinPull<Inner, Outer>
         self.step.continuity()
     }
 
-    fn pipe_limit(&self) -> Option<NonZeroUsize> {
-        self.step.pipe_limit()
+    fn pipe_admission(&self) -> Option<PipeAdmission> {
+        self.step.pipe_admission()
     }
 
     fn refuse_pipe(mut self: Pin<&mut Self>, refusal: PipeRefusal) {
@@ -136,8 +147,8 @@ impl<Outer: 'static> Publish<Outer> for WithinIndependentPull<Outer> {
         self.step.continuity()
     }
 
-    fn pipe_limit(&self) -> Option<NonZeroUsize> {
-        self.step.pipe_limit()
+    fn pipe_admission(&self) -> Option<PipeAdmission> {
+        self.step.pipe_admission()
     }
 
     fn refuse_pipe(mut self: Pin<&mut Self>, refusal: PipeRefusal) {
@@ -214,8 +225,9 @@ impl Answer {
     ///
     /// # #[bombay::main]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let app = App::new().actor(HintTracker::default()).start().await?;
-    /// let tracker: ActorRef<HintTracker> = app.actor();
+    /// let mut app = App::begin().open().await?;
+    /// let tracker = app.actor(HintTracker::default()).await?;
+    /// let app = app.ready().await?;
     /// tracker.spawn_hint(21).await?;
     /// while tracker.settled().await?.is_empty() {
     ///     bombay::yield_now().await;
@@ -238,7 +250,33 @@ impl Answer {
         Out: IntoMethodAnswer<Actor> + 'static,
     {
         ActorAnswer {
-            staged: ActorAnswerKind::Single(Box::pin(Piped::new(limit, future, on_outcome))),
+            staged: ActorAnswerKind::Single(Box::pin(Piped::new(
+                PipeAdmission::Below(limit),
+                future,
+                on_outcome,
+            ))),
+        }
+    }
+
+    /// Pipe a step of the runtime's own: see [`PipeAdmission::Runtime`].
+    #[cfg(feature = "remote")]
+    pub(crate) fn pipe_runtime<Actor, Fut, Out, OnOutcome>(
+        future: Fut,
+        on_outcome: OnOutcome,
+    ) -> ActorAnswer<Actor>
+    where
+        Actor: 'static,
+        Fut: Future + Send + 'static,
+        Fut::Output: Send + 'static,
+        OnOutcome: FnOnce(&mut Actor, Result<Fut::Output, PipeRefusal>) -> Out + Send + 'static,
+        Out: IntoMethodAnswer<Actor> + 'static,
+    {
+        ActorAnswer {
+            staged: ActorAnswerKind::Single(Box::pin(Piped::new(
+                PipeAdmission::Runtime,
+                future,
+                on_outcome,
+            ))),
         }
     }
 }
@@ -297,6 +335,19 @@ impl<Actor> ActorAnswer<Actor> {
     }
 }
 
+/// Run a piped step to its end, off the actor's turn.
+async fn piped_continuation<Actor, StepActor>(
+    mut ready: Erased<StepActor>,
+    wrap: fn(Erased<StepActor>) -> ReadyStep<Actor>,
+) -> ActorContinuation<Actor> {
+    let outcome = publish_step(&mut ready).await;
+    debug_assert!(matches!(outcome, PublishOutcome::ReadyToContinue));
+    ActorContinuation {
+        ready: wrap(ready),
+        remaining: Vec::new(),
+    }
+}
+
 async fn interpret_step<Responder, Actor, StepActor, Spaces, Parent, Bindings, Path, Services>(
     capabilities: &mut ApplicationCapabilities<Responder, Spaces, Parent, Bindings, Services>,
     mut ready: Erased<StepActor>,
@@ -309,33 +360,40 @@ where
     Actor: 'static,
     StepActor: 'static,
 {
-    if let Some(limit) = ready.pipe_limit() {
-        match capabilities.check_pipe_capacity(limit) {
-            Ok(retired) => {
-                capabilities.record_spawned_pipe(async move {
-                    tokio::select! {
-                        biased;
-                        () = retired => Ok(()),
-                        outcome = publish_step(&mut ready) => {
-                            debug_assert!(matches!(outcome, PublishOutcome::ReadyToContinue));
-                            let continuation = ActorContinuation {
-                                ready: wrap(ready),
-                                remaining: Vec::new(),
-                            };
-                            Err(Responder::Event::inject_at(continuation))
+    if let Some(admission) = ready.pipe_admission() {
+        let refused = match admission {
+            PipeAdmission::Below(limit) => match capabilities.check_pipe_capacity(limit) {
+                Ok(retired) => {
+                    capabilities.record_spawned_pipe(async move {
+                        tokio::select! {
+                            biased;
+                            () = retired => Ok(()),
+                            resumed = piped_continuation(ready, wrap) => {
+                                Err(Responder::Event::inject_at(resumed))
+                            }
                         }
-                    }
-                });
-            }
-            Err(refusal) => {
-                ready.as_mut().refuse_pipe(refusal);
-                let continuation = ActorContinuation {
-                    ready: wrap(ready),
-                    remaining: Vec::new(),
-                };
-                capabilities.stage_continuation(Responder::Event::inject_at(continuation));
-            }
-        }
+                    });
+                    return ControlFlow::Continue(());
+                }
+                Err(refusal) => refusal,
+            },
+            #[cfg(feature = "remote")]
+            PipeAdmission::Runtime => match capabilities.check_task_capacity() {
+                Ok(()) => {
+                    capabilities.record_spawned_step(async move {
+                        Responder::Event::inject_at(piped_continuation(ready, wrap).await)
+                    });
+                    return ControlFlow::Continue(());
+                }
+                Err(refusal) => refusal,
+            },
+        };
+        ready.as_mut().refuse_pipe(refused);
+        let continuation = ActorContinuation {
+            ready: wrap(ready),
+            remaining: Vec::new(),
+        };
+        capabilities.stage_continuation(Responder::Event::inject_at(continuation));
         return ControlFlow::Continue(());
     }
 

@@ -92,9 +92,9 @@ impl CommandId {
     }
 }
 
-pub(super) const REMINDER_DISCRIMINATOR_TAG: NonZeroU128 = NonZeroU128::MIN;
+const JOB_DISCRIMINATOR_TAG: NonZeroU128 = NonZeroU128::MIN;
 
-/// A command ID admitted to the ordinary and outbox-recipient namespace.
+/// A command ID admitted to the ordinary namespace, which job deliveries never use.
 ///
 /// ```compile_fail,E0423
 /// fn forge(id: bombay_domain_durable::CommandId) {
@@ -106,22 +106,22 @@ pub(super) const REMINDER_DISCRIMINATOR_TAG: NonZeroU128 = NonZeroU128::MIN;
 pub struct OrdinaryCommandId(CommandId);
 
 impl TryFrom<CommandId> for OrdinaryCommandId {
-    type Error = ReservedReminderCommand;
+    type Error = ReservedJobCommand;
 
     fn try_from(id: CommandId) -> Result<Self, Self::Error> {
-        if id.discriminator().get() & REMINDER_DISCRIMINATOR_TAG.get() == 0 {
+        if id.discriminator().get() & JOB_DISCRIMINATOR_TAG.get() == 0 {
             Ok(Self(id))
         } else {
-            Err(ReservedReminderCommand { id })
+            Err(ReservedJobCommand { id })
         }
     }
 }
 
 impl OrdinaryCommandId {
-    /// Clear the bit reserved for deterministic reminder identities.
+    /// Clear the bit reserved for deterministic job identities.
     #[must_use]
     pub const fn clear_reserved_bit(discriminator: u128) -> u128 {
-        discriminator & !REMINDER_DISCRIMINATOR_TAG.get()
+        discriminator & !JOB_DISCRIMINATOR_TAG.get()
     }
 
     pub const fn get(self) -> CommandId {
@@ -129,13 +129,13 @@ impl OrdinaryCommandId {
     }
 }
 
-/// An ID with the discriminator bit reserved for reminders.
+/// An ID with the discriminator bit reserved for job deliveries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReservedReminderCommand {
+pub struct ReservedJobCommand {
     id: CommandId,
 }
 
-impl ReservedReminderCommand {
+impl ReservedJobCommand {
     pub const fn id(self) -> CommandId {
         self.id
     }

@@ -1,6 +1,6 @@
 use core::convert::Infallible;
 
-use bombay::prelude::App;
+use bombay::prelude::{App, StartupError};
 use mnesis::{AggregateState, DomainEvent, Events, Handle};
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +35,18 @@ impl Handle<Bump> for Counter {
     }
 }
 
+async fn without_store() -> Result<(), StartupError> {
+    let mut app = App::begin().open().await?;
+    let _counters = app.entity(Counter).await?;
+    Ok(())
+}
+
+async fn as_an_actor() -> Result<(), StartupError> {
+    let mut app = App::begin().open().await?;
+    let _counter = app.actor(Counter).await?;
+    Ok(())
+}
+
 fn main() {
-    let _without_store = App::new().actor(Counter);
+    drop((without_store, as_an_actor));
 }

@@ -1,0 +1,17 @@
+id: no-transmute
+language: Rust
+severity: error
+message: "`mem::transmute` is forbidden in Bombay production and test crates (canon.md §3)."
+note: |-
+  Source: canon.md §3 & Formal Verification Spec v1.5 L7.
+  Fix: Use safe value conversions, `bytemuck`, `zerocopy`, or safe atomic/arc-swap accessors (`load().is_some()`) instead of `std::mem::transmute` / `core::mem::transmute`.
+files:
+  - crates/**/*.rs
+  - examples/**/*.rs
+  - tests/**/*.rs
+rule:
+  any:
+    - kind: identifier
+      regex: '^transmute(_copy)?$'
+    - kind: scoped_identifier
+      regex: '::transmute(_copy)?$'

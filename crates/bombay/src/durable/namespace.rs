@@ -1,25 +1,18 @@
 //! Deployment namespace and stream-key partitioning for hosted Mnesis aggregates.
 
-use core::convert::Infallible;
-use core::marker::PhantomData;
-use core::str;
-
 use std::sync::Arc;
 
 use mnesis_store::{Store, StreamKey};
 
 use crate::entity::EntityId;
-use crate::ports::identity::{
-    ActorName, DeploymentId, IdentityNameError, PrincipalAid, ProtocolName, ScopedActorId, TenantId,
-};
+use crate::ports::identity::{DeploymentId, PrincipalAid, ProtocolName, TenantId};
 
-use super::DurabilityMode;
 use super::fault_escalation::{StoreFaultEscalation, StoreFaultMonitor};
-use super::migration::NoMigration;
-use super::outbox::{FAMILY_STREAM_PREFIX, OutboxStreamAddressing};
-use super::placement::PlacementScope;
 
 const NAMESPACED_STREAM_PREFIX: &[u8] = b"bombay/durable/stream/v1\0";
+const FAMILY_STREAM_PREFIX: &[u8] = b"bombay/durable/family/v1\0";
+/// Every key this crate frames itself starts with it.
+const RESERVED_KEY_PREFIX: &[u8] = b"bombay/durable/";
 
 /// Split one `len_be8 || component` frame off `cursor`.
 fn split_component(cursor: &[u8]) -> Option<(&[u8], &[u8])> {
@@ -130,109 +123,21 @@ impl Namespace {
         }
         (!cursor.is_empty()).then_some(cursor)
     }
-
-    /// Select the exact placement row for this family's entity.
-    ///
-    /// # Errors
-    /// Assigned IDs must be UTF-8 and fit the family's scoped actor name.
-    pub fn placement<Id: AsRef<[u8]>>(
-        &self,
-        id: &EntityId<Id>,
-    ) -> Result<PlacementScope, ScopeError> {
-        self.textual_placement(id)
-    }
-
-    pub(super) fn textual_placement<Id: AsRef<[u8]>, ProviderError>(
-        &self,
-        id: &EntityId<Id>,
-    ) -> Result<PlacementScope, ScopeError<ProviderError>> {
-        let id = str::from_utf8(id.get().as_ref()).map_err(ScopeError::Utf8)?;
-        let family = self.family.as_str();
-        let name = format!("{}:{family}:{id}", family.len());
-        let name = ActorName::try_from(name.into_boxed_str()).map_err(ScopeError::Actor)?;
-        Ok(PlacementScope {
-            deployment: self.deployment.clone(),
-            tenant: self.tenant.clone(),
-            actor: ScopedActorId {
-                controller: self.controller.clone(),
-                name,
-            },
-        })
-    }
-
-    pub(super) fn mapped<ProviderError>(
-        &self,
-        actor: ScopedActorId,
-    ) -> Result<PlacementScope, ScopeError<ProviderError>> {
-        if actor.controller != self.controller {
-            return Err(ScopeError::Controller {
-                expected: Box::new(self.controller.clone()),
-                observed: Box::new(actor.controller),
-            });
-        }
-        Ok(PlacementScope {
-            deployment: self.deployment.clone(),
-            tenant: self.tenant.clone(),
-            actor,
-        })
-    }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum ScopeError<ProviderError = Infallible> {
-    #[error("the canonical ID is not a textual placement name")]
-    Utf8(#[source] str::Utf8Error),
-    #[error("the selected placement actor name is invalid")]
-    Actor(IdentityNameError),
-    #[error("the store has no configured placement scope")]
-    Unscoped,
-    #[error("the owner has no placement mapping for this ID")]
-    Unmapped,
-    #[error("the mapped actor belongs to another controller")]
-    Controller {
-        expected: Box<PrincipalAid>,
-        observed: Box<PrincipalAid>,
-    },
-    #[error("the placement owner refused to resolve the ID")]
-    PlacementMap(#[source] ProviderError),
-}
-
-/// How a configured assigned family selects its native stream key.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AssignedKeys {
-    /// The store is shared and uses the namespace's framed keys.
-    Shared,
-    /// Canonical IDs are existing injective keys in this scope's storage.
-    Existing,
-}
-
-/// The writer authority and stable key format of an assigned store.
-pub(crate) struct Assigned<Authority> {
-    pub(super) authority: Authority,
-    pub(super) keys: AssignedKeys,
-}
-
-impl<Authority> Assigned<Authority> {
-    /// Select the authority owner and stable native key format for this store.
-    pub(crate) const fn new(authority: Authority, keys: AssignedKeys) -> Self {
-        Self { authority, keys }
-    }
 }
 
 /// One configured event store, shared by every aggregate hosted on it.
-pub(crate) struct FamilyPort<Backend, Codec, Authority, Mig = NoMigration> {
+pub(crate) struct FamilyPort<Backend, Codec> {
     pub(crate) store: Store<Backend>,
     pub(crate) codec: Arc<Codec>,
-    pub(crate) streams: Streams<Authority>,
+    pub(crate) streams: Streams,
     pub(crate) fault_monitor: Arc<StoreFaultMonitor>,
-    pub(crate) migration: PhantomData<fn() -> Mig>,
 }
 
-impl<Backend, Codec, Authority, Mig> FamilyPort<Backend, Codec, Authority, Mig> {
+impl<Backend, Codec> FamilyPort<Backend, Codec> {
     pub(crate) fn new(
         store: Store<Backend>,
         codec: Codec,
-        streams: Streams<Authority>,
+        streams: Streams,
         escalation: StoreFaultEscalation,
     ) -> Self {
         Self {
@@ -240,18 +145,14 @@ impl<Backend, Codec, Authority, Mig> FamilyPort<Backend, Codec, Authority, Mig> 
             codec: Arc::new(codec),
             streams,
             fault_monitor: Arc::new(StoreFaultMonitor::new(escalation)),
-            migration: PhantomData,
         }
     }
 }
 
 /// How a configured store selects each Entity's native stream key.
-pub(crate) enum Streams<Authority> {
+pub(crate) enum Streams {
     Dedicated,
-    Shared {
-        namespace: Namespace,
-        mode: DurabilityMode<Assigned<Authority>>,
-    },
+    Shared(Namespace),
 }
 
 /// How one hosted aggregate partitions keys inside its configured event store.
@@ -262,16 +163,50 @@ pub(crate) enum StreamScope {
     Namespaced(Namespace),
 }
 
-impl OutboxStreamAddressing {
+/// How a hosted aggregate maps its entity IDs onto native stream keys.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum StreamAddressing {
+    /// One aggregate on a dedicated store: the key is the entity ID.
+    Dedicated,
+    /// A named family on a dedicated store: the key frames the family before the ID.
+    DedicatedFamily(ProtocolName),
+    /// A shared store: the key is [`Namespace::stream`].
+    Namespaced(Namespace),
+}
+
+impl StreamAddressing {
+    /// The native stream key of the entity whose canonical ID is `entity_id`.
+    pub(crate) fn stream_key_for_entity_id(&self, entity_id: &[u8]) -> StreamKey {
+        match self {
+            Self::Dedicated => StreamKey::from_slice(entity_id),
+            Self::DedicatedFamily(family) => {
+                let family = family.as_str().as_bytes();
+                let mut key = FAMILY_STREAM_PREFIX.to_vec();
+                key.extend_from_slice(&(family.len() as u64).to_be_bytes());
+                key.extend_from_slice(family);
+                key.extend_from_slice(entity_id);
+                StreamKey::from_bytes(key)
+            }
+            Self::Namespaced(namespace) => namespace.stream_bytes(entity_id),
+        }
+    }
+
+    /// Whether `entity_id` would name a stream that another partition of the store frames.
+    ///
+    /// Only an unframed key can: every other one starts with its own prefix.
+    pub(crate) fn reserves(&self, entity_id: &[u8]) -> bool {
+        match self {
+            Self::Dedicated => entity_id.starts_with(RESERVED_KEY_PREFIX),
+            Self::DedicatedFamily(_) | Self::Namespaced(_) => false,
+        }
+    }
+
     /// The entity ID `stream` carries, or `None` when the stream belongs to
     /// another partition of the store.
     pub(crate) fn entity_id_of<'key>(&self, stream: &'key StreamKey) -> Option<&'key [u8]> {
         let bytes = stream.as_bytes();
         let entity_id = match self {
-            Self::Dedicated => (!bytes.starts_with(FAMILY_STREAM_PREFIX)
-                && !bytes.starts_with(NAMESPACED_STREAM_PREFIX))
-            .then_some(bytes),
-            Self::AssignedExisting { .. } => Some(bytes),
+            Self::Dedicated => (!bytes.starts_with(RESERVED_KEY_PREFIX)).then_some(bytes),
             Self::DedicatedFamily(family) => {
                 let (component, entity_id) =
                     split_component(bytes.strip_prefix(FAMILY_STREAM_PREFIX)?)?;

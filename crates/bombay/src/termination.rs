@@ -6,7 +6,7 @@ use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
 
 use crate::ActorExecutionOutcome;
-
+use crate::local::execution::{LocalRetirementRequest, OwnerCancellation};
 use crate::observe::Publisher;
 
 #[derive(Clone, Copy)]
@@ -60,81 +60,65 @@ impl<A: behavior::Address> TerminationPublication<A> {
         }
     }
 
-    pub(crate) fn publish<B, Residual, BehaviorError, Activation, Request>(
+    pub(crate) fn publish<B, Residual, BehaviorError, Activation>(
         mut self,
-        outcome: &ActorExecutionOutcome<B, Residual, BehaviorError, Activation, Request>,
+        outcome: &ActorExecutionOutcome<
+            B,
+            Residual,
+            BehaviorError,
+            Activation,
+            LocalRetirementRequest,
+        >,
     ) {
-        let termination = match outcome {
-            ActorExecutionOutcome::Completed {
-                completion: Completion::Stopped,
-                ..
-            } => Ok(Exit::Normal),
-            ActorExecutionOutcome::Completed {
-                completion: Completion::Exhausted,
-                ..
-            } => Ok(Exit::Collected),
-            ActorExecutionOutcome::Completed {
-                completion: Completion::RetirementRequested(_),
-                ..
-            } => {
-                unreachable!("the local receiver publishes its exact retirement request separately")
-            }
-            ActorExecutionOutcome::BehaviorFailed { .. } => Err(Crash::Failed),
-            ActorExecutionOutcome::InitializationPanicked { .. }
-            | ActorExecutionOutcome::TransitionPanicked { .. }
-            | ActorExecutionOutcome::HostExecutionPanicked { .. }
-            | ActorExecutionOutcome::ActivationPanicked { .. }
-            | ActorExecutionOutcome::RetirementPanicked { .. }
-            | ActorExecutionOutcome::Panicked => Err(Crash::Panicked),
-            ActorExecutionOutcome::ActivationFailed { .. }
-            | ActorExecutionOutcome::InterpreterContractFailed { .. }
-            | ActorExecutionOutcome::SettlementFailed { .. } => Err(Crash::EnvironmentFailed),
-            ActorExecutionOutcome::Cancelled => Err(Crash::Cancelled),
-        };
         let termination = match outcome {
             ActorExecutionOutcome::Completed {
                 completion: Completion::Stopped,
                 ..
             } => match self.selected_report.try_recv() {
                 Ok(selected) => selected,
-                Err(TryRecvError::Closed) => termination,
-                Err(TryRecvError::Empty) => {
-                    unreachable!("the interpreter retires before terminal publication")
-                }
+                Err(TryRecvError::Closed | TryRecvError::Empty) => Ok(Exit::Normal),
             },
             ActorExecutionOutcome::Completed {
-                completion: Completion::Exhausted | Completion::RetirementRequested(_),
+                completion: Completion::Exhausted,
                 ..
-            }
-            | ActorExecutionOutcome::BehaviorFailed { .. }
-            | ActorExecutionOutcome::InitializationPanicked { .. }
+            } => Ok(Exit::Collected),
+            ActorExecutionOutcome::Completed {
+                completion:
+                    Completion::RetirementRequested(LocalRetirementRequest::CapabilityFailed(_)),
+                ..
+            } => Err(Crash::CapabilityFailed),
+            ActorExecutionOutcome::BehaviorFailed { .. } => Err(Crash::Failed),
+            ActorExecutionOutcome::InitializationPanicked { .. }
             | ActorExecutionOutcome::TransitionPanicked { .. }
             | ActorExecutionOutcome::HostExecutionPanicked { .. }
             | ActorExecutionOutcome::ActivationPanicked { .. }
-            | ActorExecutionOutcome::RetirementPanicked { .. }
-            | ActorExecutionOutcome::ActivationFailed { .. }
+            | ActorExecutionOutcome::Panicked => Err(Crash::Panicked),
+            ActorExecutionOutcome::ActivationFailed { .. }
             | ActorExecutionOutcome::InterpreterContractFailed { .. }
-            | ActorExecutionOutcome::SettlementFailed { .. }
-            | ActorExecutionOutcome::Panicked
-            | ActorExecutionOutcome::Cancelled => termination,
+            | ActorExecutionOutcome::SettlementFailed { .. } => Err(Crash::EnvironmentFailed),
+            ActorExecutionOutcome::Completed {
+                completion:
+                    Completion::RetirementRequested(LocalRetirementRequest::OwnerCancellation(
+                        OwnerCancellation,
+                    )),
+                ..
+            }
+            | ActorExecutionOutcome::Cancelled => Err(Crash::Cancelled),
         };
         self.publisher.complete(termination);
-    }
-
-    pub(crate) fn publish_host_panic(self) {
-        self.publisher.complete(Err(Crash::Panicked));
-    }
-
-    pub(crate) fn publish_capability_failure(self) {
-        self.publisher.complete(Err(Crash::CapabilityFailed));
-    }
-
-    pub(crate) fn publish_owner_cancellation(self) {
-        self.publisher.complete(Err(Crash::Cancelled));
     }
 }
 
 pub(crate) type Termination<A> = Result<Exit<A>, behavior_actors::Crash>;
+
+/// Whether `termination` ended in an actor or supervisor failure rather than
+/// normal exit, collection, or owner cancellation.
+pub(crate) const fn termination_failed<A: behavior::Address>(termination: &Termination<A>) -> bool {
+    !matches!(
+        termination,
+        Ok(Exit::Normal | Exit::Collected) | Err(Crash::Cancelled)
+    )
+}
 
 /// Whether the actor and its owned subtree finished retiring.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -177,6 +161,7 @@ impl ActorFailureAssessment {
 pub struct ActorRetirementReport {
     retirement: RetirementAssessment,
     failures: ActorFailureAssessment,
+    unrecovered_failures: ActorFailureAssessment,
 }
 
 impl ActorRetirementReport {
@@ -192,6 +177,16 @@ impl ActorRetirementReport {
         self.failures
     }
 
+    /// Return descendant or disposal failures that were not recovered by an
+    /// established replacement child before retirement: child startup rejections
+    /// without a subsequent established replacement, failed children that were
+    /// stopped or retired without replacement, child-binding disposal panics,
+    /// notification publication failures, or unjoined task custody.
+    #[must_use]
+    pub const fn unrecovered_failures(&self) -> ActorFailureAssessment {
+        self.unrecovered_failures
+    }
+
     pub(crate) const fn new(
         retirement: RetirementAssessment,
         failures: ActorFailureAssessment,
@@ -199,6 +194,7 @@ impl ActorRetirementReport {
         Self {
             retirement,
             failures,
+            unrecovered_failures: ActorFailureAssessment::NoFailuresFound,
         }
     }
 
@@ -210,11 +206,29 @@ impl ActorRetirementReport {
             (RetirementAssessment::NotEstablished, _)
             | (_, RetirementAssessment::NotEstablished) => RetirementAssessment::NotEstablished,
         };
-        Self::new(retirement, self.failures.combine(later.failures))
+        Self {
+            retirement,
+            failures: self.failures.combine(later.failures),
+            unrecovered_failures: self
+                .unrecovered_failures
+                .combine(later.unrecovered_failures),
+        }
     }
 
     pub(crate) const fn with_failures(self, failures: ActorFailureAssessment) -> Self {
-        Self::new(self.retirement, self.failures.combine(failures))
+        Self {
+            retirement: self.retirement,
+            failures: self.failures.combine(failures),
+            unrecovered_failures: self.unrecovered_failures,
+        }
+    }
+
+    pub(crate) const fn with_unrecovered_failures(self, failures: ActorFailureAssessment) -> Self {
+        Self {
+            retirement: self.retirement,
+            failures: self.failures.combine(failures),
+            unrecovered_failures: self.unrecovered_failures.combine(failures),
+        }
     }
 }
 
@@ -225,7 +239,7 @@ mod tests {
     use crate::observe;
 
     fn published_termination(
-        outcome: &ActorExecutionOutcome<(), (), (), ()>,
+        outcome: &ActorExecutionOutcome<(), (), (), (), LocalRetirementRequest>,
     ) -> Termination<MailAddr> {
         let (publisher, observed) = observe::pair();
         let (report, selected) = oneshot::channel();
@@ -243,6 +257,7 @@ mod tests {
             behavior: (),
             residual: (),
             additional_failures: Vec::new(),
+            retirement_panics: Vec::new(),
             completion: Completion::Stopped,
         });
         assert_eq!(termination, Ok(Exit::LinkDied(MailAddr(19))));
@@ -250,6 +265,7 @@ mod tests {
             behavior: (),
             residual: (),
             additional_failures: Vec::new(),
+            retirement_panics: Vec::new(),
             completion: Completion::Exhausted,
         });
         assert_eq!(termination, Ok(Exit::Collected));
@@ -257,6 +273,7 @@ mod tests {
             behavior: (),
             residual: (),
             additional_failures: Vec::new(),
+            retirement_panics: Vec::new(),
             error: (),
         });
         assert_eq!(termination, Err(Crash::EnvironmentFailed));
@@ -274,7 +291,21 @@ mod tests {
             Ok(()) => {}
             Err(outcome) => panic!("retirement must own the report receiver: {outcome:?}"),
         }
-        TerminationPublication::new(publisher, selected).publish_owner_cancellation();
+        TerminationPublication::new(publisher, selected).publish(&ActorExecutionOutcome::<
+            (),
+            (),
+            (),
+            (),
+            LocalRetirementRequest,
+        >::Completed {
+            behavior: (),
+            residual: (),
+            additional_failures: Vec::new(),
+            retirement_panics: Vec::new(),
+            completion: Completion::RetirementRequested(LocalRetirementRequest::OwnerCancellation(
+                OwnerCancellation,
+            )),
+        });
         let termination = observed.wait();
         assert_eq!(termination, Err(Crash::Cancelled));
     }
@@ -294,14 +325,29 @@ mod tests {
             (),
             (),
             (),
+            LocalRetirementRequest,
         >::Completed {
             behavior: (),
             residual: (),
             additional_failures: Vec::new(),
+            retirement_panics: Vec::new(),
             completion: Completion::Stopped,
         });
 
         let termination = observed.wait();
         assert_eq!(termination, selected_termination);
+    }
+
+    #[test]
+    fn ended_children_termination_failed_classifies_orderly_and_faulted_exits() {
+        assert!(!super::termination_failed::<MailAddr>(&Ok(Exit::Normal)));
+        assert!(!super::termination_failed::<MailAddr>(&Ok(Exit::Collected)));
+        assert!(!super::termination_failed::<MailAddr>(&Err(
+            Crash::Cancelled
+        )));
+        assert!(super::termination_failed::<MailAddr>(&Ok(Exit::LinkDied(
+            MailAddr(7)
+        ))));
+        assert!(super::termination_failed::<MailAddr>(&Err(Crash::Panicked)));
     }
 }

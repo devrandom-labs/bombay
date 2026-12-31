@@ -286,7 +286,7 @@ where
             if tasks.len() >= self.mailbox_capacity.get() {
                 *received = input
                     .take()
-                    .map(|item| ItemSettlement::Rejected { item, reason: () });
+                    .map(|item| self.keep_refused(ItemSettlement::Rejected { item, reason: () }));
                 return;
             }
             // Keep the request in the outer loan if provider preparation unwinds.
@@ -346,7 +346,7 @@ where
                 .expect("live activation tasks remain installed");
             let settlement =
                 port.interpret_command(command, &self.control, tasks, self.mailbox_capacity);
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -396,7 +396,7 @@ where
                 .expect("live activation tasks remain installed");
             let settlement =
                 port.interpret_command(command, &self.control, tasks, self.mailbox_capacity);
-            *received = Some(settlement);
+            *received = Some(self.keep_refused(settlement));
         }
     }
 }
@@ -414,7 +414,7 @@ pub(crate) struct CustodyTask<R> {
 }
 
 impl<R> CustodyTask<R> {
-    #[cfg(feature = "durable")]
+    #[cfg(any(feature = "durable", feature = "remote"))]
     pub(crate) const fn new(runnable: R) -> Self {
         Self {
             runnable: Some(runnable),
@@ -498,8 +498,7 @@ mod tests {
         Actions, Behavior, BehaviorActed, EstablishedDelivery, EstablishedRecipient,
         Interpretation, ItemSettlement, MessageProtocol, Never, SettledItem, Step,
     };
-    use bombay_engine::{ActiveEnvironment, Environment};
-    use communication::Config;
+    use bombay_engine::{Activated, ActiveEnvironment, Environment, RetirementLoans};
     use core::future::Future;
     use core::ops::ControlFlow;
     use core::pin::pin;
@@ -595,7 +594,7 @@ mod tests {
         let environment = LocalEnvironment::<Document, _, StandardIngress>::prepare(
             address,
             space,
-            Config::new(mailbox_capacity.get()),
+            mailbox_capacity.config(),
             termination,
             cancellation,
             move |control, timers, observations| {
@@ -702,7 +701,11 @@ mod tests {
         <_ as Environment<Document>>::activate(&mut environment, &mut actions, &mut received).await;
         assert!(environment.is_none());
         assert!(actions.is_none());
-        let Some(Ok((mut active, Interpretation::Complete(initialization)))) = received else {
+        let Some(Ok(Activated {
+            mut active,
+            interpretation: Interpretation::Complete(initialization),
+        })) = received
+        else {
             panic!("the recreated operation completes the same accepted initialization after ACK");
         };
         assert!(matches!(
@@ -758,16 +761,16 @@ mod tests {
         let mut ingress = None;
         let mut settlements = Some(vec![initialization]);
         let mut retired = None;
-        <_ as ActiveEnvironment<Document>>::retire(
-            &mut active,
-            &mut actions,
-            &mut interpretation,
-            &mut source,
-            &mut source_index,
-            &mut ingress,
-            &mut settlements,
-            &mut retired,
-        )
+        <_ as ActiveEnvironment<Document>>::retire(RetirementLoans {
+            environment: &mut active,
+            actions: &mut actions,
+            interpretation: &mut interpretation,
+            source: &mut source,
+            source_index: &mut source_index,
+            ingress: &mut ingress,
+            settlements: &mut settlements,
+            received: &mut retired,
+        })
         .await;
         assert!(active.is_none());
         assert!(actions.is_none());
@@ -811,7 +814,8 @@ mod tests {
         assert!(source_index.is_none());
         assert!(acquired_ingress.is_none());
         assert_eq!(ingress.control.len(), 0);
-        assert_eq!(ingress.user.len(), 0);
+        assert_eq!(ingress.high.len(), 0);
+        assert_eq!(ingress.normal.len(), 0);
         assert!(activation_tasks.is_empty());
         assert_eq!(operation_failures, ActorFailureAssessment::NoFailuresFound);
         assert_eq!(

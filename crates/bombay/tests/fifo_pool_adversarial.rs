@@ -8,8 +8,9 @@ use behavior_actors::pool::queue::{
     FifoOutcome, FifoPool, QueuedReturnReason,
 };
 use behavior_actors::pool::{
-    Assignment, BacklogCapacity, Completion, Interruption, JobId, PoolFailureReaction,
-    PoolRecovery, RecoveryPolicy, SubmissionId, pool_worker,
+    Admission, Assignment, BacklogCapacity, Completion, FailOnInterruption, JobId,
+    PoolFailureReaction, PoolRecovery, RecoveryPolicy, RetryOnInterruption, SubmissionId,
+    pool_worker,
 };
 use behavior_actors::worker::{
     ImmediateStartup, OrderedRoles, RestartLimit, RestartRelease, StartupLimit, StartupPlan,
@@ -33,6 +34,7 @@ use core::time::Duration;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 use tokio::sync::{mpsc, oneshot};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -283,6 +285,7 @@ async fn submit_accepted(
                 SubmissionId::new(id),
                 TaggedJob { label, value },
                 customer.recipient(),
+                Admission::at(Instant::now()),
             ),
         )
         .await
@@ -322,7 +325,12 @@ async fn expect_rejected(
     customer
         .send(
             pool,
-            FifoCommand::submit(SubmissionId::new(id), payload.clone(), customer.recipient()),
+            FifoCommand::submit(
+                SubmissionId::new(id),
+                payload.clone(),
+                customer.recipient(),
+                Admission::at(Instant::now()),
+            ),
         )
         .await
         .expect("submit rejected job to FIFO pool");
@@ -393,7 +401,8 @@ async fn fifo_pool_assigns_fifo_and_completes_out_of_order_across_workers() {
             startup: StartupLimit::new(1).expect("serial startup preserves Primary then Secondary"),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(4),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -401,7 +410,8 @@ async fn fifo_pool_assigns_fifo_and_completes_out_of_order_across_workers() {
     .build()
     .unwrap_or_else(|_| panic!("two-worker FIFO pool builds cleanly"));
 
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let root = app
         .launch(pool.with_interpreter(move || sender.clone()))
         .await
@@ -493,6 +503,7 @@ fn build_draining_gate_pool<Diagnostics>(
     TaggedJob,
     u16,
     ExactReplies,
+    FailOnInterruption,
 > {
     let worker_admitted = Arc::clone(admitted);
     let source_admitted = Arc::clone(admitted);
@@ -523,7 +534,8 @@ fn build_draining_gate_pool<Diagnostics>(
                 },
             ),
             backlog: BacklogCapacity::new(backlog),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics,
         },
@@ -557,7 +569,8 @@ async fn mint_foreign_job_id(
             startup: StartupLimit::new(1).expect("one activation"),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(1),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -599,7 +612,8 @@ async fn fifo_pool_queued_cancellation_releases_backlog_and_reports_exact_verdic
         DiagnosticDisposition::terminate(),
     );
 
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let root = app
         .launch(pool.with_interpreter(move || sender.clone()))
         .await
@@ -740,10 +754,12 @@ async fn assert_cancel_during_shutdown(
         .send(pool_recipient, FifoCommand::shutdown())
         .await
         .expect("shutdown pool");
-    let (shutdown_job, _, shutdown_reason) = next_outcome(customer)
-        .await
-        .into_returned_assigned()
-        .unwrap_or_else(|_| panic!("job 5 returned assigned on shutdown"));
+    let failed = next_outcome(customer).await;
+    assert_eq!(failed.role(), Some(&PoolRole::Primary));
+    assert_eq!(failed.payload(), None);
+    let (shutdown_job, shutdown_reason) = failed
+        .into_assigned_failed()
+        .unwrap_or_else(|_| panic!("job 5 fails in its worker's hands on shutdown"));
     assert_eq!(shutdown_job, job5);
     assert_eq!(shutdown_reason, AssignedReturnReason::PoolShutdown);
     let shutting_down_reply =
@@ -774,6 +790,7 @@ type ReplacementPool = FifoPool<
     TaggedJob,
     u16,
     ExactReplies,
+    FailOnInterruption,
 >;
 
 fn build_replacement_pool(
@@ -823,7 +840,8 @@ fn build_replacement_pool(
                 },
             ),
             backlog: BacklogCapacity::new(4),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -850,7 +868,8 @@ async fn fifo_pool_idle_worker_death_before_admission_routes_to_replacement_work
         activation_tx,
     );
 
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let root = app
         .launch(pool.with_interpreter(move || sender.clone()))
         .await
@@ -920,7 +939,8 @@ async fn fifo_pool_worker_death_after_admission_returns_outcome_unknown_without_
         activation_tx,
     );
 
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let root = app
         .launch(pool.with_interpreter(move || sender.clone()))
         .await
@@ -941,19 +961,13 @@ async fn fifo_pool_worker_death_after_admission_returns_outcome_unknown_without_
         .complete(WorkerVerdict::StopWithoutCompleting)
         .unwrap_or_else(|_| panic!("stop admitted worker without completion"));
 
-    let returned = next_outcome(&mut customer).await;
-    assert_eq!(returned.role(), Some(&PoolRole::Primary));
-    let (returned_job, returned_payload, reason) = returned
-        .into_returned_assigned()
-        .unwrap_or_else(|_| panic!("admitted interruption returns ReturnedAssigned"));
-    assert_eq!(returned_job, job1);
-    assert_eq!(
-        returned_payload,
-        TaggedJob {
-            label: "admitted-stop",
-            value: 66,
-        }
-    );
+    let failed = next_outcome(&mut customer).await;
+    assert_eq!(failed.role(), Some(&PoolRole::Primary));
+    assert_eq!(failed.payload(), None);
+    let (failed_job, reason) = failed
+        .into_assigned_failed()
+        .unwrap_or_else(|_| panic!("admitted interruption reports AssignedFailed"));
+    assert_eq!(failed_job, job1);
     assert_eq!(reason, AssignedReturnReason::WorkerStopped);
 
     // Wait for replacement worker gen 2 and submit follow-up job; verifying the first ticket gen 2
@@ -969,7 +983,7 @@ async fn fifo_pool_worker_death_after_admission_returns_outcome_unknown_without_
             label: "follow-up",
             value: 77,
         },
-        "Interruption::Fail must not replay job 1 ahead of follow-up work"
+        "FailOnInterruption must not replay job 1 ahead of follow-up work"
     );
     ticket2
         .complete(WorkerVerdict::Complete(77))
@@ -1052,6 +1066,7 @@ type StalePool = FifoPool<
     u8,
     u16,
     ExactReplies,
+    RetryOnInterruption,
 >;
 
 fn build_stale_fence_pool(
@@ -1085,7 +1100,8 @@ fn build_stale_fence_pool(
                 },
             ),
             backlog: BacklogCapacity::new(4),
-            interruption: Interruption::Retry,
+            dwell: None,
+            interruption: RetryOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::deliver_to(diagnostics),
         },
@@ -1098,7 +1114,8 @@ fn build_stale_fence_pool(
 async fn fifo_pool_fences_stale_worker_generation_completion_to_diagnostics() {
     let stashed = Arc::new(Mutex::new(None));
 
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let mut diagnostics = app
         .external::<StaleDiagnostics>()
         .expect("diagnostics mailbox established");
@@ -1114,7 +1131,12 @@ async fn fifo_pool_fences_stale_worker_generation_completion_to_diagnostics() {
     customer
         .send(
             &pool_recipient,
-            FifoCommand::submit(SubmissionId::new(1), 77_u8, customer.recipient()),
+            FifoCommand::submit(
+                SubmissionId::new(1),
+                77_u8,
+                customer.recipient(),
+                Admission::at(Instant::now()),
+            ),
         )
         .await
         .expect("submit job");
@@ -1181,7 +1203,7 @@ type HoldDiagnostic = FifoDiagnostic<
 type HoldDiagnostics = MessageProtocol<MailAddr, HoldDiagnostic>;
 
 #[tokio::test]
-async fn fifo_pool_shutdown_returns_queued_and_inflight_jobs_and_rejects_new_submissions() {
+async fn fifo_pool_shutdown_returns_queued_and_fails_inflight_jobs_and_rejects_new_submissions() {
     let CapabilityHost {
         sender,
         mut requests,
@@ -1192,7 +1214,8 @@ async fn fifo_pool_shutdown_returns_queued_and_inflight_jobs_and_rejects_new_sub
     let (prep_release_tx, prep_release_rx) = oneshot::channel();
     let admitted = Arc::new(AtomicUsize::new(0));
 
-    let mut app = App::new().start().await.expect("application starts");
+    let app = App::begin().open().await.expect("application starts");
+    let mut app = app.ready().await.expect("application starts");
     let diagnostics = app
         .external::<HoldDiagnostics>()
         .expect("diagnostics mailbox established");
@@ -1240,19 +1263,12 @@ async fn fifo_pool_shutdown_returns_queued_and_inflight_jobs_and_rejects_new_sub
 
     let assigned_outcome = next_outcome(&mut customer).await;
     assert_eq!(assigned_outcome.role(), Some(&PoolRole::Primary));
-    let (returned_assigned_job, returned_assigned_payload, returned_assigned_reason) =
-        assigned_outcome
-            .into_returned_assigned()
-            .unwrap_or_else(|_| panic!("in-flight job returned on shutdown"));
-    assert_eq!(returned_assigned_job, inflight_job);
-    assert_eq!(
-        returned_assigned_payload,
-        TaggedJob {
-            label: "inflight-one",
-            value: 11,
-        }
-    );
-    assert_eq!(returned_assigned_reason, AssignedReturnReason::PoolShutdown);
+    assert_eq!(assigned_outcome.payload(), None);
+    let (failed_job, failed_reason) = assigned_outcome
+        .into_assigned_failed()
+        .unwrap_or_else(|_| panic!("in-flight job fails on shutdown"));
+    assert_eq!(failed_job, inflight_job);
+    assert_eq!(failed_reason, AssignedReturnReason::PoolShutdown);
 
     // Submitting a new job while draining must reject immediately with ShuttingDown.
     expect_rejected(

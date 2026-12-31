@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use behavior::{
     ActionItem, ActionItemResult, Actions, ActiveTurn, Behavior, BehaviorActed, BehaviorBase,
     ComposedEvent, EventIngress, Inside, InterpretItem, InterpreterRequests, ItemSettlement,
-    MessageProtocol, Never, NoBirths, Own, OwnedItem, Protocol, SendLayer, SettledItem,
-    SourceAction, SourceActions, User, UserEvent,
+    MessageProtocol, Never, NoBirthProtocols, NoBirths, Own, OwnedItem, Protocol, SendLayer,
+    SettledItem, SourceAction, SourceActions, User, UserEvent,
 };
 use behavior_actors::StopOnShutdown;
 use bombay_engine::ActionsOf;
@@ -24,7 +24,7 @@ use crate::address::MailAddr;
 use crate::capabilities::ApplicationCapabilities;
 use crate::local::reply::{Reply, ReplyToCaller};
 
-use super::bombay::{HostIdentity, HydrationHost, Scans};
+use super::bombay::{HydrationHost, Scans};
 use super::{ActivationId, EntityDefinition, EntityId, FenceFailure, HydrationTiming};
 #[cfg(all(test, not(bombay_layer_check)))]
 use crate::ActorRetirementReport;
@@ -52,7 +52,14 @@ pub(crate) trait DurablePort: sealed::Sealed + Send + Sync + 'static {
 
 /// Why an ordered processing barrier has not settled every admitted turn yet (`FAIL-07`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BarrierPending {
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the ordered processing barrier has no production caller since planned migration left (#1070); the entity whitebox suites settle residents through it"
+    )
+)]
+pub(crate) enum BarrierPending {
     /// An activation is in flight; retry once it settles.
     Activating,
     /// The family is shutting down and owns every remaining incarnation. It can no longer
@@ -409,6 +416,7 @@ impl<Port: DurablePort> OwnedItem for DurableEffect<Port> {
 
 impl<Port: DurablePort> SourceAction for DurableEffect<Port> {
     type Source = DurableSource;
+    type LogicalProtocols = NoBirthProtocols;
 }
 
 enum Submission<Outcome> {
@@ -422,16 +430,16 @@ enum Submission<Outcome> {
 pub(crate) struct Progress<Outcome> {
     submission: Submission<Outcome>,
     pub(crate) scans: Scans,
-    host: Option<Arc<HostIdentity>>,
 }
 
 impl<Outcome> Progress<Outcome> {
-    pub(crate) fn host(&self) -> Option<&HostIdentity> {
-        self.host.as_deref()
-    }
-
     pub(crate) fn submitted(&mut self) {
         self.submission = Submission::Submitted;
+    }
+
+    /// The store proved that it did not apply what was submitted.
+    pub(crate) fn not_applied(&mut self) {
+        self.submission = Submission::Unsubmitted;
     }
 
     pub(crate) fn settle(&mut self, outcome: Outcome) {
@@ -452,17 +460,17 @@ impl<Outcome> Progress<Outcome> {
 struct Completion<Port: DurablePort> {
     progress: Progress<Port::Outcome>,
     reply: Option<Reply<ReplyOf<Port>>>,
+    drop_cause: Option<InterruptedBy>,
 }
 
 impl<Port: DurablePort> Completion<Port> {
-    fn finish(&mut self, update: SessionUpdate<Port::Session>) -> SessionUpdate<Port::Session> {
-        let update = if matches!(self.progress.submission, Submission::Settled(_)) {
+    fn prepare(&mut self, update: SessionUpdate<Port::Session>) -> SessionUpdate<Port::Session> {
+        self.drop_cause = Some(InterruptedBy::ReturnedWithoutOutcome);
+        if matches!(self.progress.submission, Submission::Settled(_)) {
             update
         } else {
             SessionUpdate::Drain
-        };
-        self.publish(InterruptedBy::ReturnedWithoutOutcome);
-        update
+        }
     }
 
     fn publish(&mut self, cause: InterruptedBy) {
@@ -474,7 +482,8 @@ impl<Port: DurablePort> Completion<Port> {
 
 impl<Port: DurablePort> Drop for Completion<Port> {
     fn drop(&mut self) {
-        self.publish(InterruptedBy::TaskLost);
+        let cause = self.drop_cause.take().unwrap_or(InterruptedBy::TaskLost);
+        self.publish(cause);
     }
 }
 
@@ -492,12 +501,22 @@ struct Admission {
     _released: oneshot::Sender<()>,
 }
 
+struct MarkEpilogueOnDrop(Arc<crate::local::ingress::ResidentActivity>);
+
+impl Drop for MarkEpilogueOnDrop {
+    fn drop(&mut self) {
+        self.0.mark_turn_epilogue();
+    }
+}
+
 struct DurableJob<Port: DurablePort> {
+    // Field drop order ensures unwind or cancellation releases `in_flight` and
+    // marks turn epilogue before `completion` publishes to the caller, and
+    // disposes any orphan session before `_admission` releases.
+    in_flight: Option<crate::local::ingress::InFlightWorkGuard>,
+    _epilogue_on_drop: MarkEpilogueOnDrop,
     completion: Completion<Port>,
     handoff: Handoff<Returned<Port::Session>>,
-    _in_flight: crate::local::ingress::InFlightWorkGuard,
-    // Field order keeps publication and orphan disposal ahead of release,
-    // including when the detached task unwinds or is itself dropped.
     _admission: Admission,
 }
 
@@ -548,19 +567,21 @@ where
                 progress: Progress {
                     submission: Submission::Unsubmitted,
                     scans: work.scans.clone(),
-                    host: work.identity.clone(),
                 },
                 reply: Some(reply),
+                drop_cause: None,
             };
             let (returned, waiting) = oneshot::channel();
             let (claimed, claiming) = oneshot::channel();
             let (released, releasing) = oneshot::channel();
             let handoff = Arc::new(Mutex::new(None));
             let in_flight = work.begin_in_flight_work();
+            let epilogue_activity = work.activity_clone();
             let mut job = DurableJob {
+                in_flight: Some(in_flight),
+                _epilogue_on_drop: MarkEpilogueOnDrop(Arc::clone(&epilogue_activity)),
                 completion,
                 handoff: Handoff(Arc::clone(&handoff)),
-                _in_flight: in_flight,
                 _admission: Admission {
                     _permit: permit,
                     _released: released,
@@ -575,16 +596,22 @@ where
                 .await;
                 match result {
                     Ok(update) => {
-                        let update = job.completion.finish(update);
+                        let update = job.completion.prepare(update);
                         *job.handoff.0.lock().unwrap_or_else(PoisonError::into_inner) =
                             Some(Returned { activation, update });
+                        drop(job.in_flight.take());
+                        epilogue_activity.mark_turn_epilogue();
                         if returned.send(()).is_ok() {
                             let _claimed = claiming.await;
                         }
+                        job.completion
+                            .publish(InterruptedBy::ReturnedWithoutOutcome);
                         drop(job);
                     }
                     Err(payload) => {
                         let cause = Arc::new(DurablePanic(Mutex::new(payload)));
+                        drop(job.in_flight.take());
+                        epilogue_activity.mark_turn_epilogue();
                         job.completion
                             .publish(InterruptedBy::Panic(Arc::clone(&cause)));
                         resume_unwind(Box::new(cause));
@@ -604,7 +631,7 @@ where
                     });
                     if returned.activation == activation {
                         if matches!(returned.update, SessionUpdate::Drain) {
-                            work.drain();
+                            work.drain().await;
                         }
                         *received = Some(ItemSettlement::Accepted(returned));
                     }

@@ -1,6 +1,6 @@
 //! Integration and defect-inversion suite for Wave 1C:
 //! - `B5`: `StoreFaultEscalation::FailClosedShutdown` (and defect inversion on domain rejections & conflicts)
-//! - `B8`: Supervised event-driven `MnesisOutbox` and `MnesisReminders` drivers (`WakeSource` + `TimerQueue`)
+//! - `B8`: Supervised event-driven job queue (`WakeSource` intake, due timers, resume on reopen)
 //! - `B14`: Declarative `.snapshot_every(NonZeroU64)` (0-event cold rehydration after 1,000 events)
 //!   and `.idle_passivate_after(Duration)` (with active-traffic defect inversion).
 //! - `B19`: `ReadOnlyEntities`, cold `version()` without replay and atomic `read()`.
@@ -9,11 +9,14 @@
 mod application_support;
 #[cfg(feature = "remote")]
 mod network_support;
+#[macro_use]
+#[path = "durable_whitebox/delegated_backend.rs"]
+mod delegated_backend;
 
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::time::Duration;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use application_support::within;
@@ -21,25 +24,18 @@ use bombay::durable::{
     AuthorityError, Decision, Entities, EntityError, Hosted, Resolution, StoreConfig,
     StoreFaultEscalation,
 };
-use bombay::entity::EntityCapacity;
-use bombay::ports::outbox::{
-    ExternalEffectContract, OutboxDispatch, OutboxDraft, OutboxTransportPort, OwnedOutboxRoute,
-    PublicationConfirmation, PublicationOutcome,
-};
-use bombay::ports::reminder::{
-    PersistentTimestamp, ReminderDeliveryOutcome, ReminderDeliveryPort, ReminderDispatch,
-    ReminderDraft, ReminderSchedule,
-};
+use bombay::entity::{EntityCapacity, ResidentRetention};
 use bombay::prelude::*;
 use bombay_durable_drivers::fjall::FjallStore;
 use bombay_durable_drivers::memory::{
     InMemoryAllPos, InMemorySnapshotStore, InMemoryStore, InMemoryStoreError,
 };
 use bombay_durable_drivers::tempdir;
+use delegated_backend::OverMemory;
 use mnesis::{AggregateState, DomainEvent, ErrorId, Events, Handle, Version};
 use mnesis_store::inbox::{
     AuthorityChange, CommandCommit, CommandInbox, CommandKey, CommandLookup, CommandWrite,
-    GuardedCommit, GuardedWrite, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
+    GuardedCommit, GuardedWrite, InboxError, PolicyChange, PolicyInbox, PolicyRead, PolicyRevision,
     PolicyValue,
 };
 use mnesis_store::{AppendError, PendingBatch, RawEventStore, Store, StreamKey};
@@ -54,6 +50,17 @@ use tokio::sync::{Barrier, Notify, RwLock};
 enum CounterEvent {
     Added(u64),
     ReminderFired(String),
+    /// The counter grew, and `payload` is to be published once.
+    PublicationAsked {
+        delta: u64,
+        payload: String,
+    },
+    /// The counter grew, and is to be reminded of `tag` at `due_ms`.
+    ReminderSet {
+        delta: u64,
+        tag: String,
+        due_ms: u64,
+    },
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -72,7 +79,9 @@ impl AggregateState for CounterState {
 
     fn apply(mut self, event: &CounterEvent) -> Self {
         match event {
-            CounterEvent::Added(delta) => {
+            CounterEvent::Added(delta)
+            | CounterEvent::PublicationAsked { delta, .. }
+            | CounterEvent::ReminderSet { delta, .. } => {
                 self.total = self.total.saturating_add(*delta);
                 self.events_applied = self.events_applied.saturating_add(1);
             }
@@ -94,6 +103,15 @@ struct DurableCounter;
 
 struct Add(u64);
 struct FireReminder(String);
+struct AddAndPublish {
+    delta: u64,
+    payload: &'static str,
+}
+struct AddAndRemind {
+    delta: u64,
+    tag: &'static str,
+    due: PersistentTimestamp,
+}
 
 impl Handle<Add> for DurableCounter {
     fn handle(
@@ -113,6 +131,31 @@ impl Handle<FireReminder> for DurableCounter {
         FireReminder(tag): FireReminder,
     ) -> Result<Option<Events<CounterEvent>>, InvalidIncrement> {
         Ok(Some(Events::new(CounterEvent::ReminderFired(tag))))
+    }
+}
+
+impl Handle<AddAndPublish> for DurableCounter {
+    fn handle(
+        _: &CounterState,
+        AddAndPublish { delta, payload }: AddAndPublish,
+    ) -> Result<Option<Events<CounterEvent>>, InvalidIncrement> {
+        Ok(Some(Events::new(CounterEvent::PublicationAsked {
+            delta,
+            payload: payload.to_owned(),
+        })))
+    }
+}
+
+impl Handle<AddAndRemind> for DurableCounter {
+    fn handle(
+        _: &CounterState,
+        AddAndRemind { delta, tag, due }: AddAndRemind,
+    ) -> Result<Option<Events<CounterEvent>>, InvalidIncrement> {
+        Ok(Some(Events::new(CounterEvent::ReminderSet {
+            delta,
+            tag: tag.to_owned(),
+            due_ms: due.unix_millis(),
+        })))
     }
 }
 
@@ -172,6 +215,14 @@ impl InstrumentedStore {
     }
 }
 
+impl OverMemory for InstrumentedStore {
+    fn memory(&self) -> &InMemoryStore {
+        self.inner.raw()
+    }
+}
+
+delegate_durable_backend!(InstrumentedStore);
+
 impl RawEventStore for InstrumentedStore {
     type Error = InMemoryStoreError;
     type Stream = <InMemoryStore as RawEventStore>::Stream;
@@ -211,7 +262,7 @@ impl CommandInbox for InstrumentedStore {
         &self,
         stream: &StreamKey,
         expected: Option<NonZeroU64>,
-    ) -> Result<AuthorityChange, InMemoryStoreError> {
+    ) -> Result<AuthorityChange, InboxError<InMemoryStoreError>> {
         self.inner.raw().transfer_authority(stream, expected).await
     }
 
@@ -219,7 +270,7 @@ impl CommandInbox for InstrumentedStore {
         &self,
         stream: &StreamKey,
         key: CommandKey,
-    ) -> Result<CommandLookup<InMemoryAllPos>, InMemoryStoreError> {
+    ) -> Result<CommandLookup<InMemoryAllPos>, InboxError<InMemoryStoreError>> {
         self.inner.raw().lookup_command(stream, key).await
     }
 
@@ -237,7 +288,7 @@ impl PolicyInbox for InstrumentedStore {
         &self,
         stream: &StreamKey,
         key: Option<CommandKey>,
-    ) -> Result<PolicyRead<InMemoryAllPos>, InMemoryStoreError> {
+    ) -> Result<PolicyRead<InMemoryAllPos>, InboxError<InMemoryStoreError>> {
         self.inner.raw().read_policy(stream, key).await
     }
 
@@ -246,7 +297,7 @@ impl PolicyInbox for InstrumentedStore {
         stream: &StreamKey,
         expected: Option<PolicyRevision>,
         value: PolicyValue,
-    ) -> Result<PolicyChange, InMemoryStoreError> {
+    ) -> Result<PolicyChange, InboxError<InMemoryStoreError>> {
         self.inner
             .raw()
             .compare_policy(stream, expected, value)
@@ -295,12 +346,16 @@ async fn b5_fail_closed_store_fault_escalates_while_rejection_and_conflict_do_no
     let config =
         StoreConfig::new(store.clone()).fault_escalation(StoreFaultEscalation::FailClosedShutdown);
 
-    let app = within(App::new().store(config).actor(DurableCounter).start())
+    let mut app = within(App::begin().store(config).open())
         .await
         .expect("app starts");
+    let durable_counters = within(app.entity(DurableCounter))
+        .await
+        .expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
 
-    let alpha = app.entity::<DurableCounter, _>("alpha");
-    let beta = app.entity::<DurableCounter, _>("beta");
+    let alpha = durable_counters.get("alpha");
+    let beta = durable_counters.get("beta");
 
     assert_eq!(
         within(alpha.handle(Add(10))).await.expect("initial add"),
@@ -393,26 +448,31 @@ async fn b5_fail_closed_store_fault_escalates_while_rejection_and_conflict_do_no
 // =============================================================================
 
 #[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "keep the complete test scenario and its assertions together"
+)]
 async fn b14_snapshot_every_rehydrates_1000_events_with_zero_replays_and_fjall_persistence() {
     // Part A: Instrumented store proving exact 0 `read_stream` calls when snapshot == head (1,000 events).
     let (instrumented, read_calls, last_from) = InstrumentedStore::new();
     let store = Store::new(instrumented);
     let snap_store = InMemorySnapshotStore::<CounterState, Version>::new();
 
-    let app = within(
-        App::new()
-            .store(store)
-            .actor(
-                DurableCounter
-                    .hosting()
-                    .snapshot_every_with(NonZeroU64::new(100).expect("cadence"), snap_store),
-            )
-            .start(),
+    let mut app = within(App::begin().store(store).open())
+        .await
+        .expect("app starts");
+    let durable_counters = within(
+        app.entity(
+            DurableCounter
+                .hosting()
+                .snapshot_every_with(NonZeroU64::new(100).expect("cadence"), snap_store),
+        ),
     )
     .await
     .expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
 
-    let entity = app.entity::<DurableCounter, _>("thousand");
+    let entity = durable_counters.get("thousand");
     for _ in 0..1_000 {
         let _decision = within(entity.handle(Add(1))).await.expect("add 1");
     }
@@ -458,19 +518,20 @@ async fn b14_snapshot_every_rehydrates_1000_events_with_zero_replays_and_fjall_p
     let dir = tempdir().expect("tempdir");
     {
         let fjall = FjallStore::builder(dir.path()).open().expect("open fjall");
-        let app = within(
-            App::new()
-                .store(fjall)
-                .actor(
-                    DurableCounter
-                        .hosting()
-                        .snapshot_every(NonZeroU64::new(100).expect("100")),
-                )
-                .start(),
+        let mut app = within(App::begin().store(fjall).open())
+            .await
+            .expect("fjall app starts");
+        let fjall_counters = within(
+            app.entity(
+                DurableCounter
+                    .hosting()
+                    .snapshot_every(NonZeroU64::new(100).expect("100")),
+            ),
         )
         .await
         .expect("fjall app starts");
-        let counter = app.entity::<DurableCounter, _>("fjall-counter");
+        let app = within(app.ready()).await.expect("fjall app starts");
+        let counter = fjall_counters.get("fjall-counter");
         for _ in 0..200 {
             let _ = within(counter.handle(Add(3))).await.expect("fjall add");
         }
@@ -480,19 +541,22 @@ async fn b14_snapshot_every_rehydrates_1000_events_with_zero_replays_and_fjall_p
         let fjall_reopened = FjallStore::builder(dir.path())
             .open()
             .expect("reopen fjall");
-        let app = within(
-            App::new()
-                .store(fjall_reopened)
-                .actor(
-                    DurableCounter
-                        .hosting()
-                        .snapshot_every(NonZeroU64::new(100).expect("100")),
-                )
-                .start(),
+        let mut app = within(App::begin().store(fjall_reopened).open())
+            .await
+            .expect("reopened fjall app starts");
+        let fjall_counters = within(
+            app.entity(
+                DurableCounter
+                    .hosting()
+                    .snapshot_every(NonZeroU64::new(100).expect("100")),
+            ),
         )
         .await
         .expect("reopened fjall app starts");
-        let counter = app.entity::<DurableCounter, _>("fjall-counter");
+        let app = within(app.ready())
+            .await
+            .expect("reopened fjall app starts");
+        let counter = fjall_counters.get("fjall-counter");
         let state = within(counter.state())
             .await
             .expect("rehydrated fjall state");
@@ -511,24 +575,26 @@ async fn b14_idle_passivate_after_evicts_dormant_entity_and_skips_active_entity(
         NonZeroUsize::new(1).expect("hydrations"),
         NonZeroUsize::new(1).expect("single resident slot"),
     )
-    .expect("valid capacity");
+    .expect("valid capacity")
+    .with_retention(ResidentRetention::RefuseWhenFull);
 
-    let app = within(
-        App::new()
-            .store(InMemoryStore::new())
-            .actor(
-                DurableCounter
-                    .hosting()
-                    .capacity(single_resident)
-                    .idle_passivate_after(Duration::from_millis(70)),
-            )
-            .start(),
+    let mut app = within(App::begin().store(InMemoryStore::new()).open())
+        .await
+        .expect("app starts");
+    let durable_counters = within(
+        app.entity(
+            DurableCounter
+                .hosting()
+                .capacity(single_resident)
+                .idle_passivate_after(Duration::from_millis(70)),
+        ),
     )
     .await
     .expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
 
-    let alice = app.entity::<DurableCounter, _>("alice");
-    let bob = app.entity::<DurableCounter, _>("bob");
+    let alice = durable_counters.get("alice");
+    let bob = durable_counters.get("bob");
 
     // Defect inversion: keep sending commands to `alice` every 25ms across 100ms (> 70ms idle window).
     // `alice` must NOT be passivated mid-activity, so `bob` must still see the 1-resident slot occupied!
@@ -583,22 +649,25 @@ async fn b14_multi_resident_in_flight_slow_commit_is_not_passivated_until_quiesc
     // after commit) and evict it only once quiescent (> 60ms after commit completion).
     let (instrumented, read_calls, _last_from) = InstrumentedStore::new();
     let store = Store::new(instrumented);
-    let app = within(
-        App::new()
-            .store(store.clone())
-            .actor(
-                DurableCounter
-                    .hosting()
-                    .capacity(EntityCapacity::standard())
-                    .idle_passivate_after(Duration::from_millis(60)),
-            )
-            .start(),
+    let mut app = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("multi-resident app starts");
+    let durable_counters = within(
+        app.entity(
+            DurableCounter
+                .hosting()
+                .capacity(EntityCapacity::standard())
+                .idle_passivate_after(Duration::from_millis(60)),
+        ),
     )
     .await
     .expect("multi-resident app starts");
+    let app = within(app.ready())
+        .await
+        .expect("multi-resident app starts");
 
-    let slow = app.entity::<DurableCounter, _>("slow-writer");
-    let bystander = app.entity::<DurableCounter, _>("bystander");
+    let slow = durable_counters.get("slow-writer");
+    let bystander = durable_counters.get("bystander");
     let _ = within(slow.handle(Add(1))).await.expect("hydrate slow");
     let _ = within(bystander.handle(Add(5)))
         .await
@@ -657,150 +726,171 @@ async fn b14_multi_resident_in_flight_slow_commit_is_not_passivated_until_quiesc
 }
 
 // =============================================================================
-// B8 Test: Supervised Event-Driven Outbox & Reminder Drivers + Reopen Catch-Up
+// B8 Test: Supervised Event-Driven Job Queue + Resume on Reopen
 // =============================================================================
 
-#[derive(Debug, thiserror::Error)]
-#[error("test driver adapter failure")]
-struct AdapterError;
+struct CounterJobs;
 
-#[derive(Clone)]
-struct RecordingOutboxTarget {
-    published_payloads: Arc<parking_lot::Mutex<Vec<Vec<u8>>>>,
-    notified: Arc<Notify>,
+impl JobQueueSchema for CounterJobs {
+    const NAME: &'static str = "counter-jobs";
+    type Payload = CounterJob;
 }
 
-impl OutboxTransportPort for RecordingOutboxTarget {
-    type Error = AdapterError;
+#[derive(Clone, Debug, Deserialize, Serialize)]
+enum CounterJob {
+    Publish(String),
+    Remind { counter: String, tag: String },
+}
 
-    fn publish(
-        &self,
-        dispatch: &OutboxDispatch,
-    ) -> impl core::future::Future<Output = Result<PublicationOutcome, Self::Error>> + Send {
-        self.published_payloads
-            .lock()
-            .push(dispatch.intent().payload().to_vec());
-        self.notified.notify_waiters();
-        core::future::ready(Ok(PublicationOutcome::Confirmed(
-            PublicationConfirmation::ExternalEffectConfirmed,
-        )))
+/// Turns what a counter asked for into jobs.
+struct CounterRequests;
+
+impl JobSource<CounterJobs> for CounterRequests {
+    type Event = CounterEvent;
+
+    fn accepts(&self, _stream: &StreamKey, event_type: &str) -> bool {
+        matches!(event_type, "PublicationAsked" | "ReminderSet")
     }
-}
 
-#[derive(Clone)]
-struct EntityReminderTarget {
-    entities: Arc<OnceLock<Entities<DurableCounter>>>,
-    fired_notify: Arc<Notify>,
-}
-
-impl ReminderDeliveryPort for EntityReminderTarget {
-    type Error = AdapterError;
-
-    async fn deliver(
+    fn changes(
         &self,
-        dispatch: &ReminderDispatch,
-    ) -> Result<ReminderDeliveryOutcome, Self::Error> {
-        let Some(entities) = self.entities.get() else {
-            return Ok(ReminderDeliveryOutcome::Deferred);
-        };
-        let entity_id = String::from_utf8_lossy(dispatch.scope().entity_id()).into_owned();
-        let tag = String::from_utf8_lossy(dispatch.payload()).into_owned();
-        let entity = entities.get(entity_id);
-        match entity
-            .deliver_reminder(dispatch, FireReminder(tag.clone()))
-            .await
-        {
-            Ok(_) => {
-                self.fired_notify.notify_waiters();
-                Ok(ReminderDeliveryOutcome::Consumed)
+        event: &ProjectedEvent<CounterEvent>,
+    ) -> impl IntoIterator<Item = JobChange<CounterJobs>> {
+        match &event.event {
+            CounterEvent::Added(_) | CounterEvent::ReminderFired(_) => None,
+            CounterEvent::PublicationAsked { payload, .. } => {
+                Some(JobDraft::new(CounterJob::Publish(payload.clone())))
             }
-            Err(EntityError::WriterNotActive { .. }) => {
-                let epoch = entity.activate().await.map_err(|_err| AdapterError)?;
-                Ok(ReminderDeliveryOutcome::EpochFenced {
-                    observed: Some(epoch),
-                })
+            CounterEvent::ReminderSet { tag, due_ms, .. } => {
+                // A counter without a family is stored under its own identity.
+                let counter = String::from_utf8_lossy(event.stream.as_bytes()).into_owned();
+                let slot = UniqueKey::new(event.stream.as_bytes()).expect("a valid unique key");
+                let remind = CounterJob::Remind {
+                    counter,
+                    tag: tag.clone(),
+                };
+                let due = PersistentTimestamp::from_unix_millis(*due_ms);
+                Some(
+                    JobDraft::new(remind)
+                        .scheduled(JobSchedule::At(due))
+                        .unique(slot),
+                )
             }
-            Err(EntityError::Busy) => Ok(ReminderDeliveryOutcome::Deferred),
-            Err(_) => Ok(ReminderDeliveryOutcome::Uncertain),
         }
+        .map(JobChange::Enqueue)
     }
 }
 
-fn now_unix_ms() -> u64 {
-    u64::try_from(
+/// What the worker did, shared with the test.
+#[derive(Clone, Default)]
+struct WorkLog {
+    published_payloads: Arc<parking_lot::Mutex<Vec<String>>>,
+    published: Arc<Notify>,
+    reminded: Arc<Notify>,
+}
+
+/// Publishes payloads and delivers reminders to the counters that set them.
+struct CounterWorker {
+    counters: Entities<DurableCounter>,
+    log: WorkLog,
+}
+
+impl JobWorker<CounterJobs> for CounterWorker {
+    type Error = EntityError<DurableCounter>;
+
+    async fn run(&self, attempt: JobAttempt<CounterJob>) -> Result<JobOutcome, Self::Error> {
+        match attempt.payload() {
+            CounterJob::Publish(payload) => {
+                self.log.published_payloads.lock().push(payload.clone());
+                self.log.published.notify_waiters();
+            }
+            CounterJob::Remind { counter, tag } => {
+                let _applied = self
+                    .counters
+                    .get(counter.clone())
+                    .handle_job(attempt.delivery(), FireReminder(tag.clone()))
+                    .await?;
+                self.log.reminded.notify_waiters();
+            }
+        }
+        Ok(JobOutcome::Done)
+    }
+}
+
+fn due_in(delay_ms: u64) -> PersistentTimestamp {
+    let now = u64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("after unix epoch")
             .as_millis(),
     )
-    .expect("fits u64")
+    .expect("fits u64");
+    PersistentTimestamp::from_unix_millis(now + delay_ms)
+}
+
+/// The queue that does what counters ask for, and logs it in `log`.
+fn counter_queue(
+    counters: &Entities<DurableCounter>,
+    log: WorkLog,
+) -> JobQueueHosting<CounterJobs, CounterWorker, (FedBy<DurableCounter, CounterRequests>, ())> {
+    let timings = JobTimings::standard(Duration::from_secs(30)).expect("a whole attempt timeout");
+    let worker = CounterWorker {
+        counters: counters.clone(),
+        log,
+    };
+    JobQueueHosting::new(worker, timings).fed_by(counters, CounterRequests)
 }
 
 #[tokio::test]
-async fn b8_event_driven_outbox_and_reminder_drivers_fire_on_wakesource_and_rehydrate_on_reopen() {
+async fn b8_job_queue_runs_on_wake_and_resumes_on_reopen() {
     let dir = tempdir().expect("tempdir");
-    verify_live_wakesource_drivers(dir.path()).await;
-    verify_reopen_catchup_drivers(dir.path()).await;
+    verify_live_queue_runs_on_wake(dir.path()).await;
+    verify_queue_resumes_on_reopen(dir.path()).await;
 }
 
-async fn verify_live_wakesource_drivers(path: &std::path::Path) {
-    let payloads = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let outbox_notify = Arc::new(Notify::new());
-    let reminder_notify = Arc::new(Notify::new());
-    let entities_slot = Arc::new(OnceLock::new());
-
-    let outbox_target = RecordingOutboxTarget {
-        published_payloads: Arc::clone(&payloads),
-        notified: Arc::clone(&outbox_notify),
-    };
-    let reminder_target = EntityReminderTarget {
-        entities: Arc::clone(&entities_slot),
-        fired_notify: Arc::clone(&reminder_notify),
-    };
-
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
+async fn verify_live_queue_runs_on_wake(path: &std::path::Path) {
+    let log = WorkLog::default();
+    let hosted_log = log.clone();
     let fjall = FjallStore::builder(path).open().expect("open fjall");
-    let app = within(
-        App::new()
-            .store(fjall)
-            .actor(
-                DurableCounter
-                    .hosting()
-                    .with_outbox_target(outbox_target)
-                    .with_reminder_target(reminder_target),
-            )
-            .start(),
-    )
+    let mut app = within(App::begin().store(fjall).open())
+        .await
+        .expect("app starts with its queue");
+    let durable_counters = within(app.entity(DurableCounter))
+        .await
+        .expect("app starts with its queue");
+    within(app.job_queue(counter_queue(&durable_counters, hosted_log)))
+        .await
+        .expect("app starts with its queue");
+    let app = within(app.ready())
+        .await
+        .expect("app starts with its queue");
+
+    let acct = durable_counters.get("acct-live");
+    let published = log.published.notified();
+    let decided = within(acct.handle(AddAndPublish {
+        delta: 10,
+        payload: "hello-outbox",
+    }))
     .await
-    .expect("app starts with drivers");
-    drop(entities_slot.set(app.entities::<DurableCounter, _>()));
+    .expect("commit with a publication");
+    assert!(matches!(decided, Decision::Changed(_)));
+    within(published).await;
+    assert_eq!(log.published_payloads.lock().as_slice(), ["hello-outbox"]);
 
-    let acct = app.entity::<DurableCounter, _>("acct-live");
-    let draft = OutboxDraft::new(
-        OwnedOutboxRoute::External {
-            destination: Arc::from(&b"webhook"[..]),
-            contract: ExternalEffectContract::Idempotent,
-        },
-        &b"hello-outbox"[..],
-    );
-    let outbox_wait = outbox_notify.notified();
-    let _decision = within(acct.handle_with_outbox(Add(10), &[draft]))
-        .await
-        .expect("commit with outbox");
-    within(outbox_wait).await;
-    assert_eq!(payloads.lock().as_slice(), [b"hello-outbox".to_vec()]);
-
-    let due = PersistentTimestamp::from_unix_millis(now_unix_ms() + 35);
-    let rem_draft = ReminderDraft::upsert(
-        &b"rem-1"[..],
-        ReminderSchedule::Once { due },
-        &b"live-tick"[..],
-    )
-    .expect("valid reminder draft");
-    let rem_wait = reminder_notify.notified();
-    let _rem_decision = within(acct.handle_with_reminders(Add(5), &[rem_draft]))
-        .await
-        .expect("commit with reminder");
-    within(rem_wait).await;
+    let reminded = log.reminded.notified();
+    let decided = within(acct.handle(AddAndRemind {
+        delta: 5,
+        tag: "live-tick",
+        due: due_in(35),
+    }))
+    .await
+    .expect("commit with a reminder");
+    assert!(matches!(decided, Decision::Changed(_)));
+    within(reminded).await;
 
     let state = within(acct.state()).await.expect("state after reminder");
     assert_eq!(state.total, 15);
@@ -809,78 +899,68 @@ async fn verify_live_wakesource_drivers(path: &std::path::Path) {
     within(app.shutdown()).await.expect("clean shutdown");
 }
 
-async fn verify_reopen_catchup_drivers(path: &std::path::Path) {
+#[allow(
+    clippy::cognitive_complexity,
+    reason = "keep the complete test scenario and its assertions together"
+)]
+async fn verify_queue_resumes_on_reopen(path: &std::path::Path) {
     {
+        // This process hosts the counters alone, so nothing takes up what they ask for.
         let fjall_seed = FjallStore::builder(path).open().expect("open seed");
-        let seed_app = within(App::new().store(fjall_seed).actor(DurableCounter).start())
+        let mut seed_app = within(App::begin().store(fjall_seed).open())
             .await
             .expect("seed app starts");
-        let acct = seed_app.entity::<DurableCounter, _>("acct-reopen");
-        let draft = OutboxDraft::new(
-            OwnedOutboxRoute::External {
-                destination: Arc::from(&b"webhook"[..]),
-                contract: ExternalEffectContract::Idempotent,
-            },
-            &b"reopen-outbox"[..],
-        );
-        let _seed_outbox = within(acct.handle_with_outbox(Add(20), &[draft]))
+        let durable_counters = within(seed_app.entity(DurableCounter))
             .await
-            .expect("seed outbox");
-        let due = PersistentTimestamp::from_unix_millis(now_unix_ms() + 20);
-        let rem_draft = ReminderDraft::upsert(
-            &b"rem-reopen"[..],
-            ReminderSchedule::Once { due },
-            &b"reopen-tick"[..],
-        )
-        .expect("valid reopen reminder");
-        let _seed_rem = within(acct.handle_with_reminders(Add(1), &[rem_draft]))
-            .await
-            .expect("seed reminder");
+            .expect("seed app starts");
+        let seed_app = within(seed_app.ready()).await.expect("seed app starts");
+        let acct = durable_counters.get("acct-reopen");
+        let _published = within(acct.handle(AddAndPublish {
+            delta: 20,
+            payload: "reopen-outbox",
+        }))
+        .await
+        .expect("seed publication");
+        let _reminded = within(acct.handle(AddAndRemind {
+            delta: 1,
+            tag: "reopen-tick",
+            due: due_in(20),
+        }))
+        .await
+        .expect("seed reminder");
         within(seed_app.shutdown()).await.expect("seed shutdown");
     }
 
-    let reopen_payloads = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let reopen_outbox_notify = Arc::new(Notify::new());
-    let reopen_rem_notify = Arc::new(Notify::new());
-    let reopen_entities_slot = Arc::new(OnceLock::new());
-
+    let log = WorkLog::default();
+    let hosted_log = log.clone();
+    let published = log.published.notified();
+    let reminded = log.reminded.notified();
     let fjall_reopened = FjallStore::builder(path).open().expect("reopen");
-    let outbox_wait = reopen_outbox_notify.notified();
-    let rem_wait = reopen_rem_notify.notified();
+    let mut app = within(App::begin().store(fjall_reopened).open())
+        .await
+        .expect("reopened app starts");
+    let durable_counters = within(app.entity(DurableCounter))
+        .await
+        .expect("reopened app starts");
+    within(app.job_queue(counter_queue(&durable_counters, hosted_log)))
+        .await
+        .expect("reopened app starts");
+    let app = within(app.ready()).await.expect("reopened app starts");
 
-    let app = within(
-        App::new()
-            .store(fjall_reopened)
-            .actor(
-                DurableCounter
-                    .hosting()
-                    .with_outbox_target(RecordingOutboxTarget {
-                        published_payloads: Arc::clone(&reopen_payloads),
-                        notified: Arc::clone(&reopen_outbox_notify),
-                    })
-                    .with_reminder_target(EntityReminderTarget {
-                        entities: Arc::clone(&reopen_entities_slot),
-                        fired_notify: Arc::clone(&reopen_rem_notify),
-                    }),
-            )
-            .start(),
-    )
-    .await
-    .expect("reopened app starts");
-    drop(reopen_entities_slot.set(app.entities::<DurableCounter, _>()));
+    within(published).await;
+    within(reminded).await;
 
-    within(outbox_wait).await;
-    within(rem_wait).await;
-
-    assert_eq!(
-        reopen_payloads.lock().as_slice(),
-        [b"reopen-outbox".to_vec()]
-    );
-    let state = within(app.entity::<DurableCounter, _>("acct-reopen").state())
+    // The jobs the first process finished do not run again.
+    assert_eq!(log.published_payloads.lock().as_slice(), ["reopen-outbox"]);
+    let state = within(durable_counters.get("acct-reopen").state())
         .await
         .expect("reopened entity state");
     assert_eq!(state.total, 21);
     assert_eq!(state.reminders, vec!["reopen-tick".to_string()]);
+    let live = within(durable_counters.get("acct-live").state())
+        .await
+        .expect("entity of the first process");
+    assert_eq!(live.reminders, vec!["live-tick".to_string()]);
 
     within(app.shutdown())
         .await
@@ -908,15 +988,14 @@ fn after_adds(count: u64) -> CounterSnapshot {
 async fn b19_reading_a_pristine_entity_answers_no_version_and_writes_nothing() {
     let (instrumented, replays, _last_from) = InstrumentedStore::new();
     let store = Store::new(instrumented);
-    let app = within(
-        App::new()
-            .store(store.clone())
-            .actor(DurableCounter)
-            .start(),
-    )
-    .await
-    .expect("app starts");
-    let pristine = app.entity_read_only::<DurableCounter, _>("pristine");
+    let mut app = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("app starts");
+    let durable_counters = within(app.entity(DurableCounter))
+        .await
+        .expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
+    let pristine = durable_counters.read_only().get("pristine");
 
     assert_eq!(within(pristine.version()).await.expect("version"), None);
     assert_eq!(
@@ -945,15 +1024,14 @@ async fn b19_reading_a_pristine_entity_answers_no_version_and_writes_nothing() {
 #[tokio::test]
 async fn b19_a_cold_version_reads_the_stream_head_without_replaying() {
     let (instrumented, replays, _last_from) = InstrumentedStore::new();
-    let app = within(
-        App::new()
-            .store(Store::new(instrumented))
-            .actor(DurableCounter)
-            .start(),
-    )
-    .await
-    .expect("app starts");
-    let writer = app.entity::<DurableCounter, _>("cold");
+    let mut app = within(App::begin().store(Store::new(instrumented)).open())
+        .await
+        .expect("app starts");
+    let durable_counters = within(app.entity(DurableCounter))
+        .await
+        .expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
+    let writer = durable_counters.get("cold");
     let reader = writer.read_only();
     for _ in 0..3 {
         let _decision = within(writer.handle(Add(1))).await.expect("add");
@@ -997,24 +1075,27 @@ async fn b19_a_cold_read_pairs_its_state_with_the_version_it_replayed() {
     let (instrumented, replays, _last_from) = InstrumentedStore::new();
     let shared = instrumented.inner.clone();
     let store = Store::new(instrumented);
-    let writing = within(App::new().store(shared).actor(DurableCounter).start())
+    let mut writing = within(App::begin().store(shared).open())
         .await
         .expect("writing app starts");
-    let reading = within(
-        App::new()
-            .store(store.clone())
-            .actor(DurableCounter)
-            .start(),
-    )
-    .await
-    .expect("reading app starts");
-    let writer = writing.entity::<DurableCounter, _>("shared");
+    let written = within(writing.entity(DurableCounter))
+        .await
+        .expect("writing app starts");
+    let writing = within(writing.ready()).await.expect("writing app starts");
+    let mut reading = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("reading app starts");
+    let durable_counters = within(reading.entity(DurableCounter))
+        .await
+        .expect("reading app starts");
+    let reading = within(reading.ready()).await.expect("reading app starts");
+    let writer = written.get("shared");
     let _first = within(writer.handle(Add(1))).await.expect("first add");
 
     // The cold read observes head 1, then waits in `read_stream` while the other app commits 2.
     let held = store.raw().replay_gate.write().await;
     let read = tokio::spawn({
-        let reader = reading.entity_read_only::<DurableCounter, _>("shared");
+        let reader = durable_counters.read_only().get("shared");
         async move { reader.read().await }
     });
     within(async {
@@ -1035,19 +1116,22 @@ async fn b19_a_cold_read_pairs_its_state_with_the_version_it_replayed() {
 #[tokio::test]
 async fn b19_a_superseded_writer_refuses_to_answer_a_version() {
     let store = Store::new(InMemoryStore::new());
-    let first = within(
-        App::new()
-            .store(store.clone())
-            .actor(DurableCounter)
-            .start(),
-    )
-    .await
-    .expect("first app starts");
-    let second = within(App::new().store(store).actor(DurableCounter).start())
+    let mut first = within(App::begin().store(store.clone()).open())
+        .await
+        .expect("first app starts");
+    let first_counters = within(first.entity(DurableCounter))
+        .await
+        .expect("first app starts");
+    let first = within(first.ready()).await.expect("first app starts");
+    let mut second = within(App::begin().store(store).open())
         .await
         .expect("second app starts");
-    let superseded = first.entity::<DurableCounter, _>("fenced");
-    let successor = second.entity::<DurableCounter, _>("fenced");
+    let second_counters = within(second.entity(DurableCounter))
+        .await
+        .expect("second app starts");
+    let second = within(second.ready()).await.expect("second app starts");
+    let superseded = first_counters.get("fenced");
+    let successor = second_counters.get("fenced");
     let _one = within(superseded.handle(Add(1))).await.expect("first add");
     let _two = within(successor.handle(Add(1))).await.expect("second add");
 
@@ -1074,15 +1158,14 @@ async fn b19_a_superseded_writer_refuses_to_answer_a_version() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn b19_concurrent_reads_never_tear_state_from_version() {
     const TURNS: u64 = 100;
-    let app = within(
-        App::new()
-            .store(InMemoryStore::new())
-            .actor(DurableCounter)
-            .start(),
-    )
-    .await
-    .expect("app starts");
-    let entity = app.entity::<DurableCounter, _>("contended");
+    let mut app = within(App::begin().store(InMemoryStore::new()).open())
+        .await
+        .expect("app starts");
+    let durable_counters = within(app.entity(DurableCounter))
+        .await
+        .expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
+    let entity = durable_counters.get("contended");
     let reader = entity.read_only();
     let start = Arc::new(Barrier::new(2));
     let writes = tokio::spawn({
@@ -1121,18 +1204,16 @@ async fn b19_concurrent_reads_never_tear_state_from_version() {
 #[tokio::test]
 async fn b19_a_snapshot_answers_a_cold_read_with_its_exact_version() {
     let (instrumented, replays, last_from) = InstrumentedStore::new();
-    let app = within(
-        App::new()
-            .store(Store::new(instrumented))
-            .actor(DurableCounter.hosting().snapshot_every_with(
-                NonZeroU64::new(2).expect("cadence"),
-                InMemorySnapshotStore::<CounterState, Version>::new(),
-            ))
-            .start(),
-    )
+    let mut app = within(App::begin().store(Store::new(instrumented)).open())
+        .await
+        .expect("app starts");
+    let entities = within(app.entity(DurableCounter.hosting().snapshot_every_with(
+        NonZeroU64::new(2).expect("cadence"),
+        InMemorySnapshotStore::<CounterState, Version>::new(),
+    )))
     .await
     .expect("app starts");
-    let entities = app.entities::<DurableCounter, _>();
+    let app = within(app.ready()).await.expect("app starts");
     let reader = entities.read_only().get("snapshotted");
     let id = "snapshotted".to_owned();
     for _ in 0..4 {
@@ -1198,30 +1279,32 @@ impl Observer {
 async fn b19_startup_and_running_handles_read_snapshotted_entities_alike() {
     let dir = tempdir().expect("tempdir");
     let fjall = FjallStore::builder(dir.path()).open().expect("open fjall");
-    let app = within(
-        App::new()
-            .store(fjall)
-            .actor(
-                DurableCounter
-                    .hosting()
-                    .snapshot_every(NonZeroU64::new(2).expect("cadence")),
-            )
-            .actor_with(|ctx| Observer {
-                counters: ctx.entities_read_only::<DurableCounter, _>(),
-                counter: ctx.entity_read_only::<DurableCounter, _>("wired"),
-            })
-            .start(),
+    let mut app = within(App::begin().store(fjall).open())
+        .await
+        .expect("app starts");
+    let durable_counters = within(
+        app.entity(
+            DurableCounter
+                .hosting()
+                .snapshot_every(NonZeroU64::new(2).expect("cadence")),
+        ),
     )
     .await
     .expect("app starts");
-    let observer: ActorRef<Observer> = app.actor();
-    let writable = app.entities::<DurableCounter, _>();
+    let observer = within(app.actor(Observer {
+        counters: durable_counters.read_only(),
+        counter: durable_counters.read_only().get("wired"),
+    }))
+    .await
+    .expect("app starts");
+    let app = within(app.ready()).await.expect("app starts");
+    let writable = durable_counters.clone();
     let wired = within(observer.counters()).await.expect("wired family");
     let readers = [
         within(observer.counter()).await.expect("wired entity"),
         wired.get("wired"),
-        app.entities_read_only::<DurableCounter, _>().get("wired"),
-        app.entity_read_only::<DurableCounter, _>("wired"),
+        durable_counters.read_only().get("wired"),
+        durable_counters.get("wired").read_only(),
         writable.read_only().get("wired"),
         writable.get("wired").read_only(),
     ];
@@ -1260,7 +1343,7 @@ mod h1_fail_closed_withdrawal {
     use mnesis_store::Store;
 
     use super::application_support::within;
-    use super::network_support::certificates::{Holder, deployment_roots, endpoints};
+    use super::network_support::network::endpoints;
     use super::network_support::network::reserve_localhost_addresses;
     use super::{Add, DurableCounter, InjectedStoreMode, InstrumentedStore};
 
@@ -1290,46 +1373,52 @@ mod h1_fail_closed_withdrawal {
         let store_cfg = StoreConfig::new(store.clone())
             .fault_escalation(StoreFaultEscalation::FailClosedShutdown);
 
-        let host = within(
-            App::new()
+        let mut host = within(
+            App::begin()
                 .store(store_cfg)
                 .test_identity(SimulatedMeshIdentity::new(
                     host_aid.clone(),
                     dep.clone(),
                     Network::peer(
-                        Some(endpoints(&Holder::Recipient, vec![host_addr.clone()])),
-                        Some(endpoints(&Holder::Caller, vec![peer_addr.clone()])),
-                        deployment_roots(),
+                        Some(endpoints(vec![host_addr.clone()])),
+                        Some(endpoints(vec![peer_addr.clone()])),
                     ),
                     0x5eed,
                 ))
-                .actor(DurableCounter)
-                .topic_publisher::<u64>(
-                    TopicName::try_from("events/h1").expect("valid topic"),
-                    TopicPublisherConfig::standard(),
-                )
-                .actor_with(|_ctx| PingActor.expose())
-                .start(),
+                .open(),
         )
         .await
         .expect("host starts");
+        let durable_counters = within(host.entity(DurableCounter))
+            .await
+            .expect("host starts");
+        within(host.topic_publisher::<u64>(
+            TopicName::try_from("events/h1").expect("valid topic"),
+            TopicPublisherConfig::standard(),
+        ))
+        .await
+        .expect("host starts");
+        within(host.actor(PingActor.expose()))
+            .await
+            .expect("host starts");
+        let host = within(host.ready()).await.expect("host starts");
 
         let peer = within(
-            App::new()
+            App::begin()
                 .test_identity(SimulatedMeshIdentity::new(
                     peer_aid,
                     dep,
                     Network::peer(
-                        Some(endpoints(&Holder::Recipient, vec![peer_addr])),
-                        Some(endpoints(&Holder::Caller, vec![host_addr])),
-                        deployment_roots(),
+                        Some(endpoints(vec![peer_addr])),
+                        Some(endpoints(vec![host_addr])),
                     ),
                     0x5eed,
                 ))
-                .start(),
+                .open(),
         )
         .await
         .expect("peer starts");
+        let peer = within(peer.ready()).await.expect("peer starts");
 
         let remote = peer
             .remote::<PingActor>(host_aid)
@@ -1348,7 +1437,7 @@ mod h1_fail_closed_withdrawal {
         // and `.actor_with`: fail-closed escalation MUST withdraw mesh discovery BEFORE
         // `host.shutdown()` is ever called!
         store.raw().set_mode(InjectedStoreMode::FatalStorageFault);
-        let _fault = within(host.entity::<DurableCounter, _>("x").handle(Add(1))).await;
+        let _fault = within(durable_counters.get("x").handle(Add(1))).await;
         within(host.stopped()).await;
 
         let mut withdrawn = false;
@@ -1392,42 +1481,46 @@ mod h1_fail_closed_withdrawal {
 
         // Defect inversion (H-B / M4): register the ONLY FailClosedShutdown aggregate
         // through `App::actor_with` (no earlier eager aggregate).
-        let host = within(
-            App::new()
+        let mut host = within(
+            App::begin()
                 .store(store_cfg)
                 .test_identity(SimulatedMeshIdentity::new(
                     host_aid.clone(),
                     dep.clone(),
                     Network::peer(
-                        Some(endpoints(&Holder::Recipient, vec![host_addr.clone()])),
-                        Some(endpoints(&Holder::Caller, vec![peer_addr.clone()])),
-                        deployment_roots(),
+                        Some(endpoints(vec![host_addr.clone()])),
+                        Some(endpoints(vec![peer_addr.clone()])),
                     ),
                     0x5eed,
                 ))
-                .actor_with(|_ctx| DurableCounter)
-                .actor(PingActor.expose())
-                .start(),
+                .open(),
         )
         .await
         .expect("host starts");
+        let durable_counters = within(host.entity(DurableCounter))
+            .await
+            .expect("host starts");
+        within(host.actor(PingActor.expose()))
+            .await
+            .expect("host starts");
+        let host = within(host.ready()).await.expect("host starts");
 
         let peer = within(
-            App::new()
+            App::begin()
                 .test_identity(SimulatedMeshIdentity::new(
                     peer_aid,
                     dep,
                     Network::peer(
-                        Some(endpoints(&Holder::Recipient, vec![peer_addr])),
-                        Some(endpoints(&Holder::Caller, vec![host_addr])),
-                        deployment_roots(),
+                        Some(endpoints(vec![peer_addr])),
+                        Some(endpoints(vec![host_addr])),
                     ),
                     0x5eed,
                 ))
-                .start(),
+                .open(),
         )
         .await
         .expect("peer starts");
+        let peer = within(peer.ready()).await.expect("peer starts");
 
         let remote = peer
             .remote::<PingActor>(host_aid)
@@ -1443,7 +1536,7 @@ mod h1_fail_closed_withdrawal {
         assert!(reachable, "host must be reachable before store fault");
 
         store.raw().set_mode(InjectedStoreMode::FatalStorageFault);
-        let _fault = within(host.entity::<DurableCounter, _>("x").handle(Add(1))).await;
+        let _fault = within(durable_counters.get("x").handle(Add(1))).await;
         within(host.stopped()).await;
 
         let mut withdrawn = false;

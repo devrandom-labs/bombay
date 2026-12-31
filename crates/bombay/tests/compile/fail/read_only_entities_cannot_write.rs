@@ -1,6 +1,6 @@
 use core::convert::Infallible;
 
-use bombay::prelude::{ReadOnlyEntities, ReadOnlyEntityRef};
+use bombay::prelude::{EntityRef, ReadOnlyEntities, ReadOnlyEntityRef};
 use mnesis::{AggregateState, DomainEvent, Events, Handle};
 use serde::{Deserialize, Serialize};
 
@@ -55,26 +55,16 @@ fn entity_reads(counter: &ReadOnlyEntityRef<Counter>) {
 }
 
 fn entity_writes(counter: &ReadOnlyEntityRef<Counter>) {
-    counter.handle(Bump);
+    EntityRef::handle(counter, Bump);
     counter.handle_with_id((), &[], Bump);
-    counter.handle_with_outbox(Bump, &[]);
-    counter.handle_with_id_and_outbox((), &[], Bump, &[]);
-    counter.handle_with_reminders(Bump, &[]);
-    counter.handle_with_id_and_reminders((), &[], Bump, &[]);
+    counter.handle_job((), Bump);
     counter.recover((), &[]);
-    counter.recover_with_outbox((), &[], &[]);
-    counter.recover_with_reminders((), &[], &[]);
-    counter.recover_outbox_delivery(());
-    counter.recover_reminder_delivery((), &[]);
-    counter.deliver_outbox((), Bump);
-    counter.deliver_reminder((), Bump);
+    counter.recover_job(());
     counter.activate();
     counter.issue_command_id();
     counter.advance_window((), None);
     counter.passivate();
     counter.retire();
-    counter.outbox_scope();
-    counter.reminder_scope();
 }
 
 fn main() {}

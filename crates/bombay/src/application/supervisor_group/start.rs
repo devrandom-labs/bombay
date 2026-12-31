@@ -1,7 +1,5 @@
-//! Starting one supervisor group and looking its members up.
+//! Starting one supervisor group.
 
-use core::any::TypeId;
-use core::future::Future;
 use core::marker::PhantomData;
 use std::sync::Arc;
 
@@ -18,19 +16,16 @@ use behavior_actors::worker::{
 };
 
 use super::roster::{
-    AbsentPeer, GroupProtocol, PeerProxies, SelectMember, SharedProtocol, StartPeers, every_proxy,
+    AbsentPeer, DescribePeers, GroupProtocol, PeerProxies, SharedProtocol, SupervisorGroupRef,
+    every_proxy,
 };
-use super::{GroupContext, GroupRecipes, MemberList, RosterOf, SupervisorGroup};
+use super::{GroupContext, GroupRecipes, RosterOf, SupervisorGroup};
 use crate::address::{ApplicationAddresses, MailAddr};
-use crate::application::actor::RegisteredActor;
 use crate::application::custody::NodeVitalSigns;
-use crate::application::identity::{AppIdentity, ApplicationIdentity};
+use crate::application::identity::AppIdentity;
 use crate::application::inspect::ActorNodeKind;
-use crate::application::registration::{
-    Registration, RegistrationSlot, SelectActor, Standalone, StartEntry, StartRegistrations,
-    Started, StartupRefusal,
-};
-use crate::application::root::{LaunchOn, Outermost, ShutdownLane, start_root_on};
+use crate::application::registration::{EntryKey, Registration, StartEntry, StartupRefusal};
+use crate::application::root::{LaunchOn, Outermost, ShutdownLane, start_root_with_host};
 use crate::application::supervision::{
     RecordedRoster, RosterCommand, SettledSupervisor, track_roster, unrouted_lifecycle,
 };
@@ -39,18 +34,6 @@ use crate::application::{Custody, actor_name};
 use crate::launch::keep_unread;
 use crate::topology::AppSpaces;
 use crate::worker_preparation::{PrepareInContext, WorkerPreparationStart};
-
-/// [`Registration`] kind of a [`SupervisorGroup`].
-pub enum SupervisorGroupRegistration {}
-
-/// The position of a [`SupervisorGroup`] member in an application's
-/// registrations: inside the group registered at this slot, at
-/// `MemberIndex` among its members.
-///
-/// The compiler infers it; write `app.actor::<A, _>()`.
-pub struct InGroup<MemberIndex> {
-    member: PhantomData<fn() -> MemberIndex>,
-}
 
 /// What every role of a group runs: its composed behavior, stopped by the
 /// shutdown its stable proxy forwards.
@@ -63,6 +46,7 @@ type GroupSupervisor<Members, All> =
 pub(crate) struct GroupSource<Members, All> {
     members: Members,
     allocations: ApplicationAddresses,
+    signs: Arc<RosterVitalSigns>,
     roster: PhantomData<fn() -> All>,
 }
 
@@ -73,13 +57,18 @@ where
 {
     /// Build `role`'s worker with references to every member's stable
     /// proxy, or refuse it when a member no longer has one.
+    ///
+    /// From here the worker `role` still runs is on its way out: it takes no
+    /// further call, so the replacement of a peer never reaches it.
     fn worker(
         &self,
         role: usize,
         roster: &EstablishedRoster<usize, GroupProtocol<All>>,
     ) -> Result<WorkerSubmission<GroupWorker<Members, All>, ImmediateStartup>, AbsentPeer> {
+        self.signs.recovering(role);
         let proxies = every_proxy::<All>(roster)?;
-        let peers = PeerProxies::of(&proxies, &self.allocations).ok_or(AbsentPeer { role })?;
+        let peers =
+            PeerProxies::of(&proxies, &self.allocations, &self.signs).ok_or(AbsentPeer { role })?;
         let group = GroupContext { peers };
         Ok(WorkerSubmission::immediate(StopOnShutdown::new(
             self.members.compose(role, &group),
@@ -138,28 +127,10 @@ where
     }
 }
 
-impl<Members> RegistrationSlot for SupervisorGroup<Members>
-where
-    Members: MemberList,
-    RosterOf<Members>: StartPeers<RosterOf<Members>, Here>,
-{
-    type Key = RosterOf<Members>;
-    type Started = <RosterOf<Members> as StartPeers<RosterOf<Members>, Here>>::Started;
-    type Start = Standalone;
-
-    fn holds(actor: TypeId) -> bool {
-        <RosterOf<Members> as SharedProtocol>::holds(actor)
-    }
-
-    fn repeated(earlier: fn(TypeId) -> bool) -> Option<&'static str> {
-        <RosterOf<Members> as SharedProtocol>::repeated(earlier)
-    }
-}
-
-impl<Members, Identity> StartEntry<Identity> for SupervisorGroup<Members>
+impl<Members, Identity> Registration<Identity> for SupervisorGroup<Members>
 where
     Members: GroupRecipes<RosterOf<Members>>,
-    RosterOf<Members>: StartPeers<RosterOf<Members>, Here>,
+    RosterOf<Members>: DescribePeers<RosterOf<Members>, Here>,
     Identity: AppIdentity,
     GroupWorker<Members, RosterOf<Members>>:
         Behavior<Protocol = GroupProtocol<RosterOf<Members>>> + Send,
@@ -175,6 +146,32 @@ where
     <GroupSupervisor<Members, RosterOf<Members>> as Behavior>::Protocol:
         Protocol<Addr = MailAddr, Msg = RosterCommand<GroupProtocol<RosterOf<Members>>>>,
 {
+    type Started = SupervisorGroupRef<RosterOf<Members>>;
+}
+
+impl<Members, Identity> StartEntry<Identity> for SupervisorGroup<Members>
+where
+    Members: GroupRecipes<RosterOf<Members>>,
+    RosterOf<Members>: DescribePeers<RosterOf<Members>, Here>,
+    Identity: AppIdentity,
+    GroupWorker<Members, RosterOf<Members>>:
+        Behavior<Protocol = GroupProtocol<RosterOf<Members>>> + Send,
+    StableProxy<GroupWorker<Members, RosterOf<Members>>, ImmediateStartup>: Behavior<
+            Protocol = GroupProtocol<RosterOf<Members>>,
+            Event: Send,
+            Sends: Send,
+            Error: Send,
+            Ph: Send,
+            Birth: BirthMode<Child: Send>,
+        >,
+    GroupSupervisor<Members, RosterOf<Members>>: LaunchOn<AppSpaces> + ShutdownLane<Outermost>,
+    <GroupSupervisor<Members, RosterOf<Members>> as Behavior>::Protocol:
+        Protocol<Addr = MailAddr, Msg = RosterCommand<GroupProtocol<RosterOf<Members>>>>,
+{
+    fn keys() -> Vec<EntryKey> {
+        <RosterOf<Members> as SharedProtocol>::members()
+    }
+
     fn check(&self) -> Result<(), StartupRefusal> {
         let size = <RosterOf<Members> as SharedProtocol>::SIZE;
         self.restarts
@@ -182,24 +179,24 @@ where
             .map(|_countable| ())
     }
 
-    fn start<'a>(
+    async fn start(
         self,
-        custody: &'a mut Custody,
-        _identity: &'a Identity::Running,
-    ) -> impl Future<Output = Result<Self::Started, StartupRefusal>> + Send + 'a {
-        start_group(self, custody)
+        custody: &mut Custody,
+        _identity: &mut Identity::Opened,
+    ) -> Result<Self::Started, StartupRefusal> {
+        start_group(self, custody).await
     }
 }
 
 /// Start the group's supervisor, hold until every member has a ready worker,
-/// and return each member's client.
+/// and return the reference to its members.
 async fn start_group<Members>(
     group: SupervisorGroup<Members>,
     custody: &mut Custody,
-) -> Result<<RosterOf<Members> as StartPeers<RosterOf<Members>, Here>>::Started, StartupRefusal>
+) -> Result<SupervisorGroupRef<RosterOf<Members>>, StartupRefusal>
 where
     Members: GroupRecipes<RosterOf<Members>>,
-    RosterOf<Members>: StartPeers<RosterOf<Members>, Here>,
+    RosterOf<Members>: DescribePeers<RosterOf<Members>, Here>,
     GroupWorker<Members, RosterOf<Members>>:
         Behavior<Protocol = GroupProtocol<RosterOf<Members>>> + Send,
     StableProxy<GroupWorker<Members, RosterOf<Members>>, ImmediateStartup>: Behavior<
@@ -223,14 +220,15 @@ where
     } = group;
     let budgets = restarts.budgets(strategy, size, actor)?;
     let allocations = custody.host().allocations.clone();
+    let signs = RosterVitalSigns::of(size);
     let source = GroupSource::<Members, RosterOf<Members>> {
         members,
         allocations: allocations.clone(),
+        signs: Arc::clone(&signs),
         roster: PhantomData,
     };
     let roles =
         OrderedRoles::new(0, 1..size).map_err(|_repeated| StartupRefusal::Duplicate { actor })?;
-    let signs = RosterVitalSigns::of(size);
     let supervisor: GroupSupervisor<Members, RosterOf<Members>> =
         StopOnShutdown::new(SettledSupervisor::new(
             roster::deferred(
@@ -265,17 +263,17 @@ where
     // Members are described once every proxy is known, below.
     let node = NodeVitalSigns::Roster {
         kind,
-        signs,
+        signs: Arc::clone(&signs),
         members: Vec::new(),
     };
     // The supervisor launches from the heap: inline, every layer of the
     // launch would hold it once more in the application's start future.
-    let root = Box::pin(start_root_on::<_, _, Outermost>(
+    let root = Box::pin(start_root_with_host::<_, _, Outermost>(
         actor,
         supervisor,
         host,
-        Box::new(keep_unread),
-        custody,
+        keep_unread,
+        &custody.host().with_lanes(RosterOf::<Members>::LANES),
     ))
     .await
     .map_err(|refusal| refusal.of(actor))?;
@@ -288,40 +286,17 @@ where
             .ok_or(StartupRefusal::Stopped { actor })?;
         proxies.push(proxy);
     }
-    let peers = PeerProxies::<RosterOf<Members>>::of(&proxies, &allocations)
+    let group = SupervisorGroupRef::<RosterOf<Members>>::of(proxies, allocations, signs)
         .ok_or(StartupRefusal::Stopped { actor })?;
     let mut members = Vec::with_capacity(size);
-    <RosterOf<Members> as StartPeers<RosterOf<Members>, Here>>::describe(&peers, &mut members);
-    custody.describe_members(started.address, members);
-    Ok(
-        <RosterOf<Members> as StartPeers<RosterOf<Members>, Here>>::started(
-            &peers,
-            &started.termination,
-        ),
-    )
-}
-
-impl<Members, Store, Identity> Registration<Store, Identity, SupervisorGroupRegistration>
-    for SupervisorGroup<Members>
-where
-    Self: StartEntry<Identity> + RegistrationSlot<Start = Standalone>,
-    Identity: ApplicationIdentity,
-{
-    type Entry = Self;
-
-    fn entry(self, _store: &Store) -> Self {
-        self
+    <RosterOf<Members> as DescribePeers<RosterOf<Members>, Here>>::describe(
+        &group.peers(),
+        &mut members,
+    );
+    custody.describe_members(started.address, &members);
+    #[cfg(feature = "remote")]
+    for member in <RosterOf<Members> as SharedProtocol>::members() {
+        custody.own_as(member, &started.termination);
     }
-}
-
-impl<A, MemberIndex, Slot, Older> SelectActor<A, InGroup<MemberIndex>> for (Slot, Older)
-where
-    A: RegisteredActor,
-    Slot: RegistrationSlot,
-    Slot::Started: SelectMember<A, MemberIndex>,
-    Older: StartRegistrations,
-{
-    fn started(running: &Self::Running) -> &Started<A> {
-        running.0.member()
-    }
+    Ok(group)
 }

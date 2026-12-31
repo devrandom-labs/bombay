@@ -30,9 +30,13 @@ fn payment(invoice: Invoice) -> Payment {
 async fn stashed_invoices_are_never_paid_through_shutdown() {
     let capacity = MailboxCapacity::new(2).expect("two effective invoice slots");
     assert_eq!(capacity.get(), 2);
-    let mut app = App::new()
+    let app = App::begin()
         .mailbox_capacity(capacity)
-        .start()
+        .open()
+        .await
+        .expect("an application without registrations starts");
+    let mut app = app
+        .ready()
         .await
         .expect("an application without registrations starts");
     let mut customer = app

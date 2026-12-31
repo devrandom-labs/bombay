@@ -1,24 +1,15 @@
 //! Prepare a durable command and retain its state update until storage confirms it.
 
 use mnesis::{Aggregate, AggregateRoot, DomainEvent, EventOf, Events, KernelError, Version};
-use mnesis_store::bytes::Bytes;
 use mnesis_store::envelope::EnvelopeError;
 use mnesis_store::inbox::{CommandOutcome, CommandReceipt};
 use mnesis_store::{
     Encode, Payload, PendingBatch, PendingEnvelope, SchemaVersion, pending_envelope,
 };
 
-use crate::ports::outbox::{OutboxDraft, OwnedStreamScope};
-use crate::ports::reminder::ReminderDraft;
-
 use super::error_cause::SharedError;
 use super::family_port::ErasedCommand;
-use super::outbox::{self, OutboxMetadataError};
-use super::reminder::{self, ReminderMetadataError};
-use super::{
-    Accepted, CommandAttachment, CommandId, CommandIdentity, CommandOffer, ConfirmedAnswer,
-    DecideError, DecidedTurn, HostingEpoch, Receipts, folded,
-};
+use super::{Accepted, CommandOffer, ConfirmedAnswer, Receipts, folded};
 
 pub(crate) mod record;
 
@@ -35,26 +26,12 @@ pub enum PrepareError {
     Event(#[source] SharedError),
     #[error("unable to prepare the event envelope")]
     Envelope(#[source] EnvelopeError),
+    #[error("unable to encode the command for the node that serves the Entity")]
+    Forward(#[source] SharedError),
     #[error("unable to prepare the command record")]
     Record(#[source] record::EncodeFailure),
-    #[error("outbox draft count exceeds u32 ordinal bounds")]
-    TooManyOutboxIntents,
-    #[error("emitting outbox intents requires the aggregate command to append at least one event")]
-    OutboxRequiresEvents,
-    #[error("unable to encode outbox intent metadata")]
-    OutboxMetadata(#[source] OutboxMetadataError),
-    #[error("outbox drafts require an ordinary command offer with outbox context")]
-    OutboxContextMissing,
-    #[error("unable to encode an outbox intent derived from the decided events")]
-    IntentEncode(#[source] SharedError),
-    #[error(
-        "persisting reminder mutations requires the aggregate command to append at least one event"
-    )]
-    ReminderRequiresEvents,
-    #[error("unable to encode reminder mutation metadata")]
-    ReminderMetadata(#[source] ReminderMetadataError),
-    #[error("reminder drafts require an ordinary command offer with reminder context")]
-    ReminderContextMissing,
+    #[error("the state of the aggregate is not loaded")]
+    Unloaded,
 }
 
 /// The nonempty events of one decided change.
@@ -114,12 +91,6 @@ pub(super) struct PreparedWrite<'attempt> {
     pub(super) result: Option<&'attempt CommandOutcome>,
 }
 
-/// Origin scope and committed epoch supplied when preparing a command with outbox drafts.
-pub(super) struct OutboxPrepareContext<'attempt> {
-    pub(super) origin_scope: &'attempt OwnedStreamScope,
-    pub(super) epoch: HostingEpoch,
-}
-
 /// Cohesive inputs for [`prepare`] keeping the function arity compact.
 pub(super) struct PrepareInput<'attempt, A: Aggregate, Codec> {
     pub(super) root: &'attempt mut AggregateRoot<A>,
@@ -127,7 +98,6 @@ pub(super) struct PrepareInput<'attempt, A: Aggregate, Codec> {
     pub(super) offer: &'attempt CommandOffer,
     pub(super) command: ErasedCommand<A>,
     pub(super) receipts: Receipts,
-    pub(super) outbox: Option<OutboxPrepareContext<'attempt>>,
 }
 
 pub(super) fn prepare<A, Codec>(
@@ -143,30 +113,17 @@ where
         offer,
         command,
         receipts,
-        outbox,
     } = input;
     let prior = root.state().map_err(PrepareError::Kernel)?;
     let decided = match command.decide(prior) {
         Ok(decided) => decided,
-        Err(DecideError::Domain(rejection)) => return Ok(Err(rejection)),
-        Err(DecideError::IntentEncode(cause)) => return Err(PrepareError::IntentEncode(cause)),
+        Err(rejection) => return Ok(Err(rejection)),
     };
-    let (accepted, change) = if let Some(DecidedTurn {
-        events,
-        derived_outbox,
-    }) = decided
-    {
-        let event_metadata = event_metadata(offer, outbox, &derived_outbox)?;
+    let (accepted, change) = if let Some(events) = decided {
         let state = folded::<A>(prior, events.iter());
-        let change = encode_change::<A, Codec>(codec, root, events, event_metadata)?;
+        let change = encode_change::<A, Codec>(codec, root, events)?;
         (Accepted::Changed(state), Some(change))
     } else {
-        if offer.has_outbox_drafts() {
-            return Err(PrepareError::OutboxRequiresEvents);
-        }
-        if offer.has_reminder_drafts() {
-            return Err(PrepareError::ReminderRequiresEvents);
-        }
         (Accepted::NoOp(prior.clone()), None)
     };
     let result = match receipts {
@@ -185,60 +142,6 @@ where
     }))
 }
 
-/// The metadata the last event of a decided change carries: the outbox intents or reminder
-/// mutations the same commit persists.
-fn event_metadata(
-    offer: &CommandOffer,
-    outbox: Option<OutboxPrepareContext<'_>>,
-    derived_outbox: &[OutboxDraft],
-) -> Result<Option<Bytes>, PrepareError> {
-    let (origin_command, drafts): (CommandId, &[OutboxDraft]) = match offer.identity() {
-        CommandIdentity::Ordinary {
-            id,
-            attachment: CommandAttachment::Outbox(drafts),
-        } => (id.get(), drafts),
-        CommandIdentity::SagaReaction(origin) => (origin.outbox_command(), derived_outbox),
-        CommandIdentity::Ordinary {
-            attachment: CommandAttachment::Reminders(drafts),
-            ..
-        } => return reminder_metadata(outbox, drafts),
-        CommandIdentity::Ordinary {
-            attachment: CommandAttachment::None,
-            ..
-        }
-        | CommandIdentity::OutboxDelivery(_)
-        | CommandIdentity::ReminderDelivery(_) => return Ok(None),
-    };
-    if drafts.is_empty() {
-        return Ok(None);
-    }
-    let context = outbox.ok_or(PrepareError::OutboxContextMissing)?;
-    if u32::try_from(drafts.len()).is_err() {
-        return Err(PrepareError::TooManyOutboxIntents);
-    }
-    outbox::encode_outbox_intents_metadata(
-        context.origin_scope,
-        origin_command,
-        context.epoch,
-        drafts,
-    )
-    .map(|metadata| Some(metadata.into_bytes()))
-    .map_err(PrepareError::OutboxMetadata)
-}
-
-fn reminder_metadata(
-    outbox: Option<OutboxPrepareContext<'_>>,
-    drafts: &[ReminderDraft],
-) -> Result<Option<Bytes>, PrepareError> {
-    if drafts.is_empty() {
-        return Ok(None);
-    }
-    let context = outbox.ok_or(PrepareError::ReminderContextMissing)?;
-    reminder::encode_reminder_mutations_metadata(context.origin_scope, drafts)
-        .map(|metadata| Some(metadata.into_bytes()))
-        .map_err(PrepareError::ReminderMetadata)
-}
-
 // Mnesis's repository save_events combines this envelope preparation with
 // append and aggregate mutation. Use its public primitives so the inbox still
 // owns submission and the caller can acquire its receipt before applying events.
@@ -246,7 +149,6 @@ fn encode_change<A: Aggregate, Codec: Encode<EventOf<A>>>(
     codec: &Codec,
     root: &AggregateRoot<A>,
     events: DecidedEvents<EventOf<A>>,
-    outbox_metadata: Option<Bytes>,
 ) -> Result<EventBatch<EventOf<A>>, PrepareError> {
     let overflow = || PrepareError::Kernel(KernelError::VersionOverflow);
     root.state().map_err(PrepareError::Kernel)?;
@@ -258,26 +160,11 @@ fn encode_change<A: Aggregate, Codec: Encode<EventOf<A>>>(
     let versions: Vec<Version> = Version::run(start, count).ok_or_else(overflow)?.collect();
     let (&first_version, rest_versions) = versions.split_first().ok_or_else(overflow)?;
     let version = versions.last().copied().ok_or_else(overflow)?;
-    let (first_meta, last_rest_meta) = if events.rest.is_empty() {
-        (outbox_metadata, None)
-    } else {
-        (None, outbox_metadata)
-    };
-    let first = encode_event::<A, Codec>(codec, &events.first, first_version, first_meta)?;
-    let last_rest_index = events.rest.len().saturating_sub(1);
-    let mut last_rest_meta = last_rest_meta;
+    let first = encode_event::<A, Codec>(codec, &events.first, first_version)?;
     let rest = rest_versions
         .iter()
         .zip(&events.rest)
-        .enumerate()
-        .map(|(index, (version, event))| {
-            let meta = if index == last_rest_index {
-                last_rest_meta.take()
-            } else {
-                None
-            };
-            encode_event::<A, Codec>(codec, event, *version, meta)
-        })
+        .map(|(version, event)| encode_event::<A, Codec>(codec, event, *version))
         .collect::<Result<_, _>>()?;
     Ok(EventBatch {
         events,
@@ -291,22 +178,18 @@ fn encode_event<A: Aggregate, Codec: Encode<EventOf<A>>>(
     codec: &Codec,
     event: &EventOf<A>,
     version: Version,
-    metadata: Option<Bytes>,
 ) -> Result<PendingEnvelope, PrepareError> {
     let bytes = codec
         .encode(event)
         .map_err(|cause| PrepareError::Event(SharedError::new(cause)))?;
     let payload =
         Payload::from_bytes(bytes).map_err(|cause| PrepareError::Envelope(cause.into()))?;
-    let builder = pending_envelope(version)
+    pending_envelope(version)
         .event(event)
         .payload(payload.into_bytes())
-        .schema_version(SchemaVersion::INITIAL);
-    let builder = match metadata {
-        Some(meta) => builder.metadata(meta),
-        None => builder,
-    };
-    builder.build().map_err(PrepareError::Envelope)
+        .schema_version(SchemaVersion::INITIAL)
+        .build()
+        .map_err(PrepareError::Envelope)
 }
 
 impl<'attempt, A: Aggregate> Prepared<'attempt, A> {

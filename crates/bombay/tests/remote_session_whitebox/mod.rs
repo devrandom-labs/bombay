@@ -1,6 +1,7 @@
 //! Which nodes startup waits for, and who may ask whether this one is ready.
 
-use super::super::Network;
+use super::super::tls::test_credentials::credentials;
+use super::super::{ConnectionEndpoints, Network};
 use super::{TransportSession, UPSTREAM_PROBE_TIMEOUT, ready_key};
 use core::slice::from_ref;
 use core::time::Duration;
@@ -15,28 +16,20 @@ use zenoh::key_expr::KeyExpr;
     reason = "every compile root mounts the same shared TLS fixture"
 )]
 mod network_support;
-use network_support::certificates::{Holder, deployment_roots, endpoints};
 use network_support::network::reserve_localhost_addresses;
 
 const LIMIT: Duration = Duration::from_secs(10);
 
 async fn router(address: &str) -> TransportSession {
-    let network = Network::router(
-        endpoints(&Holder::Router, vec![address.to_owned()]),
-        None,
-        deployment_roots(),
-    );
-    TransportSession::open(&network)
+    let network = Network::router(ConnectionEndpoints::new(vec![address.to_owned()]));
+    TransportSession::open(&network, credentials(&network))
         .await
         .expect("the router opens")
 }
 
 async fn client(router: &str) -> TransportSession {
-    let network = Network::client(
-        endpoints(&Holder::Caller, vec![router.to_owned()]),
-        deployment_roots(),
-    );
-    TransportSession::open(&network)
+    let network = Network::client(ConnectionEndpoints::new(vec![router.to_owned()]));
+    TransportSession::open(&network, credentials(&network))
         .await
         .expect("the client opens")
 }
@@ -74,18 +67,14 @@ async fn a_node_answers_its_exact_readiness_key_and_no_wildcard() {
 async fn only_a_link_this_node_dialed_satisfies_an_upstream() {
     let [upstream_address, hub_address, absent] = reserve_localhost_addresses();
     let upstream = router(&upstream_address).await;
-    let hub = Network::router(
-        endpoints(&Holder::Router, vec![hub_address.clone()]),
-        Some(endpoints(&Holder::Caller, vec![upstream_address.clone()])),
-        deployment_roots(),
-    );
-    let hub = TransportSession::open(&hub).await.expect("the hub opens");
-    let downstream = Network::router(
-        endpoints(&Holder::Router, vec!["localhost:0".to_owned()]),
-        Some(endpoints(&Holder::Caller, vec![hub_address])),
-        deployment_roots(),
-    );
-    let downstream = TransportSession::open(&downstream)
+    let hub = Network::router(ConnectionEndpoints::new(vec![hub_address.clone()]))
+        .with_upstream(ConnectionEndpoints::new(vec![upstream_address.clone()]));
+    let hub = TransportSession::open(&hub, credentials(&hub))
+        .await
+        .expect("the hub opens");
+    let downstream = Network::router(ConnectionEndpoints::new(vec!["localhost:0".to_owned()]))
+        .with_upstream(ConnectionEndpoints::new(vec![hub_address]));
+    let downstream = TransportSession::open(&downstream, credentials(&downstream))
         .await
         .expect("the downstream router opens");
     let inbound = downstream.native().zid();
@@ -125,13 +114,10 @@ async fn a_full_query_budget_delays_readiness_and_never_fails_the_start() {
     let upstreams = join_all(addresses.iter().map(|address| router(address))).await;
     let network = Network {
         max_retained_queries: NonZeroUsize::MIN,
-        ..Network::router(
-            endpoints(&Holder::Router, vec!["localhost:0".to_owned()]),
-            Some(endpoints(&Holder::Caller, addresses.to_vec())),
-            deployment_roots(),
-        )
+        ..Network::router(ConnectionEndpoints::new(vec!["localhost:0".to_owned()]))
+            .with_upstream(ConnectionEndpoints::new(addresses.to_vec()))
     };
-    let node = TransportSession::open(&network)
+    let node = TransportSession::open(&network, credentials(&network))
         .await
         .expect("more upstreams than query slots do not fail the start");
 

@@ -6,8 +6,8 @@
 )]
 
 use bombay::{
-    ActorFailureAssessment, LocalCallError, Registrations, RetirementAssessment, RunningApp,
-    ShutdownError, ShutdownReport,
+    ActorFailureAssessment, LocalCallError, RetirementAssessment, RunningApp, ShutdownError,
+    ShutdownReport,
 };
 use core::future::{Future, poll_fn};
 use core::pin::Pin;
@@ -18,10 +18,14 @@ use core::time::Duration;
 pub(crate) const STEP_LIMIT: Duration = Duration::from_secs(5);
 
 /// Await `step`, failing the test when it does not finish within [`STEP_LIMIT`].
-pub(crate) async fn within<Step: Future>(step: Step) -> Step::Output {
-    tokio::time::timeout(STEP_LIMIT, step)
-        .await
-        .expect("the awaited step finishes within its limit")
+pub(crate) fn within<Step: Future>(step: Step) -> impl Future<Output = Step::Output> {
+    // Boxed so that a long scenario does not enlarge the future that awaits it.
+    let step = Box::pin(step);
+    async move {
+        tokio::time::timeout(STEP_LIMIT, step)
+            .await
+            .expect("the awaited step finishes within its limit")
+    }
 }
 
 /// Poll `future` once and return what it reported.
@@ -55,9 +59,7 @@ where
 
 /// Retire an application whose supervision recovered a failure: every actor
 /// retires established, and the recovered failure stays reported.
-pub(crate) async fn retired_after_recovery<Actors: Registrations, Store>(
-    app: RunningApp<Actors, Store>,
-) {
+pub(crate) async fn retired_after_recovery(app: RunningApp) {
     let report = retired(app).await;
     let assessment = report.assessment();
     assert_eq!(assessment.retirement(), RetirementAssessment::Established);
@@ -65,9 +67,7 @@ pub(crate) async fn retired_after_recovery<Actors: Registrations, Store>(
 }
 
 /// Shut the application down and return every actor's joined evidence.
-pub(crate) async fn retired<Actors: Registrations, Store>(
-    app: RunningApp<Actors, Store>,
-) -> ShutdownReport {
+pub(crate) async fn retired(app: RunningApp) -> ShutdownReport {
     match within(app.shutdown_with_report()).await {
         Ok(report) => report,
         Err(ShutdownError::Unjoined { actor, .. }) => {
@@ -85,9 +85,7 @@ pub(crate) async fn retired<Actors: Registrations, Store>(
 
 /// Shut the application down and require every actor to retire with
 /// established retirement and no failures.
-pub(crate) async fn retired_clean<Actors: Registrations, Store>(
-    app: RunningApp<Actors, Store>,
-) -> ShutdownReport {
+pub(crate) async fn retired_clean(app: RunningApp) -> ShutdownReport {
     let report = retired(app).await;
     for actor in report.actors() {
         let retirement = actor.retirement();

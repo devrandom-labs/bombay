@@ -3,12 +3,12 @@
 mod pipe;
 mod reply;
 
+use pipe::PipeAdmission;
 pub use pipe::PipeRefusal;
 pub use reply::{CallReply, ReplyHandle};
 
 use core::fmt;
 use core::future::{Future, poll_fn};
-use core::num::NonZeroUsize;
 use core::pin::Pin;
 use core::task::{Context, Poll};
 
@@ -135,7 +135,9 @@ pub(crate) trait Publish<Actor>: Send {
         Continuity::Terminal
     }
 
-    fn pipe_limit(&self) -> Option<NonZeroUsize> {
+    /// How this step enters its actor's task table when it runs beside the
+    /// actor's turns.
+    fn pipe_admission(&self) -> Option<PipeAdmission> {
         None
     }
 
@@ -305,8 +307,8 @@ impl<Inner: 'static, Outer: 'static> Publish<Outer> for Within<Inner, Outer> {
         self.step.continuity()
     }
 
-    fn pipe_limit(&self) -> Option<NonZeroUsize> {
-        self.step.pipe_limit()
+    fn pipe_admission(&self) -> Option<PipeAdmission> {
+        self.step.pipe_admission()
     }
 
     fn refuse_pipe(mut self: Pin<&mut Self>, refusal: PipeRefusal) {
@@ -398,8 +400,9 @@ impl Answer {
     ///
     /// # #[bombay::main]
     /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let app = App::new().actor(Cache::default()).start().await?;
-    /// let cache: ActorRef<Cache> = app.actor();
+    /// let mut app = App::begin().open().await?;
+    /// let cache = app.actor(Cache::default()).await?;
+    /// let app = app.ready().await?;
     /// cache.load().await?;
     /// let loaded = cache.loaded().await?;
     /// assert_eq!(loaded, Some(42));
@@ -448,17 +451,6 @@ impl Answer {
     pub(crate) fn publishing(staged: impl SyncPublish + 'static) -> Self {
         Self {
             staged: AnswerKind::Single(Box::pin(SyncPublished { item: Some(staged) })),
-        }
-    }
-
-    /// Publish now; only outside every transition.
-    ///
-    /// The behavior that emitted a bare `Answer` takes no continuation, so
-    /// each step that would resume an actor resumes here instead.
-    async fn publish(self) {
-        let mut answer = ActorAnswer::<()>::from(self);
-        while let Some(continuation) = answer.advance().await {
-            answer = continuation.apply(&mut ());
         }
     }
 }
@@ -575,6 +567,12 @@ impl<Actor> ActorAnswer<Actor> {
 
     pub(crate) fn spawned_continuations(&self) -> usize {
         self.scan_turn_continuations().count
+    }
+
+    /// Whether the turn that staged this answer stays open: a step awaits a
+    /// future the actor resumes from.
+    pub(crate) fn holds_turn(&self) -> bool {
+        self.scan_turn_continuations().scan == TurnScan::Paused
     }
 
     fn scan_turn_continuations(&self) -> TurnContinuations {
@@ -721,6 +719,16 @@ pub struct ActorContinuation<Actor> {
 }
 
 impl<Actor> ActorContinuation<Actor> {
+    /// Whether the actor's turn stayed open for this step: a piped step ran
+    /// beside later turns instead.
+    pub(crate) fn holds_turn(&self) -> bool {
+        let continuity = match &self.ready {
+            ReadyStep::OfActor(ready) => ready.continuity(),
+            ReadyStep::Independent(ready) => ready.continuity(),
+        };
+        continuity == Continuity::Continuing
+    }
+
     /// Fold the held value into `actor`.
     ///
     /// The answer that fold returns runs before the steps staged after the
@@ -793,7 +801,16 @@ where
             let Some(answer) = input.take() else {
                 return;
             };
-            answer.publish().await;
+            let mut staged = ActorAnswer::<()>::from(answer);
+            loop {
+                if staged.spawned_continuations() == 0 {
+                    self.mark_turn_epilogue();
+                }
+                let Some(continuation) = staged.advance().await else {
+                    break;
+                };
+                staged = continuation.apply(&mut ());
+            }
             *received = Some(ItemSettlement::Accepted(()));
         }
     }
@@ -838,6 +855,9 @@ where
             let Some(answer) = input.take() else {
                 return;
             };
+            if answer.spawned_continuations() == 0 {
+                self.mark_turn_epilogue();
+            }
             pipe::interpret_actor_answer(self, answer).await;
             *received = Some(ItemSettlement::Accepted(()));
         }

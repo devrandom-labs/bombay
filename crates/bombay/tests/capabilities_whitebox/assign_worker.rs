@@ -1,6 +1,7 @@
 use core::convert::Infallible;
 use core::time::Duration;
 use std::sync::Arc;
+use std::time::Instant;
 
 use behavior::{
     Actions, EstablishedDelivery, ExactDeliveryReason, Here, InterpretItem, ItemSettlement,
@@ -11,11 +12,11 @@ use behavior_actors::diagnostic::DiagnosticDisposition;
 use behavior_actors::lifecycle::ActorDrainPolicy;
 use behavior_actors::pool::queue::{self, FifoCommand, FifoOutcome, FifoPool};
 use behavior_actors::pool::{
-    AssignWorker, Assignment, BacklogCapacity, Interruption, PoolFailureReaction, PoolRecovery,
-    SubmissionId, pool_worker,
+    Admission, AssignWorker, Assignment, BacklogCapacity, FailOnInterruption, PoolFailureReaction,
+    PoolRecovery, SubmissionId, pool_worker,
 };
 use behavior_actors::worker::{ImmediateStartup, OrderedRoles, StartupLimit, WorkerSubmission};
-use communication::{Config, mailbox_channel};
+use communication::{Config, Mailbox, mailbox_channel};
 use tokio::sync::oneshot;
 
 use crate::MailboxCapacity;
@@ -69,6 +70,7 @@ type CapturePool = FifoPool<
     u64,
     u64,
     ExactReplies,
+    FailOnInterruption,
 >;
 
 async fn mint_real_assignment(
@@ -89,7 +91,8 @@ async fn mint_real_assignment(
             startup: StartupLimit::new(1).expect("one activation"),
             recovery: PoolRecovery::temporary(PoolFailureReaction::RetireRole),
             backlog: BacklogCapacity::new(2),
-            interruption: Interruption::Fail,
+            dwell: None,
+            interruption: FailOnInterruption,
             shutdown: ActorDrainPolicy::WaitForActorGraph,
             diagnostics: DiagnosticDisposition::terminate(),
         },
@@ -139,7 +142,12 @@ async fn mint_real_assignment(
     customer
         .send(
             &pool_recipient,
-            FifoCommand::submit(SubmissionId::new(1), payload, customer.recipient()),
+            FifoCommand::submit(
+                SubmissionId::new(1),
+                payload,
+                customer.recipient(),
+                Admission::at(Instant::now()),
+            ),
         )
         .await
         .expect("submit job to mint genuine Assignment");
@@ -167,8 +175,12 @@ async fn assign_worker_against_closed_recipient_rejects_with_exact_closed_reason
     closed_worker.close_admission();
     drop(closed_worker);
 
-    let (control, _owner, _mailbox, _receiver) =
-        mailbox_channel::<User<MailAddr, Assignment<u64>>, User<MailAddr, Never>>(Config::new(2));
+    let Mailbox {
+        control,
+        owner: _owner,
+        actor_ref: _mailbox,
+        consumer: _receiver,
+    } = mailbox_channel::<User<MailAddr, Assignment<u64>>, User<MailAddr, Never>>(Config::new(2));
     let (reports, _report_received) = oneshot::channel();
     let mut capabilities =
         ApplicationCapabilities::<CaptureAssignmentWorker, ()>::new_with_bindings(

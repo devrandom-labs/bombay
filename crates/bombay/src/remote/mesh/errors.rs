@@ -16,6 +16,7 @@ use crate::ports::identity::{
     AdvertisementError, AuthorizationDenial, AuthorizationRefusal, CompatibilityRefusal,
     ForwardingRefusal, IdentityNameError, IdentityStartupError, VerificationFailure,
 };
+use crate::shared_error::SharedError;
 
 /// Why a mesh node did not start.
 #[derive(Debug, thiserror::Error)]
@@ -37,6 +38,10 @@ pub enum MeshStartupError {
         /// The name validator's refusal.
         cause: IdentityNameError,
     },
+    /// The application is still starting: a route declared now would answer peers before
+    /// everything behind it runs.
+    #[error("the application is not ready to declare a route")]
+    NotReady,
     /// The session refused a route declaration.
     #[error("the mesh session refused a route declaration")]
     Declaration(#[source] Box<dyn Error + Send + Sync>),
@@ -63,6 +68,8 @@ pub enum MeshCloseError {
     Serving(JoinError),
     /// The session did not close.
     Close(Box<dyn Error + Send + Sync>),
+    /// The task that owns the mesh ended before it closed the session.
+    Abandoned,
     /// Two or more withdrawal, serving, or session-close failures occurred during teardown.
     Multiple {
         /// First failure observed in teardown order.
@@ -78,6 +85,9 @@ impl fmt::Display for MeshCloseError {
             Self::Withdraw(_) => formatter.write_str("an exposed route could not be withdrawn"),
             Self::Serving(_) => formatter.write_str("an exposed route's serving task did not join"),
             Self::Close(_) => formatter.write_str("the mesh session did not close"),
+            Self::Abandoned => {
+                formatter.write_str("the task that owns the mesh ended before closing it")
+            }
             Self::Multiple { first, rest } => write!(
                 formatter,
                 "multiple mesh teardown failures occurred ({} failures; first: {first})",
@@ -92,6 +102,7 @@ impl Error for MeshCloseError {
         match self {
             Self::Withdraw(cause) | Self::Close(cause) => Some(cause.as_ref()),
             Self::Serving(cause) => Some(cause),
+            Self::Abandoned => None,
             Self::Multiple { first, .. } => Some(first.as_ref()),
         }
     }
@@ -132,10 +143,10 @@ impl MeshCloseError {
 /// `Uncertain` means the request may have run: a timeout, a lost link or an
 /// unverifiable reply never proves non-execution.
 #[derive(Debug, thiserror::Error)]
-pub enum RemoteCallError<ProviderError: Error + 'static> {
+pub enum RemoteCallError {
     /// The provider did not protect the request; it was never sent.
     #[error("the identity provider did not protect the request; it was never sent")]
-    Protection(#[source] ProviderError),
+    Protection(#[source] SharedError),
     /// The request was refused before it was sent.
     #[error("the request was refused before it was sent")]
     Refused(#[source] RemoteRefusal),
@@ -149,12 +160,18 @@ pub enum RemoteCallError<ProviderError: Error + 'static> {
     Overloaded,
     /// The request was sent and its outcome is unknown.
     #[error("the request was sent and its outcome is unknown")]
-    Uncertain(#[source] RemoteUncertainty<ProviderError>),
+    Uncertain(#[source] RemoteUncertainty),
 }
 
 /// Why a remote call was refused before its request was sent.
 #[derive(Debug, thiserror::Error)]
 pub enum RemoteRefusal {
+    /// The application was opened without `.identity(..)`, so it has no mesh.
+    #[error("the application has no mesh identity")]
+    NoIdentity,
+    /// The application closed its mesh session before it accepted the request.
+    #[error("the application's outbound mesh pool stopped")]
+    PoolStopped,
     /// The provider's assurance changed since the node started.
     #[error("the identity provider's assurance changed")]
     Assurance,
@@ -215,7 +232,10 @@ pub enum RemoteRefusal {
 
 /// What is known about a sent request whose outcome is unknown.
 #[derive(Debug, thiserror::Error)]
-pub enum RemoteUncertainty<ProviderError: Error + 'static> {
+pub enum RemoteUncertainty {
+    /// The application closed its mesh session while the request was in flight.
+    #[error("the application's outbound mesh pool stopped before a reply arrived")]
+    PoolStopped,
     /// No reply arrived before the deadline or the link closed.
     #[error("no reply arrived")]
     NoReply,
@@ -230,7 +250,7 @@ pub enum RemoteUncertainty<ProviderError: Error + 'static> {
     WireLimits(#[source] json::Error),
     /// The provider did not verify the reply.
     #[error("the reply did not verify: {0:?}")]
-    Unverified(VerificationFailure<ProviderError>),
+    Unverified(VerificationFailure<SharedError>),
     /// The verified claims do not describe a reply to this request.
     #[error("the verified reply does not belong to this request")]
     Claims,

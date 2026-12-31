@@ -9,11 +9,9 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 
 use bombay::prelude::*;
-use bombay::remote::{
-    CollectionCompleteness, ConfiguredIdentity, DeploymentId, Network, NodeAid, OperationMutability,
-};
+use bombay::remote::{CollectionCompleteness, DeploymentId, Network, NodeAid, OperationMutability};
 use bombay::testing::SimulatedMeshIdentity;
-use network_support::certificates::{Holder, deployment_roots, endpoints};
+use network_support::network::endpoints;
 use network_support::network::reserve_localhost_addresses;
 use network_support::startup::ExpectStarted;
 use tokio::time::{sleep, timeout};
@@ -23,8 +21,6 @@ const CALLER: &str = "DGNhbGxlcgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const SECRET: u64 = 0x5eed;
 const BOUND: Duration = Duration::from_secs(30);
 const BEAT: Duration = Duration::from_millis(5);
-
-type Mesh = ConfiguredIdentity<SimulatedMeshIdentity>;
 
 fn aid(qb64: &str) -> NodeAid {
     qb64.parse().expect("a valid test node AID")
@@ -37,16 +33,8 @@ fn deployment() -> DeploymentId {
 /// A host listening on a fresh local TLS port, and the caller network that reaches it.
 fn networks() -> (Network, Network) {
     let [address] = reserve_localhost_addresses::<1>();
-    let host = Network::peer(
-        Some(endpoints(&Holder::Recipient, vec![address.clone()])),
-        None,
-        deployment_roots(),
-    );
-    let caller = Network::peer(
-        None,
-        Some(endpoints(&Holder::Caller, vec![address])),
-        deployment_roots(),
-    );
+    let host = Network::peer(Some(endpoints(vec![address.clone()])), None);
+    let caller = Network::peer(None, Some(endpoints(vec![address])));
     (host, caller)
 }
 
@@ -55,12 +43,13 @@ fn identity(node: &str, network: Network) -> SimulatedMeshIdentity {
 }
 
 /// A node that registers no actor and has no storage backend.
-async fn caller(network: Network) -> RunningApp<(), (), Mesh> {
-    App::new()
+async fn caller(network: Network) -> RunningApp {
+    let app = App::begin()
         .test_identity(identity(CALLER, network))
-        .start()
+        .open()
         .await
-        .expect_started("the caller starts")
+        .expect_started("the caller starts");
+    app.ready().await.expect_started("the caller starts")
 }
 
 /// The storage a generic directory reads; caller-only nodes need none.
@@ -137,10 +126,16 @@ fn async_methods_mutate_unless_declared_read_only_on_every_type_argument() {
 async fn a_caller_only_node_reaches_a_generic_pool_without_its_backend() {
     timeout(BOUND, async {
         let (host_network, caller_network) = networks();
-        let host = App::new()
+        let mut host = App::begin()
             .test_identity(identity(HOST, host_network))
-            .actor(Directory { store: store() }.workers(4).expose())
-            .start()
+            .open()
+            .await
+            .expect_started("the generic pool host starts");
+        host.actor(Directory { store: store() }.workers(4).expose())
+            .await
+            .expect_started("the generic pool host starts");
+        let host = host
+            .ready()
             .await
             .expect_started("the generic pool host starts");
         let caller = caller(caller_network).await;
@@ -181,10 +176,16 @@ async fn a_caller_only_node_reaches_a_generic_pool_without_its_backend() {
 async fn a_remote_async_panic_is_uncertain_and_the_default_pool_restarts_its_worker() {
     timeout(BOUND, async {
         let (host_network, caller_network) = networks();
-        let host = App::new()
+        let mut host = App::begin()
             .test_identity(identity(HOST, host_network))
-            .actor(Directory { store: store() }.workers(1).expose())
-            .start()
+            .open()
+            .await
+            .expect_started("the generic pool host starts");
+        host.actor(Directory { store: store() }.workers(1).expose())
+            .await
+            .expect_started("the generic pool host starts");
+        let host = host
+            .ready()
             .await
             .expect_started("the generic pool host starts");
         let caller = caller(caller_network).await;
@@ -240,17 +241,23 @@ impl<S: StoreBackend> Accounts<S> {
 async fn a_caller_only_node_routes_keyed_calls_into_a_generic_keyed_pool() {
     timeout(BOUND, async {
         let (host_network, caller_network) = networks();
-        let host = App::new()
+        let mut host = App::begin()
             .test_identity(identity(HOST, host_network))
-            .actor(
-                Accounts {
-                    store: store(),
-                    balances: BTreeMap::new(),
-                }
-                .keyed_workers::<String>(4)
-                .expose_keyed(),
-            )
-            .start()
+            .open()
+            .await
+            .expect_started("the generic keyed pool host starts");
+        host.actor(
+            Accounts {
+                store: store(),
+                balances: BTreeMap::new(),
+            }
+            .keyed_workers::<String>(4)
+            .expose_keyed(),
+        )
+        .await
+        .expect_started("the generic keyed pool host starts");
+        let host = host
+            .ready()
             .await
             .expect_started("the generic keyed pool host starts");
         let caller = caller(caller_network).await;
@@ -295,10 +302,17 @@ impl Heartbeat {
 async fn an_exposed_periodic_actor_answers_peers_between_its_ticks() {
     timeout(BOUND, async {
         let (host_network, caller_network) = networks();
-        let host = App::new()
+        let mut host = App::begin()
             .test_identity(identity(HOST, host_network))
+            .open()
+            .await
+            .expect_started("the periodic host starts");
+        let local = host
             .actor(Heartbeat::default().every(BEAT, Heartbeat::beat).expose())
-            .start()
+            .await
+            .expect_started("the periodic host starts");
+        let host = host
+            .ready()
             .await
             .expect_started("the periodic host starts");
         let caller = caller(caller_network).await;
@@ -313,13 +327,7 @@ async fn an_exposed_periodic_actor_answers_peers_between_its_ticks() {
             sleep(BEAT).await;
         };
         assert!(later > first);
-        assert!(
-            host.actor::<Heartbeat, _>()
-                .ticks()
-                .await
-                .expect("local ticks")
-                >= later
-        );
+        assert!(local.ticks().await.expect("local ticks") >= later);
 
         caller.shutdown().await.expect("the caller retires");
         host.shutdown().await.expect("the host retires");

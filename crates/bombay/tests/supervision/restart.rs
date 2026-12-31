@@ -256,7 +256,7 @@ async fn subtree_failures(
 
 /// Fail the worker of `Primary` once under a supervisor that replaces it, then shut down.
 async fn restart_behind_one_proxy() -> Witnessed {
-    let app = App::new();
+    let app = App::begin();
     let lifecycle = app.external::<Lifecycle>().expect("a lifecycle client");
     let mut diagnostics = app.external::<Inbox<_>>().expect("a diagnostic client");
     let supervisor = roster::new(
@@ -280,7 +280,8 @@ async fn restart_behind_one_proxy() -> Witnessed {
     .publish_lifecycle(lifecycle.recipient())
     .build()
     .unwrap_or_else(|_| panic!("the declared worker is prepared"));
-    let mut app = app.start().await.expect("the application starts");
+    let app = app.open().await.expect("the application opens");
+    let mut app = app.ready().await.expect("the application starts");
     let root = app
         .launch(supervisor.stop_on_shutdown())
         .await

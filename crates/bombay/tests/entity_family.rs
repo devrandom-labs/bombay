@@ -68,6 +68,10 @@ impl LocalEntityRuntime<u64, u64> for RecordingRuntime {
         task.await
     }
 
+    fn abort(task: &Self::Task) {
+        task.abort();
+    }
+
     #[expect(
         clippy::unused_async_trait_impl,
         reason = "Defer trait-port work and owned inputs until the future is polled."
@@ -345,6 +349,10 @@ impl LocalEntityRuntime<u64, u64> for GatedRuntime {
             core::future::pending::<()>().await;
         }
         (&mut task.handle).await
+    }
+
+    fn abort(task: &Self::Task) {
+        task.handle.abort();
     }
 
     async fn activate(
@@ -768,6 +776,10 @@ impl LocalEntityRuntime<u64, MoveOnlyCommand> for RejectingRuntime {
 
     async fn join(task: &mut Self::Task) -> Result<(), Self::TaskFailure> {
         task.await
+    }
+
+    fn abort(task: &Self::Task) {
+        task.abort();
     }
 
     #[expect(

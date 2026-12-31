@@ -258,12 +258,6 @@ struct WireTopicEnvelope<Payload> {
     payload: Payload,
 }
 
-#[derive(Serialize)]
-struct WireTopicEnvelopeRef<'a, Payload> {
-    bombay: &'a WireTopicPublication,
-    payload: &'a Payload,
-}
-
 impl From<DiscoveryEpoch> for WireEpoch {
     fn from(epoch: DiscoveryEpoch) -> Self {
         match epoch {
@@ -416,11 +410,27 @@ pub fn encode_topic_publication<Payload: Serialize>(
     binding: &TopicPublicationBinding,
     payload: &Payload,
 ) -> Result<Vec<u8>, serde_json::Error> {
-    let bombay = WireTopicPublication::from(binding);
-    serde_json::to_vec(&WireTopicEnvelopeRef {
-        bombay: &bombay,
-        payload,
-    })
+    frame_topic_publication(binding, &serde_json::to_string(payload)?)
+}
+
+/// Frame `payload_json`, one already serialized JSON value, exactly as
+/// [`encode_topic_publication`] encodes the value it came from.
+///
+/// # Errors
+/// Returns any underlying JSON serialization error of the metadata.
+pub(crate) fn frame_topic_publication(
+    binding: &TopicPublicationBinding,
+    payload_json: &str,
+) -> Result<Vec<u8>, serde_json::Error> {
+    let bombay = serde_json::to_vec(&WireTopicPublication::from(binding))?;
+    let framed: [&[u8]; 5] = [
+        br#"{"bombay":"#,
+        &bombay,
+        br#","payload":"#,
+        payload_json.as_bytes(),
+        b"}",
+    ];
+    Ok(framed.concat())
 }
 
 /// Decode a pinned JSON topic publication envelope and validate all metadata
