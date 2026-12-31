@@ -462,7 +462,7 @@ async fn circuit_breaker_kind_is_accurate_in_open_and_running_supervision_trees(
                 assert_eq!(tree.nodes[0].status, ActorNodeStatus::Running);
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await;
@@ -566,7 +566,7 @@ async fn red_witness_supervised_actor_inflight_panic_during_signal_retirement_mu
 
             let release_after_stop = async {
                 while reader.read().stop_state != ApplicationStopState::StopRequested {
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 tokio::time::sleep(Duration::from_millis(15)).await;
                 release.notify_one();
@@ -669,7 +669,7 @@ async fn red_witness_exhausted_worker_pool_racing_os_signal_must_be_unclean() {
                 if pool_node.failures == 1 {
                     break;
                 }
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await;
@@ -677,7 +677,7 @@ async fn red_witness_exhausted_worker_pool_racing_os_signal_must_be_unclean() {
         raise_signal(libc::SIGTERM);
         let releasing = async {
             while reader.read().stop_state != ApplicationStopState::StopRequested {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
             release.notify_one();
@@ -802,7 +802,7 @@ async fn red_witness_dynamic_supervisor_unrecovered_child_panic_on_signal_must_b
                 assert_eq!(dyn_node.restarts, 0);
                 break;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await;
@@ -1019,7 +1019,7 @@ async fn until_supervising_root(
 ) {
     within(async {
         while !reached(supervising_root(&reader.read())) {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await;
@@ -1072,7 +1072,7 @@ async fn retired_by_sigterm_releasing_mid_drain(
     raise_signal(libc::SIGTERM);
     let release_mid_drain = async {
         while reader.read().stop_state != ApplicationStopState::StopRequested {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         tokio::time::sleep(DRAIN_MARGIN).await;
         gate.release.notify_one();
@@ -1461,7 +1461,7 @@ async fn red_witness_loop2_dynamic_stopping_a_crashed_key_must_not_launder_its_f
             sup.query("k2".to_owned()).await,
             Ok(QueryReply::Unknown { .. })
         ) {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await;
@@ -1639,7 +1639,7 @@ async fn red_witness_loop2_supervised_restart_interrupted_mid_prepare_by_sigterm
         entered_wait.await.expect("entered clone barrier");
         raise_signal(libc::SIGTERM);
         while reader.read().stop_state != ApplicationStopState::StopRequested {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         tokio::time::sleep(DRAIN_MARGIN).await;
         let release_for_signal = Arc::clone(&release_clone);
@@ -2502,6 +2502,7 @@ mod durable_boundaries {
     use core::num::NonZeroU64;
     use core::pin::pin;
     use core::sync::atomic::{AtomicBool, Ordering};
+    use core::time::Duration;
     use std::sync::Arc;
 
     use bombay::FollowerEndKind;
@@ -2796,7 +2797,7 @@ mod durable_boundaries {
                 match counters1.get("acct-1").read().await {
                     Ok(v) => break v,
                     Err(EntityError::Busy | EntityError::Refused(_)) => {
-                        tokio::task::yield_now().await;
+                        tokio::time::sleep(Duration::from_millis(1)).await;
                     }
                     Err(other) => panic!("unexpected read error after drain: {other:?}"),
                 }
@@ -2873,7 +2874,7 @@ mod durable_boundaries {
                 if matches!(proj.status(), ProjectionStatus::Failed) {
                     break;
                 }
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await;

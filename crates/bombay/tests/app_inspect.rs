@@ -37,7 +37,7 @@ async fn eventually(
             if settled(&snapshot) {
                 break snapshot;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
@@ -378,7 +378,7 @@ async fn inspect_counts_the_calls_a_shedding_pool_refuses() {
     // Call until the pool admits one, proving its worker serves.
     within(async {
         while pool.serve().await.is_err() {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await;
@@ -963,7 +963,7 @@ async fn open_app_reader_retires_when_open_app_shuts_down_before_ready() {
     within(dropped_stop.wait()).await;
     within(async {
         while !dropped_reader.read().nodes.is_empty() {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await;

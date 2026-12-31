@@ -49,7 +49,7 @@ macro_rules! await_ready {
     ($cond:expr) => {
         within(async {
             while !($cond) {
-                tokio::task::yield_now().await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await
