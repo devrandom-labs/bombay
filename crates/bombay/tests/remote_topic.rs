@@ -677,8 +677,8 @@ async fn overflow_policies_drop_newest_drop_oldest_and_fail_subscription() {
         )
         .await
         .expect("subscriber");
-        // Sentinel subscriber on the same subscriber session proves all 5 frames
-        // crossed Zenoh transport before draining `subscriber` (no fixed sleep).
+        // Declared after `subscriber`: Zenoh runs same-key callbacks on one session
+        // in declaration order, so a frame seen here was already offered to `subscriber`.
         let mut sentinel = within(pair.subscriber.topics.subscriber::<TopicOwner, OrderEvent>(
             &pair.subscriber.owner,
             t,
@@ -695,8 +695,17 @@ async fn overflow_policies_drop_newest_drop_oldest_and_fail_subscription() {
             let observed = unwrap_delivery(within(sentinel.recv()).await);
             assert_eq!(observed.payload().id, expected_id);
         }
-        assert_overflow_outcome(policy, &mut subscriber).await;
         within(sentinel.close()).await.expect("close sentinel");
+        if policy == SubscriberOverflowPolicy::FailSubscription {
+            // `FailSubscription` screens frames asynchronously in `screen_samples`
+            // (so unverified forged packets cannot kill an honest subscription) and
+            // undeclares its Zenoh subscriber once the 3rd verified frame trips
+            // `Overflowed`. Closing `sentinel` first leaves `subscriber` as the sole
+            // local registration on the shared wire declaration, so `wait_for_unmatched`
+            // resolves strictly after `Overflowed` is latched.
+            wait_for_unmatched(&publisher).await;
+        }
+        assert_overflow_outcome(policy, &mut subscriber).await;
         within(publisher.close()).await.expect("close publisher");
         within(subscriber.close()).await.expect("close subscriber");
     }
